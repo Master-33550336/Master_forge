@@ -88,9 +88,17 @@ fn packed_vectors() {
 #[test]
 fn frozen_profile_matches_stored_ids() {
     let all = EXAMPLES.lines().collect::<Vec<_>>();
+    let storage_profile = all
+        .windows(3)
+        .find(|w| w[1] == "  is the storage profile")
+        .unwrap();
     assert_eq!(
-        profile().to_hex(),
-        "fe15a116a4741505e99e35dff6757cc9f9e3b42fe2b9a2d27085102a8d697a12"
+        storage_profile[0],
+        format!("object blob {}", profile().to_hex())
+    );
+    assert_eq!(
+        PROFILE.1,
+        unhex(storage_profile[2].trim().strip_prefix("bytes ").unwrap())
     );
     let mut count = 0;
     for pair in all.windows(3) {
@@ -169,15 +177,29 @@ pub(in crate::store) fn chain(n: usize, fanout: usize) -> (Archive, Region) {
             expected
         );
     }
-    let meaning = ObjectId::from_bytes(
-        unhex("bdad02d0d93033db70c43fd8fde56116c760b4b1149b591c2a3909a4458407e7")
-            .try_into()
-            .unwrap(),
+    let fixture = include_str!("add.txt");
+    let component = ObjectId::from_bytes(
+        unhex(
+            fixture
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("component ")
+                .unwrap(),
+        )
+        .try_into()
+        .unwrap(),
     );
-    assert_eq!(
-        meaning.to_hex(),
-        "bdad02d0d93033db70c43fd8fde56116c760b4b1149b591c2a3909a4458407e7"
-    );
+    let mut link = Cursor(&a.objects[&component].1);
+    assert_eq!(link.blob(), Ok(AUX));
+    assert_eq!(link.id(), Ok(profile()));
+    assert_eq!(link.n(), Ok(0));
+    let mut target = Cursor(link.blob().unwrap());
+    assert_eq!(target.n(), Ok(0));
+    let meaning = target.id().unwrap();
+    assert_eq!(a.objects[&meaning].0, ObjectType::AIR_MEANING);
+    assert_eq!(target.end(), Ok(()));
+    assert_eq!(link.end(), Ok(()));
     let head = frozen_error("refused record: the byte 1 for a tree");
     let boundary = Cursor(&head[39..]).blob().unwrap().to_vec();
     let p = frozen_error("refused record: an index beyond the parameter");

@@ -806,14 +806,49 @@ mod tests {
             .rows
             .pages(&values, ROWS, &mut Allowance(MAX_OBJECT))
             .unwrap();
-        assert_eq!(leaves.ends, [31, 287, 300]);
+        let mut lines = super::super::tests::EXAMPLES.lines().skip_while(|l| {
+            !l.starts_with("refused record: the first page of rows ends one row too late:")
+        });
+        let target = lines
+            .next()
+            .unwrap()
+            .split_once(": record ")
+            .unwrap()
+            .1
+            .split_once(" answer ")
+            .unwrap()
+            .0;
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("  from record {}", root.to_hex())
+        );
+        let (original, changed) = lines
+            .next()
+            .unwrap()
+            .strip_prefix("  change page ends: ")
+            .unwrap()
+            .split_once(" to ")
+            .unwrap();
+        let ends = |s: &str| {
+            s.split_whitespace()
+                .map(|v| v.parse::<usize>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let changed = ends(changed);
+        assert_eq!(leaves.ends, ends(original));
+        assert_eq!(changed[0], leaves.ends[0] + 1);
+        assert_eq!(changed[1..], leaves.ends[1..]);
         let mut rows = Vec::new();
         for leaf in leaves.leaves {
             let Value::Rows(p) = leaf else { panic!() };
             rows.extend_from_slice(p);
         }
-        let mut list = vec![3];
-        for part in [&rows[..32], &rows[32..287], &rows[287..]] {
+        let mut list = Vec::new();
+        count(&mut list, changed.len());
+        let mut start = 0;
+        for end in changed {
+            let part = &rows[start..end];
+            start = end;
             let id = a.put(ObjectType::AIR_ROWS, pack::rows(part)).unwrap();
             list.extend(id.as_bytes());
             count(&mut list, part.len());
@@ -827,10 +862,7 @@ mod tests {
             .unwrap();
         header[at..at + 32].copy_from_slice(top.as_bytes());
         let bad = a.put(ObjectType::AIR_REGION, header).unwrap();
-        assert_eq!(
-            bad.to_hex(),
-            "6f44da29f97013762823559afb9801df3bdedd8331d2da56f1935fdac2e446ee"
-        );
+        assert_eq!(bad.to_hex(), target);
         assert_eq!(
             a.unpack(bad, &mut Uses::default(), &AddFixture)
                 .unwrap_err(),
