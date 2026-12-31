@@ -1,0 +1,54 @@
+"""Stored weight layout records and their ordered load errors."""
+from itertools import pairwise
+from records import DTYPES
+from storage import t, many
+from wire import digest, n
+from refusals import rejected
+
+
+def whole(i):
+    return n(int(i<0)) + t(abs(i).to_bytes((abs(i).bit_length()+7)//8,'little'))
+
+
+def layout(dtype, bounds, shape, kind, options, row, twos, stored, logical):
+    limits = n(0) if bounds is None else n(1) + b''.join(map(whole,bounds))
+    return (t(b'mf-packed-layout/1') + t(b'w') + n(DTYPES.index(dtype)) + limits
+            + many(map(n,shape)) + n(kind) + b''.join(map(n,options)) + n(row) + n(twos)
+            + digest(stored) + digest(logical))
+
+
+def layouts(files):
+    samples = [
+        ('int4','i8',[-8,7],[5],1,[16,2,11,0],0,1,'783f00','f807ff0300'),
+        ('ternary','u8',[0,2],[6],1,[3,5,11,0],0,0,'9c00','000102020100'),
+        ('indices','u32',[0,1023],[3],2,[10],0,0,'ff030020','ff0300000000000000020000'),
+        ('one-bit','u8',[0,1],[2,3],2,[1],1,0,'0502','010001000100'),
+        ('high-first','u8',[0,15],[2,1],1,[16,2,11,1],1,0,'1020','0102'),
+        ('scalar','f32',None,[],0,[1],0,0,'00000080','00000080'),
+        ('plain','u8',[0,255],[2],0,[11],0,0,'00ff','00ff'),
+        ('signed-bits','i8',[-4,3],[2],2,[3],0,1,'1c','fc03')]
+    for name,dtype,bounds,shape,kind,options,row,twos,stored,logical in samples:
+        data = layout(dtype,bounds,shape,kind,options,row,twos,
+                      bytes.fromhex(stored),bytes.fromhex(logical))
+        files['layouts'].append(dict(id=name,type=dtype,bounds=bounds,shape=shape,
+            kind=kind,options=options,row=row,twos=twos,stored=stored,logical=logical,
+            hex=data.hex(),blake3=digest(data).hex()))
+    expected = ['537236d9bacabab454b91d140a888f71409fc827eaf2764c6798deab9d88c424',
+                'ddabc0002bdbc5c2680b2bf51588f361eecf34549a9ab0845c322337dd860c94',
+                '81aa63a3c78bf86c3528c711885a8a8940517a01a005fa453644c238eb9744f3']
+    assert [r['blake3'] for r in files['layouts'][:3]] == expected
+    order = ['record','size','stored','word','filling','range','logical']
+    for errors in [[k] for k in order]+list(pairwise(order)):
+        # One trit, two places per byte. 9 is too big, 3 sets a spare place,
+        # and 2 is valid in base 3 but outside the reduced range.
+        word = 9 if 'word' in errors else 3 if 'filling' in errors else 2
+        stored = bytes([word]) + (b'\0' if 'size' in errors else b'')
+        v = layout('u8',[0,1 if 'range' in errors else 2],[1],1,
+                   [1 if 'record' in errors else 3,2,11,0],0,0,
+                   b'\0' if 'stored' in errors else stored,
+                   bytes([0 if 'logical' in errors else word%3]))
+        def reason(k):
+            return 'digest' if k in ('stored','logical') else k
+        also = 'LayoutRefused/'+reason(errors[1]) if len(errors)>1 else None
+        rejected(files,'storage','LayoutRefused',reason(errors[0]),'layout-'+'-'.join(errors),
+                 also=also,hex=v.hex(),stored=stored.hex(),stage='packed_layout')

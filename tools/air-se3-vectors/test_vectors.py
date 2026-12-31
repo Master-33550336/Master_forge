@@ -64,3 +64,46 @@ class Storage(unittest.TestCase):
         self.assertEqual(cuts([1]*15 + [16, 0, 16] + [1]*239), [17, 257])
         self.assertEqual(cuts([1]*15 + [16] + [1]*238 + [16, 1, 1]), [255, 257])
         self.assertEqual(cuts([0]*35), [16, 32, 35])
+
+
+class Corpus(unittest.TestCase):
+    def test_coverage(self):
+        from generate import build
+        from wire import SPEC, STORAGE
+        files, manifest = build()
+        for schema, source in [('air',SPEC),('storage',STORAGE)]:
+            refused = {(v['name'],v['reason'],v.get('phase')) for v in source['refusal']}
+            got = {(v['name'],v['reason'],v.get('phase')) for v in files['refusals']
+                   if v['schema']==schema and 'also' not in v}
+            self.assertTrue(refused <= got, refused - got)
+        self.assertGreaterEqual(manifest['generated']['count'], 10000)
+        self.assertEqual(len(files['generated']), 100)
+
+    def test_weights(self):
+        from weights import weights
+        from records import REGISTERED
+        for name, op in weights():
+            self.assertEqual(op.m, REGISTERED[name], name)
+
+    def test_manifest_negative_controls(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from hashlib import sha256
+        from check import check
+        with tempfile.TemporaryDirectory() as root:
+            dest = Path(root)
+            data = b'{"value":1}\n'
+            path = dest/'one.jsonl'
+            path.write_bytes(data)
+            item = dict(count=1,sha256=sha256(data).hexdigest())
+            manifest = dest/'manifest.json'
+            manifest.write_text(json.dumps({'files':{path.name:item}}))
+            check(dest)
+            for changed in (b'',b'{"value":2}\n',data+data):
+                path.write_bytes(changed)
+                with self.assertRaises(ValueError):
+                    check(dest)
+            path.unlink()
+            with self.assertRaises(ValueError):
+                check(dest)
