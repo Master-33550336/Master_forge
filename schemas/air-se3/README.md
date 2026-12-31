@@ -270,7 +270,7 @@ If the check is false in a run, the row that enters stops with `ShapeMismatch`, 
 | `result(port, path)` | read from the declared type of this result at this use |
 | `fresh(producer)` | made from data (section 5.5) |
 
-`path` has one number, the axis. For an axis inside a State or a tuple the numbers of the parts stand before it. The formal type at that place must be `length(k)` itself, not an expression, else `unbound length`. If the type at the use has no such axis, the length has no value yet, and the comparison of this port refuses the row.
+`path` follows the declared port type from the outside in. At a State append 0 for its only child. At a tuple append the index of the chosen child, counting from 0. At the tensor append the axis number. For N in `state i32[N]` the path is `[0, 0]`. For N in `state tuple(key, tuple(i64[], i32[3, N]))` it is `[0, 1, 1, 1]`. The formal type at that place must be `length(k)` itself, not an expression, else `unbound length`. If the type at the use has no such axis, the length has no value yet, and the comparison of this port refuses the row.
 
 If several sources are possible, the definition says which one it has. The definitions of `definitions-v1.txt` use the first that exists of: the first operand axis in port order, a setting, the first result axis. Every other place where the length stands is a check that both are equal, not a second source. It is compared with the earlier places too (rule 8 of section 5.7).
 
