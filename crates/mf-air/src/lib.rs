@@ -193,3 +193,6 @@ mod storage;
 pub use edit::{Coverage, Size};
 pub use storage::*;
 pub mod learning;
+
+/// Positional types, length declarations and control settings of air-se/3.
+pub mod v3_types;
