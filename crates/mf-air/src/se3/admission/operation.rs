@@ -245,6 +245,7 @@ impl Row<'_> {
                 3 => stops.always |= table::check(arg(rule, 0), args, results, self.settings)?,
                 _ => return Err(unsupported()),
             }
+            table::reduction(field(self.m, 10), args, results, self.settings)?;
             let body = self.body.ok_or_else(unsupported)?;
             let types = variables(&body.boundary, args, results);
             if !self.promised(&types) {

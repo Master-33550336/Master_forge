@@ -404,13 +404,12 @@ fn view(groups: &Item, shape: &Item) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn check(
-    t: &[u8],
+fn frame<'a>(
     inputs: &[Type],
     outputs: &[Type],
-    settings: &[Option<Setting>],
-) -> Result<bool> {
-    let mut state = Eval {
+    settings: &'a [Option<Setting>],
+) -> Result<Eval<'a>> {
+    Ok(Eval {
         locals: vec![],
         settings,
         operands: inputs
@@ -424,7 +423,33 @@ pub(super) fn check(
             })
             .collect::<Result<_>>()?,
         declared: shape(outputs.first().ok_or_else(invalid)?)?,
-    };
+    })
+}
+
+// Reduction expressions have their own local numbering. A zero term count
+// is valid here, unlike the number of results in a repeat or an emit.
+pub(super) fn reduction(
+    rule: &[u8],
+    inputs: &[Type],
+    outputs: &[Type],
+    settings: &[Option<Setting>],
+) -> Result<Option<Dim>> {
+    if tag(rule) != 1 {
+        return Ok(None);
+    }
+    let mut state = frame(inputs, outputs, settings)?;
+    match state.eval(&decode::expr(arg(rule, 0)))? {
+        Number(terms) => Ok(Some(terms)),
+        _ => Err(invalid()),
+    }
+}
+pub(super) fn check(
+    t: &[u8],
+    inputs: &[Type],
+    outputs: &[Type],
+    settings: &[Option<Setting>],
+) -> Result<bool> {
+    let mut state = frame(inputs, outputs, settings)?;
     let mut stop = false;
     for inst in items(field(t, 1)) {
         let first = arg(inst, 0);
@@ -778,5 +803,67 @@ mod tests {
                 expected
             );
         }
+    }
+    #[test]
+    fn the_reduction_starts_with_no_table_locals() {
+        let input = Type::Tensor(
+            Precision {
+                element: Element::Concrete(DType::F32),
+                floor: None,
+                unit: None,
+            },
+            [3, 5, 7]
+                .into_iter()
+                .map(|d| Axis {
+                    dim: Dim::Literal(d),
+                    role: AxisRole::None,
+                })
+                .collect(),
+        );
+        let sum = meaning("core.tensor/reduce_sum@1").unwrap().bytes();
+        let rule = field(sum, 10);
+        assert_eq!(
+            reduction(
+                rule,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&input),
+                &[Some(Setting::Axes(vec![0, 2]))]
+            ),
+            Ok(Some(Dim::Literal(21)))
+        );
+        assert_eq!(
+            reduction(
+                rule,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&input),
+                &[Some(Setting::Axes(vec![3]))]
+            ),
+            Err(invalid())
+        );
+        let matmul = meaning("core.tensor/matmul@1").unwrap().bytes();
+        assert_eq!(
+            reduction(
+                field(matmul, 10),
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&input),
+                &[]
+            ),
+            Ok(Some(Dim::Literal(5)))
+        );
+
+        let Type::Tensor(precision, mut axes) = input else {
+            unreachable!()
+        };
+        axes[1].dim = Dim::Literal(0);
+        let empty = Type::Tensor(precision, axes);
+        assert_eq!(
+            reduction(
+                rule,
+                std::slice::from_ref(&empty),
+                std::slice::from_ref(&empty),
+                &[Some(Setting::Axes(vec![1]))]
+            ),
+            Ok(Some(Dim::Literal(0)))
+        );
     }
 }
