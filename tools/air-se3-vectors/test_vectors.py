@@ -22,3 +22,28 @@ class Bytes(unittest.TestCase):
         for typ, case in variants():
             value = sample(typ, case)
             self.assertEqual(encode(typ, value), pack(typ, value), (typ, case))
+
+
+class Records(unittest.TestCase):
+    def test_primitives(self):
+        from records import primitive, REGISTERED, identity, SPEC
+        for p in SPEC['primitive']:
+            v = primitive(p)
+            tag = f'{v[1]}/{v[2]}@{v[3]}'
+            self.assertEqual(identity('meaning', v), REGISTERED[tag], tag)
+
+    def test_worked(self):
+        from records import worked, exchange
+        for first, ordered, view, plain in [
+            (True, 'c2c3254530acaf760199510e67109210be2b90bb50b6c15736c0eba45e9518e4',
+             '1822c0bfe92410e57ad645f261439c2cc5e5f3394534b69ad4637db7f4bf754b',
+             'af2062c121e3bf8ef95e73553ccacdff098dde403dfa6edfa2634801604498de'),
+            (False, 'd5db6c919bcbf58dca1d80e1e71c2cc9921bacddf5e2032e54f9a4fb91c31e74',
+             '044be9171ececb08de503e4ffb2e51265ea74769d0d4189daa533a5d4ae85dc2',
+             '9f9f5e1e528e364a2af01afacfa3a092ec78f6669bade081b42ab343caf23202')]:
+            region = worked(first)
+            self.assertEqual(region.root, '0x' + ordered)
+            self.assertEqual(region.view, '0x' + view)
+            x = exchange(region)
+            self.assertEqual(len(x[3]), 44)
+            self.assertEqual(digest(encode('exchange', x)).hex(), plain)
