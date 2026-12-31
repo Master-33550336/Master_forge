@@ -1,4 +1,4 @@
-# Stored records, packing 04
+# Stored records, packing 05
 
 This is how a region of `schemas/air-se3` is kept on disk. It says nothing about meaning. The identity of a design is its region digest there. `v1.toml` holds the fields, numbers and names. This file holds the rules. One region with one choice of shared evaluations has exactly one set of objects.
 
@@ -22,13 +22,17 @@ The boundary is the tuple `region_boundary`: scope, states, starts, resets, inte
 
 ## 4 air-region
 
-The fields stand in the order of `v1.toml`. The first seven bytes are the letters `MF-AIR` and the byte 4. `parameters` holds every parameter port, the strict one too. `row_count` and `shared_count` may be 0. A region without rows has the summary, the exits and two empty trees.
+The fields stand in the order of `v1.toml`. The first seven bytes are the letters `MF-AIR` and the byte 5. `parameter_count` counts all parameter ports in region order, including the strict port last when present. Its limit is `ports` of the language schema (65,536). Without parameters the count and the tree are each one zero byte. `row_count` and `shared_count` may be 0. A region without rows has the summary, the exits and empty row and gap trees.
+
+**air-parameters.** Each leaf starts with the types of its parameters, once each in order of first use on this page. Then come the entry count and the entries in parameter order. Each entry gives the index of its type on this page, its role and its optional name. Rebuild the port as the language tuple of the type, role and name option. These whole ports enter the region digest. A link still names a position in the whole parameter list.
+
+An index outside the list, a repeated or unused type or a different order is `NotCanonical`, reason `dictionary`, after the last byte of the page. Check the port count limit both in the head and while expanding the pages.
 
 ## 5 Trees and lists
 
 A tree with no items is one byte, which is 0. Else it is the number of list levels, the ID of the top object and the number of items below it, which equals the count before it. With one leaf there are no list levels, and the top object is the leaf. With more leaves the leaves stand in `air-list` pages, these again in `air-list` pages, until one is left. An entry of a list holds the ID and the number of items below it, which is at least 1. A list with one entry is used only if the cut leaves it as the last page of a level that has other pages. More than eight levels are refused.
 
-The place says what the leaves are: rows or gaps. A list does not say it.
+The place says what the leaves are: parameters, rows or gaps. A list does not say it.
 
 ## 6 air-rows
 
@@ -56,11 +60,13 @@ Cuts depend only on the content, so that a small change moves few pages.
 
 **Rows.** For row i take these bytes: the component ID of the operation, one byte for the strict bit (0 or 1), `many t(port)` of its results, `t(attributes)`, the instance as in the row, the ID of the child list, the ID of the operand list. h(i) is their plain BLAKE3-256. Then g(i) is the plain BLAKE3-256 of h(max(0, i - 7)) to h(i), one after the other. The window begins with the first row of the region and does not begin again at a page. A page ends after row i if it then has at least 16 rows and the low six bits of the first byte of g(i) are 0, or if it has 256 rows, or if i is the last row.
 
+**Parameters.** Use the row rule, with h(i) the plain BLAKE3-256 of `t(port)` of parameter i in full, including the length. Keep the window across pages, starting at the first parameter of the region.
+
 **Gaps.** The same bounds and six bits, on the plain BLAKE3-256 of the bytes of that one gap.
 
 **List pages.** 8 to 64 entries, on the low four bits of the first byte of the ID in the entry.
 
-A reader checks every cut. Equal rows give equal hashes. So a long run of equal rows is cut only every 256 rows.
+A reader checks every cut. Equal windows give equal hashes. In a long run of identical windows the main test can cut at the minimum on every page.
 
 ## 9 air-gaps
 
@@ -112,12 +118,13 @@ A reader checks the bytes left before it uses a count, works without recursion, 
 
 The first mistake answers, in this order.
 
-1. **Objects.** For an object: that it is there, its ID, its header or envelope, its kind, its bytes from first to last. A value of `schemas/air-se3` in it, also a port beside a link and a channel of the summary, is read at its place, with the refusals of phase 2 there. The payload of an auxiliary value is read at its place, before bytes that are left over after it. `instance` is checked at its row, after the last field of the row. `dictionary` is checked after the last byte of its page. The form of an `air-meaning`, then the number and the kinds of its dependencies, are checked after the last byte of that object. So bytes that are left over answer before a wrong `dictionary`, form or dependency. An object is read whole before the first object that it names. These are then opened in the order in which its fields name them, depth first, each one once. So the profile object comes first, the parameters come before the rows, and a list of a page before the next list. `Cyclic` answers when the walk comes to an object that it has not finished. A missing object that the walk would reach later does not answer then. Of a manifest only the profile object and the record are opened here, in this order. Its other objects are opened by the use that needs them (section 13).
+1. **Objects.** For an object: that it is there, its ID, its header or envelope, its kind, its bytes from first to last. A value of `schemas/air-se3` in it, also a port beside a link and a channel of the summary, is read at its place, with the refusals of phase 2 there. The payload of an auxiliary value is read at its place, before bytes that are left over after it. `instance` is checked at its row, after the last field of the row. `dictionary` is checked after the last byte of its page. The form of an `air-meaning`, then the number and the kinds of its dependencies, are checked after the last byte of that object. So bytes that are left over answer before a wrong `dictionary`, form or dependency. An object is read whole before the first object that it names. These are then opened in the order in which its fields name them, depth first, each one once. So the profile object comes first, the parameter tree comes before the exits and the row tree, and a list of a page before the next list. `Cyclic` answers when the walk comes to an object that it has not finished. A missing object that the walk would reach later does not answer then. Of a manifest only the profile object and the record are opened here, in this order. Its other objects are opened by the use that needs them (section 13).
 2. **Records.** Only after all objects of the whole record, with all children and bodies. For each region from the leaves up, in the order in which the walk finished them, each step over the whole region before the next one:
    - the strict spelling: bits, last results, links to a token that is left out,
    - the links, with the shared list as the pages of gaps really hold it: every source and port, that exactly the rows with enough references are shared, and that there are as many exits as yields,
    - the order of the rows,
-   - the cuts: every page of rows, of gaps and of a list ends where section 8 says. What counts is the number of items that a page really has, not the number beside its ID,
+   - the cuts of the parameter pages and of the lists above them, then their tree, by the same rules as below,
+   - the remaining cuts: every page of rows, of gaps and of a list ends where section 8 says. What counts is the number of items that a page really has, not the number beside its ID,
    - the trees: the one byte of an empty tree is 0. The number in an entry is at least 1 and is the number of items below it, also the row count that a page of rows gives itself. The total is the sum and the count in the head. No list level stands above a single page. All these are `NotCanonical`, reason `tree`.
 
    Then the checks of section 13.1 there, phases 4 to 6. Then the summary. A digest that a dependency names is compared when that object is rebuilt, so before the regions that use the definition.

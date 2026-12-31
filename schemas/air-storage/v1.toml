@@ -1,4 +1,4 @@
-# Stored records of the model language, packing 04, schema version 1.
+# Stored records of the model language, packing 05, schema version 1.
 #
 # README.md holds the rules in words. The fields that carry meaning are bytes of
 # schemas/air-se3. The storage digest covers the exact bytes of both files.
@@ -19,7 +19,7 @@
 version = 1
 
 [format]
-packing = 4
+packing = 5
 language_schema = "air-se3"
 storage_context = "w1 air-storage/1 schema"
 schema_files = [
@@ -56,6 +56,7 @@ id = "BLAKE3-256, plain mode, over u64 length of the tag, tag, u64 length of the
 tag = "mf-object/1 "
 types = [
   "air-region",
+  "air-parameters",
   "air-rows",
   "air-list",
   "air-gaps",
@@ -66,16 +67,30 @@ types = [
 
 [object.air-region]
 fields = [
-  "header: raw(4d462d41495204)",
+  "header: raw(4d462d41495205)",
   "profile: id",
   "boundary: t(region_boundary)",
-  "parameters: many t(port)",
+  "parameter_count: n",
+  "parameters: tree of air-parameters",
   "exits: id of kind 3",
   "row_count: n",
   "rows: tree of air-rows",
   "shared_count: n",
   "gaps: tree of air-gaps",
   "summary: id of kind 6",
+]
+
+[object.air-parameters]
+fields = [
+  "types: many t(type)",
+  "entries: many parameter",
+]
+
+[object.parameter]
+fields = [
+  "type_index: n",
+  "role: t(role)",
+  "name: t(option(text(text)))",
 ]
 
 [object.tree]
@@ -352,7 +367,7 @@ when = "An object reaches itself."
 [[refusal]]
 name = "NotCanonical"
 reason = "dictionary"
-when = "A list of a page is not unique in the order of first use."
+when = "A list of a page is not unique in the order of first use, an entry goes unused or an index is outside the list."
 [[refusal]]
 name = "NotCanonical"
 reason = "cut"
