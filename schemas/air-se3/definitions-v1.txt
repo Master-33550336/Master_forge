@@ -284,7 +284,7 @@ definition core.weights/digits@1
 element W: u64 u32 u16 u8: none
 operand W[R,P]
 result i64[R,C]
-setting base: number u64 2 none: required
+setting base: number u64 2 9223372036854775807: required
 setting count: number u64 1 64: required
 setting high: number bool: required
 setting twos: number bool: required
@@ -317,7 +317,7 @@ operand S[R,C]
 operand S[R,G]
 operand F[R,G]
 result F[R,C]
-setting group: number u64 1 none: required
+setting group: number u64 1 9223372036854775807: required
 rule table
 need and(equal(at(shape(1), int(0)), at(shape(0), int(0))), equal(shape(2), shape(1))) else ShapeMismatch
 need and(less(mul(sub(at(shape(1), int(1)), int(1)), setting(0)), at(shape(0), int(1))), not(less(mul(at(shape(1), int(1)), setting(0)), at(shape(0), int(1))))) else ShapeMismatch
