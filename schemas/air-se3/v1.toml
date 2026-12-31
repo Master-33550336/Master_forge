@@ -841,7 +841,7 @@ when = "The schema digest is not the one this reader was built for."
 phase = 2
 name = "LimitExceeded"
 reason = "count or length"
-when = "A count, a length or a depth is over its limit."
+when = "A count, a length or a depth of an encoded value is over its limit."
 [[refusal]]
 phase = 2
 name = "Malformed"
@@ -1122,6 +1122,11 @@ phase = 5
 name = "NotCanonical"
 reason = "spelling"
 when = "In a scope or in entry a conditioned constraint without a premise where equal can stand."
+[[refusal]]
+phase = 5
+name = "LimitExceeded"
+reason = "count or length"
+when = "At row step 11 a rule expansion exceeds rule_operations, rule_visits or rule_live_bytes."
 [[refusal]]
 phase = 5
 name = "LimitExceeded"

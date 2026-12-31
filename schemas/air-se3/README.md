@@ -662,7 +662,7 @@ A reader gives exactly one answer. It works in phases. The first phase that find
 2. **Bytes.** The rest of the exchange from the first byte to the last, then each entry in the order of the table against the type of its tag. Fields are read in order, depth first. At one value: first the count against its limit, then the count against the bytes left (each field needs at least 8 bytes), then the count against the type, then each field. For a sum the tag comes before the fields. For a set or a table all entries are read, then `Duplicate` is looked for, then the order. `NotCanonical`, reason `spelling`, is checked after a value is read whole: a `dim`, a `constraint`, a `length`, a `setting_type`, a `start` or a `reset`, with the rule for its own case. What may not stand in `entry` is checked after the `interface` is read whole, and a reset that repeats its start after the `region` is read whole.
 3. **Table.** Order and doubles of the table were checked in phase 2. Then for each entry in order: its digest. Then for each entry in order and each digest in it in field order: that it is there with the right tag. Then cycles. Then surplus.
 4. **Definitions.** Each M, in the order of the table: `form`, `binders` (the variables, then the unit classes, then the numbers of the lengths), `defaults`, each operand and each result as at one port below, the lengths (`unbound length`, `multiple length sources`, then their ranges as at a declaration below), the constraints as at a scope below, `rule`, `dependencies`, the numbers in the claims. The check of its body is phase 5 for that region, then the admitted types and the claims.
-5. **Regions.** From the leaves up: a region after the regions of its children and of the bodies its rows use, else in the order of the table. In one region: the parameters in order, the scope, `states`, `starts`, `resets`, `interface`, then each row in canonical order, then the yields. Then over the whole region, each step looking at the whole region before the next one begins: `StateMisused` for the state links, then a State among the constants of `map`, `scan` or `while`, Keys, tokens, `Unsupported`, reason `element type`, if no combination of element types is left (section 6.3), the nesting, the strict chain, the numbers of the lengths. For Keys and for tokens look first at the sliced operands, sequences and constants of `map`, `scan` and `while`, then at the number of uses.
+5. **Regions.** Check the three expansion counters of section 13.4 here at step 11 of each row. A dangling digest in phase 3 and an invalid definition in phase 4 therefore answer before any expansion excess. Within phase 5 the first error in region and row order wins, including a dangling port or another excess. From the leaves up: a region after the regions of its children and of the bodies its rows use, else in the order of the table. In one region: the parameters in order, the scope, `states`, `starts`, `resets`, `interface`, then each row in canonical order, then the yields. Then over the whole region, each step looking at the whole region before the next one begins: `StateMisused` for the state links, then a State among the constants of `map`, `scan` or `while`, Keys, tokens, `Unsupported`, reason `element type`, if no combination of element types is left (section 6.3), the nesting, the strict chain, the numbers of the lengths. For Keys and for tokens look first at the sliced operands, sequences and constants of `map`, `scan` and `while`, then at the number of uses.
 6. **Rights.** Section 6.13, in the order of the table.
 7. **Program.** Section 5.6, no element variable, no Key primitive, only if the root is used as a program.
 
@@ -676,13 +676,13 @@ At one row, in this order. Each step looks at the whole row before the next one 
 2. The number of settings (`PortMismatch`).
 3. Each setting in slot order: its type and range (`SettingInvalid`), then for a `length` a number that does not exist (`Dangling`), a divisor below 1, `ProductTooLarge`, an open product and a negative length, as at a port. Then the instance (`SettingInvalid`).
 4. `AxisRepeated`, in slot order.
-5. The number of children, then of operands, then of results (`PortMismatch`).
+5. The number of children, then of operands, then of results (`PortMismatch`). Evaluate the repeat and emit counts here for arity only.
 6. Each operand reference: it is a parameter of this region, or a node with this result port (`Dangling`, reason `port`).
 7. Each result port by itself, as above.
 8. Element types, operands then results (`Unsupported`).
 9. Units (`UnitMismatch`), then floors (`FloorMismatch`), in the same order.
 10. Shapes, operands then results: constructor, rank, then each axis (`ShapeMismatch`). A State where the rule has no State is `StateMisused`, here and in every comparison of two types. Then, for form 0, what follows after this list.
-11. `constraints` of the definition in the order of the set, each in the three steps of an entry at a child (below), then the instructions of a table in order. The first `need` that is false answers with its own name. `ProductTooLarge` comes at the first expression that reaches it.
+11. `constraints` of the definition in the order of the set, each in the three steps of an entry at a child (below). After the constraints and before any rule work, check the three expansion counters of section 13.4 for this use, including the count expressions once each. Then apply the rule, taking the instructions of a table in order. The first `need` that is false answers with its own name. `ProductTooLarge` comes at the first expression that reaches it.
 12. The lengths that the row leaves without a source, or with two.
 13. For `switch`: an index from a `const` row that is outside (`SwitchIndexOutside`).
 
@@ -722,7 +722,19 @@ A fault is part of the meaning. A stop by a budget, a missing device, a broken c
 
 #### One rule expansion
 
-Check all three limits before expanding a rule at one use. At the first excess refuse with `LimitExceeded`, reason `count or length` (phase 2). Stop without a claim. This refusal is not a fault and gives no value. Check before adding or multiplying counts so that overflow cannot make a count pass.
+Check all three limits before expanding a rule at one use, in phase 5 at row step 11 after its constraints (section 13.1). At the first excess refuse with `LimitExceeded`, reason `count or length`. Stop without a claim. This refusal is not a fault and gives no value. Phase 2 still checks the limits on encoded values. Check before adding or multiplying counts so that overflow cannot make a count pass.
+
+In each example below one row would exceed an expansion limit. Earlier and later refer to the order in section 13.1, including region order. A row that exceeds a limit answers with `LimitExceeded`, reason `count or length`, at that row.
+
+| Other error | Phase that answers | First error reported |
+|---|---:|---|
+| A missing digest link | 3 | `Dangling`, reason `digest` |
+| An invalid definition form | 4 | `DefinitionInvalid`, reason `form` |
+| A dangling operand in an earlier row | 5 | `Dangling`, reason `port` |
+| A dangling operand in a later row | 5 | The first row over its limit |
+| A second excess in a later row | 5 | The first row over its limit |
+
+In the same row a dangling operand at step 6 precedes the expansion check.
 
 The counters start at zero for one use of a `match`, `elementwise` or `table` rule. Count the initial values first. Check the signature repeat and the emit count once each when present, then the rule in order through its last invocation, then a separate reduction if present. Stop at the first decided failure. Decoding, matching the signature, registration proofs, the surrounding graph, tensor data and work inside an invoked body are outside this count. A primitive or an external worker has no expansion by these rules.
 
@@ -743,7 +755,7 @@ Keep one shape list for every operand and every declared result, including repea
 | setting `literal` | 0 | 0 | 8 | handle only, regardless of the payload |
 | setting `common` | 0 | 0 | 8 | handle only |
 
-**Expressions.** Charge the visit and an 8-byte frame on entry. Keep the frame and the results of all direct children reached so far, including every loop body result. Charge the extra operations and the result bytes in the table when the expression returns, while the frame and those children are still live. Then replace them by the result alone. A failure that unwinds a frame keeps its visits and completed child charges but adds no result or return charges for that frame. Section 5.7 governs symbolic values. When the result is an open reference or a marker for no value, charge 8 for that result.
+**Expressions.** Charge the visit and an 8-byte frame on entry. Keep the frame and the results of all direct children reached so far, including every loop body result. Charge the extra operations and the result bytes in the table when the expression returns, while the frame and those children are still live. Then replace them by the result alone. A failure that unwinds a frame keeps its visits and completed child charges but adds no result or return charges for that frame. For a symbolic choice, a failed first arm has no value. Still count the second arm. A limit stops the check immediately, even in a symbolic arm. Section 5.7 governs symbolic values. When the result is an open reference or a marker for no value, charge 8 for that result.
 
 For `pairs(a,b)` count the immediate pairs of two materialized lists of equal length, zero otherwise. Count the whole outer length even on an early difference. This operation charge never descends into nested items or digit components. Equality itself still compares the values under section 5.7.
 
