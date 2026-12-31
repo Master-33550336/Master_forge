@@ -417,7 +417,7 @@ The types are `int` (i64), `bool`, `digit` and lists of one type. An empty list 
 
 A setting `number` is read as an exact `int`, or as a `bool` if its dtype is bool. `numbers` and `axes` are lists of `int`. A `length` setting is its value. A `literal`, an optional setting and a float setting cannot be read.
 
-Parts are evaluated from the left. A list has at most 256 entries. Every number that is reached fits i64. That no reached expression fails (a place outside, a divisor below 1, a value not found, a number outside i64) is proven when the definition is registered. If one fails later, the definition is wrong: the run stops without an answer and its claims are withdrawn. It is no fault of the program.
+Parts are evaluated from the left. A list has at most 256 entries. Check a generated list or shape when it is made, in phase 4 for a definition and phase 5 for a use (section 13.4). Every number that is reached fits i64. That no reached expression fails (a place outside, a divisor below 1, a value not found, a number outside i64) is proven when the definition is registered. If one fails later, the definition is wrong: the run stops without an answer and its claims are withdrawn. It is no fault of the program.
 
 ### 6.7 How many results
 
@@ -661,7 +661,7 @@ A reader gives exactly one answer. It works in phases. The first phase that find
 1. **Envelope.** Size, then the outer count of fields and the bytes of the profile and schema fields, then the profile text, then the schema digest.
 2. **Bytes.** The rest of the exchange from the first byte to the last, then each entry in the order of the table against the type of its tag. Fields are read in order, depth first. At one value: first the count against its limit, then the count against the bytes left (each field needs at least 8 bytes), then the count against the type, then each field. For a sum the tag comes before the fields. For a set or a table all entries are read, then `Duplicate` is looked for, then the order. `NotCanonical`, reason `spelling`, is checked after a value is read whole: a `dim`, a `constraint`, a `length`, a `setting_type`, a `start` or a `reset`, with the rule for its own case. What may not stand in `entry` is checked after the `interface` is read whole, and a reset that repeats its start after the `region` is read whole.
 3. **Table.** Order and doubles of the table were checked in phase 2. Then for each entry in order: its digest. Then for each entry in order and each digest in it in field order: that it is there with the right tag. Then cycles. Then surplus.
-4. **Definitions.** Each M, in the order of the table: `form`, `binders` (the variables, then the unit classes, then the numbers of the lengths), `defaults`, each operand and each result as at one port below, the lengths (`unbound length`, `multiple length sources`, then their ranges as at a declaration below), the constraints as at a scope below, `rule`, `dependencies`, the numbers in the claims. The check of its body is phase 5 for that region, then the admitted types and the claims.
+4. **Definitions.** Each M, in the order of the table: `form`, `binders` (the variables, then the unit classes, then the numbers of the lengths), `defaults`, each operand and each result as at one port below, the lengths (`unbound length`, `multiple length sources`, then their ranges as at a declaration below), the constraints as at a scope below, `rule`, `dependencies`, the numbers in the claims. At `rule` check each list and shape generated while checking the definition (section 13.4). The check of its body is phase 5 for that region, then the admitted types and the claims.
 5. **Regions.** Check the three expansion counters of section 13.4 here at step 11 of each row. A dangling digest in phase 3 and an invalid definition in phase 4 therefore answer before any expansion excess. Within phase 5 the first error in region and row order wins, including a dangling port or another excess. From the leaves up: a region after the regions of its children and of the bodies its rows use, else in the order of the table. In one region: the parameters in order, the scope, `states`, `starts`, `resets`, `interface`, then each row in canonical order, then the yields. Then over the whole region, each step looking at the whole region before the next one begins: `StateMisused` for the state links, then a State among the constants of `map`, `scan` or `while`, Keys, tokens, `Unsupported`, reason `element type`, if no combination of element types is left (section 6.3), the nesting, the strict chain, the numbers of the lengths. For Keys and for tokens look first at the sliced operands, sequences and constants of `map`, `scan` and `while`, then at the number of uses.
 6. **Rights.** Section 6.13, in the order of the table.
 7. **Program.** Section 5.6, no element variable, no Key primitive, only if the root is used as a program.
@@ -676,13 +676,13 @@ At one row, in this order. Each step looks at the whole row before the next one 
 2. The number of settings (`PortMismatch`).
 3. Each setting in slot order: its type and range (`SettingInvalid`), then for a `length` a number that does not exist (`Dangling`), a divisor below 1, `ProductTooLarge`, an open product and a negative length, as at a port. Then the instance (`SettingInvalid`).
 4. `AxisRepeated`, in slot order.
-5. The number of children, then of operands, then of results (`PortMismatch`). Evaluate the repeat and emit counts here for arity only.
+5. The number of children, then of operands, then of results (`PortMismatch`). Evaluate the repeat and emit counts here for arity only. Check each list generated by these expressions here.
 6. Each operand reference: it is a parameter of this region, or a node with this result port (`Dangling`, reason `port`).
 7. Each result port by itself, as above.
 8. Element types, operands then results (`Unsupported`).
 9. Units (`UnitMismatch`), then floors (`FloorMismatch`), in the same order.
 10. Shapes, operands then results: constructor, rank, then each axis (`ShapeMismatch`). A State where the rule has no State is `StateMisused`, here and in every comparison of two types. Then, for form 0, what follows after this list.
-11. `constraints` of the definition in the order of the set, each in the three steps of an entry at a child (below). After the constraints and before any rule work, check the three expansion counters of section 13.4 for this use, including the count expressions once each. Then apply the rule, taking the instructions of a table in order. The first `need` that is false answers with its own name. `ProductTooLarge` comes at the first expression that reaches it.
+11. `constraints` of the definition in the order of the set, each in the three steps of an entry at a child (below). After the constraints and before any rule work, check the three expansion counters of section 13.4 for this use, including the count expressions once each. Check generated lists and shapes as they are made. Then apply the rule, taking the instructions of a table in order. The first `need` that is false answers with its own name. `ProductTooLarge` comes at the first expression that reaches it.
 12. The lengths that the row leaves without a source, or with two.
 13. For `switch`: an index from a `const` row that is outside (`SwitchIndexOutside`).
 
@@ -718,7 +718,35 @@ A fault is part of the meaning. A stop by a budget, a missing device, a broken c
 
 ### 13.4 Limits
 
-`[limit]` holds the largest allowed value. The largest value passes, one more is refused with `LimitExceeded`. `text`, `rule_text` and `literal_bytes` count bytes. `type_depth`, `length_depth` and `expression_depth` count nested values of `type`, `dim` or `constraint`, and `expr` or `expr_type`. A value without one of its kind inside has depth 1. A reader checks a count before it allocates. It works without recursion of the machine, so that the depth of a hostile record cannot break it. A user or a request may set lower limits. They are no part of the format, and their refusal says so.
+A maximum in `[limit]` is inclusive. Check counts before allocation. A reader works without recursion of the machine, so that the depth of a hostile record cannot break it. A user or a request may set lower limits. They are no part of the format, and their refusal says so.
+
+#### Where limits are checked
+
+Each line gives the phase, refusal and reason for the indicated check. A writer checks the submitted values in phase 2 as in section 13.1, then definitions and regions at the same steps as a reader. An exchange it produces must also fit the envelope and all field limits. The phase depends on the check being made. A generated list has no encoded count to check in phase 2.
+
+| Limit | Where checked | Phase | Refusal | Reason |
+|---|---|---:|---|---|
+| `exchange_bytes` | Whole exchange, before reading fields | 1 | `LimitExceeded` | `exchange bytes` |
+| `text`, `rule_text`, `literal_bytes`, `preimage_bytes` | Bytes of each encoded field, including each literal separately | 2 | `LimitExceeded` | `count or length` |
+| `axes`, `ports`, `results`, `children`, `channels`, `settings`, `setting_items` | Encoded list count at each field that names the limit | 2 | `LimitExceeded` | `count or length` |
+| `elements`, `domain`, `lengths`, `constraints`, `sources_per_length` | Encoded list or set count | 2 | `LimitExceeded` | `count or length` |
+| `instructions`, `rule_items`, `faults`, `commuting_pairs`, `promises`, `dependencies`, `states`, `exchange_rows` | Encoded list count, including the items of a list constructor | 2 | `LimitExceeded` | `count or length` |
+| `type_depth`, `length_depth`, `expression_depth` | Encoded depth of type, length or expression values | 2 | `LimitExceeded` | `count or length` |
+| `rows` | Writer, submitted rows in one region before dropping any | 2 | `LimitExceeded` | `count or length` |
+| `rule_items` | Each generated metadata list or shape during definition checking, including count expressions | 4 | `LimitExceeded` | `count or length` |
+| `results` | Repeat or emit arity during definition checking | 4 | `PortMismatch` | `count` |
+| `minimum_delay` | State delay below the minimum, at `states` | 5 | `StateMisused` | `state` |
+| `split` | A split setting above its declared maximum at row step 3 | 5 | `SettingInvalid` | `type` |
+| `rule_items` | Each list generated in a repeat or emit count at row step 5 | 5 | `LimitExceeded` | `count or length` |
+| `results` | Repeat or emit arity at row step 5, including a split within its setting range | 5 | `PortMismatch` | `count` |
+| `rule_items` | Each generated metadata list or shape at row step 11, including a view or a reduction | 5 | `LimitExceeded` | `count or length` |
+| `rule_operations`, `rule_visits`, `rule_live_bytes` | One expansion at row step 11, after constraints and before rule work | 5 | `LimitExceeded` | `count or length` |
+| `region_depth` | Nesting of regions, section 10.5 | 5 | `LimitExceeded` | `nesting` |
+| `constraint_only_lengths` | Lengths left for numbering, before trying orders in section 5.1 | 5 | `LimitExceeded` | `tied lengths` |
+
+The depth groups count nested values along one path. They count `type`, then in a separate group `dim` and `constraint` together, and in another group `expr` and `expr_type` together. The first value of a group has depth 1. The exchange table counts records. It has no row count for an individual region (sections 3 and 12). Stored row counts follow the storage schema, section 15, step 1 (`LimitExceeded`, reason `limit`).
+
+A list or shape made by a rule may have 256 entries, including when the expression is evaluated to determine arity. The limit applies separately at every level. For a required u8 setting in 1 to 2, `count(range(add(int(254), setting(0))))` fits throughout. Replacing 254 by 255 still fits the encoding. The list of 257 at setting 2 refuses the definition in phase 4. A reached limit stops even behind an undecided condition. A skipped arm generates nothing.
 
 #### One rule expansion
 
