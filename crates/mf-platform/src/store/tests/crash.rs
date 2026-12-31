@@ -581,7 +581,7 @@ fn packed_object_upgrade_preserves_every_backing() {
         kill_at(&root.0, "open", point);
         let db = inspect(&root);
         let version = db
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap();
         assert_eq!(version, if point == "migration published" { 8 } else { 5 });
         assert_eq!(objects(&db), original);
@@ -597,7 +597,7 @@ fn packed_object_upgrade_preserves_every_backing() {
             assert_eq!(
                 store
                     .db
-                    .query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+                    .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
                 8
             );
