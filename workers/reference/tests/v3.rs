@@ -46,7 +46,7 @@ fn multi_sequence_reverse_keeps_positions_and_axis() {
     let result = run_control(
         scan,
         &args,
-        &[args[0].ty.clone()],
+        std::slice::from_ref(&args[0].ty),
         &[child(vec![ty(&[2]); 2], vec![ty(&[2])])],
         |_, j, items| {
             visits.push(j);

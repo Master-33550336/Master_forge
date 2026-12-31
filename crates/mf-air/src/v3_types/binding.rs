@@ -417,10 +417,7 @@ impl Signature {
             match r {
                 OperandRule::One(p) => pairs.push((&p.ty, args.get(i).ok_or(COUNT)?)),
                 OperandRule::Group(n)
-                    if i + 1 == self.operands.len() && args.len() - i >= index(*n)? =>
-                {
-                    ()
-                }
+                    if i + 1 == self.operands.len() && args.len() - i >= index(*n)? => {}
                 _ => return Err(COUNT),
             }
         }
@@ -433,10 +430,7 @@ impl Signature {
             match r {
                 ResultRule::One(p) => pairs.push((&p.ty, results.get(i).ok_or(COUNT)?)),
                 ResultRule::Group(n)
-                    if i + 1 == self.results.len() && results.len() - i >= index(*n)? =>
-                {
-                    ()
-                }
+                    if i + 1 == self.results.len() && results.len() - i >= index(*n)? => {}
                 ResultRule::Repeat(p, count) if self.results.len() == 1 && !results.is_empty() => {
                     // Other count expressions have already run in the table evaluator.
                     if results.len() > 65536
