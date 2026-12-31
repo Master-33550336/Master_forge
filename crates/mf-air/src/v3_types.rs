@@ -317,3 +317,85 @@ pub enum Comparison {
     False,
     Unknown,
 }
+
+/// A resource stop is separate from every fault named by an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Fault(Fault),
+    Limit,
+}
+impl From<Refusal> for Stop {
+    fn from(e: Refusal) -> Self {
+        if e == LARGE || e == LIMIT {
+            Self::Limit
+        } else {
+            Self::Fault(Fault::ShapeMismatch)
+        }
+    }
+}
+mod binding;
+mod sources;
+pub use sources::RowSources;
+mod composition;
+mod dimensions;
+pub use binding::Checks;
+pub use composition::{Decision, Outcome, Unknown};
+
+/// A record error, as distinct from a fault at a reached row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub kind: &'static str,
+    pub reason: &'static str,
+    pub binder: Option<u64>,
+    pub sites: Vec<Source>,
+}
+impl Refusal {
+    const fn new(kind: &'static str, reason: &'static str) -> Self {
+        Self {
+            kind,
+            reason,
+            binder: None,
+            sites: Vec::new(),
+        }
+    }
+    fn at(mut self, k: u64, sites: &[Source]) -> Self {
+        self.binder = Some(k);
+        self.sites = sites.to_vec();
+        self
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({}), check the declared ports and length sources",
+            self.kind, self.reason
+        )?;
+        if let Some(k) = self.binder {
+            write!(f, " for length {k} at {:?}", self.sites)?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Refusal {}
+type Result<T> = std::result::Result<T, Refusal>;
+const SHAPE: Refusal = Refusal::new("ShapeMismatch", "shape");
+const UNBOUND: Refusal = Refusal::new("ShapeMismatch", "unbound length");
+const MULTIPLE: Refusal = Refusal::new("ShapeMismatch", "multiple length sources");
+const EMPTY: Refusal = Refusal::new("ShapeMismatch", "empty range");
+const LARGE: Refusal = Refusal::new("ProductTooLarge", "i64");
+const LIMIT: Refusal = Refusal::new("LimitExceeded", "count or length");
+const SPELLING: Refusal = Refusal::new("NotCanonical", "spelling");
+const DANGLING: Refusal = Refusal::new("Dangling", "port");
+const COUNT: Refusal = Refusal::new("PortMismatch", "count");
+const SETTING: Refusal = Refusal::new("SettingInvalid", "type");
+const AXIS: Refusal = Refusal::new("AxisMissing", "axis");
+const STATE: Refusal = Refusal::new("StateMisused", "state");
+const UNIT: Refusal = Refusal::new("UnitMismatch", "unit");
+const ELEMENT: Refusal = Refusal::new("Unsupported", "element type");
+
+fn index(n: u64) -> Result<usize> {
+    usize::try_from(n).map_err(|_| LIMIT)
+}
+mod control;
+pub use control::{AxisOrigin, arithmetic_fault, elementwise, reshape};

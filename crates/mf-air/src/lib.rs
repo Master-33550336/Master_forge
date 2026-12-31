@@ -77,6 +77,7 @@ mod validate;
 /// Inspection surface for consumers that never execute or lower an operation.
 pub mod inspection {
     pub use crate::registry::{Entry, lock};
+    pub use crate::v3_types;
     use crate::{Arena, SemDigest};
     pub use crate::{
         DType, Definition, Error, Kind, Limits, MAX_REGION_DEPTH, MAX_TYPE_DEPTH, Reader, View,
@@ -196,3 +197,5 @@ pub mod learning;
 
 /// Positional types, length declarations and control settings of air-se/3.
 pub mod v3_types;
+
+pub mod side;

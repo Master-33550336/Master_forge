@@ -74,7 +74,7 @@ impl<'a> Domain<'a> {
     }
     /// From all conditions of each design, the sizes of two of them that are equal, and
     /// the ranges of all.
-    fn of(
+    pub(crate) fn of(
         designs: impl IntoIterator<Item = Conditions<'a>>,
         links: &'a [[Dim; 2]],
         ranges: Ranges,

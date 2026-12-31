@@ -28,7 +28,7 @@ const AUTOREGRESSIVE: Error =
 
 /// The ceiling of a slot comes from its declared class alone. A writing axis
 /// makes the slot autoregressive, and no declared class widens that.
-fn declared(role: &Role) -> Result<Option<u8>, Error> {
+pub(crate) fn declared(role: &Role) -> Result<Option<u8>, Error> {
     match role {
         Role::Mechanism(Slot {
             class: InfoFlow::DerivedFromRegions,

@@ -1,0 +1,1192 @@
+use mf_air::v3_types::Length as Declaration;
+use mf_air::v3_types::{Dim::*, *};
+
+fn open(n: usize) -> Scope {
+    Scope {
+        lengths: vec![Declaration::Open(None); n],
+        ..Default::default()
+    }
+}
+fn tensor(e: DType, dims: &[Dim]) -> Type {
+    Type::Tensor(
+        Precision {
+            element: Element::Concrete(e),
+            floor: None,
+            unit: None,
+        },
+        dims.iter()
+            .cloned()
+            .map(|dim| Axis {
+                dim,
+                role: AxisRole::None,
+            })
+            .collect(),
+    )
+}
+fn array(dims: &[Dim]) -> Type {
+    tensor(DType::I32, dims)
+}
+fn port(ty: Type) -> Port {
+    Port {
+        ty,
+        role: Role::Value,
+        name: None,
+    }
+}
+fn signature() -> Signature {
+    Signature {
+        elements: vec![],
+        operands: vec![],
+        results: vec![],
+        settings: vec![],
+        lengths: vec![],
+        constraints: vec![],
+        children: ChildRule::Exactly(0),
+    }
+}
+fn product(x: Dim, y: Dim) -> Dim {
+    Product(Box::new(x), Box::new(y))
+}
+#[test]
+fn stored_comparison_and_proof_are_separate() {
+    let p = product(Length(1), Length(2));
+    let mut scope = open(3);
+    assert_eq!(
+        scope
+            .check_shape(std::slice::from_ref(&p))
+            .unwrap_err()
+            .reason,
+        "shape"
+    );
+    scope.constraints.push(Constraint::Conditioned {
+        left: Length(0),
+        right: p.clone(),
+        premises: vec![],
+    });
+    let flip = product(Length(2), Length(1));
+    assert_eq!(p.compare(&flip), Ok(Comparison::True));
+    assert!(scope.check_shape(std::slice::from_ref(&flip)).is_ok());
+    assert_eq!(Length(0).compare(&flip), Ok(Comparison::Unknown));
+    let proof = scope.compose(&Length(0), &flip, 10000).unwrap();
+    assert!(matches!(proof.outcome, Outcome::Implied(_)));
+    assert!(proof.guard.is_some());
+    assert_eq!(proof.run(&[4, 2, 2]), Ok(()));
+    assert_eq!(
+        proof.run(&[3, 2, 2]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+    let scope = open(2);
+    assert_eq!(
+        scope
+            .compose(&Length(0), &Length(1), 10000)
+            .unwrap()
+            .outcome,
+        Outcome::RuntimeSpecialised
+    );
+    assert_eq!(
+        scope
+            .compose(&Literal(2), &Literal(3), 10000)
+            .unwrap()
+            .outcome,
+        Outcome::Inconsistent
+    );
+    assert_eq!(
+        scope.compose(&Length(0), &Length(1), 0).unwrap().outcome,
+        Outcome::Unknown(Unknown::Budget)
+    );
+    assert_eq!(
+        scope
+            .compose(&Length(0), &Literal(i64::MAX), 10000)
+            .unwrap()
+            .outcome,
+        Outcome::Unknown(Unknown::SolverUnknown)
+    );
+}
+#[test]
+fn product_limits_survive_zero_and_open_lengths() {
+    let s = open(1);
+    for first in [Length(0), Literal(0)] {
+        assert_eq!(
+            s.check_shape(&[first, Literal(1 << 32), Literal(1 << 31)])
+                .unwrap_err()
+                .kind,
+            "ProductTooLarge"
+        );
+    }
+    let zero = Scale(0, Box::new(Length(0)));
+    let nested = product(product(zero.clone(), Literal(i64::MAX)), Literal(2));
+    assert_eq!(nested.extent(&[1]).unwrap_err().kind, "ProductTooLarge");
+    assert_eq!(
+        s.check_shape(&[product(zero, Literal(i64::MAX)), Literal(2)])
+            .unwrap_err()
+            .kind,
+        "ProductTooLarge"
+    );
+    assert_eq!(
+        Quotient(Box::new(Length(0)), 0)
+            .compare(&Length(0))
+            .unwrap_err()
+            .reason,
+        "shape"
+    );
+    assert_eq!(
+        Add(Box::new(Length(0)), Box::new(Literal(0))).compare(&Length(0)),
+        Ok(Comparison::Unknown)
+    );
+}
+#[test]
+fn operand_source_is_not_chosen_by_occurrence_or_by_sample() {
+    let mut sig = signature();
+    sig.operands = vec![
+        OperandRule::One(port(array(&[Literal(2), Length(0)]))),
+        OperandRule::One(port(array(&[Length(0)]))),
+    ];
+    sig.lengths = vec![vec![Source::Operand {
+        port: 0,
+        path: vec![1],
+    }]];
+    let bind = |sig: &Signature, a, b| {
+        sig.bind(&[array(&[Literal(2), a]), array(&[b])], &[], &[], &open(2))
+    };
+    for n in [0, 3] {
+        assert_eq!(
+            bind(&sig, Literal(n), Literal(n)).unwrap().bindings,
+            [Literal(n)]
+        );
+    }
+    assert_eq!(
+        bind(&sig, Literal(3), Literal(4)).unwrap_err().reason,
+        "shape"
+    );
+    let check = bind(&sig, Length(0), Length(1)).unwrap();
+    assert!(check.can_stop());
+    assert_eq!(check.run(&[3, 4]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    assert_eq!(check.run(&[0, 0]), Ok(()));
+    sig.lengths[0].push(Source::Setting(0));
+    assert_eq!(
+        bind(&sig, Literal(3), Literal(3)).unwrap_err().reason,
+        "multiple length sources"
+    );
+    sig.lengths[0].clear();
+    assert_eq!(
+        bind(&sig, Literal(3), Literal(3)).unwrap_err().reason,
+        "unbound length"
+    );
+}
+#[test]
+fn control_slices_all_sequences_and_checks_all_branches() {
+    let scan = Control::Scan {
+        carries: 0,
+        sequences: 2,
+        axis: 1,
+        reverse: true,
+    };
+    let x = array(&[Literal(2), Literal(3)]);
+    let item = array(&[Literal(2)]);
+    let body = Boundary {
+        parameters: vec![item.clone(), item.clone()],
+        yields: vec![item.clone()],
+        ..Default::default()
+    };
+    let args = [x.clone(), x.clone()];
+    assert!(
+        scan.check(&args, &args[..1], std::slice::from_ref(&body), None)
+            .is_ok()
+    );
+    assert_eq!(
+        Control::Map { sliced: 0, axis: 1 }
+            .check(&args, &args[..1], &[body], None)
+            .unwrap_err()
+            .kind,
+        "SettingInvalid"
+    );
+    let switch = Control::Switch;
+    let args = [array(&[])];
+    let children = [Boundary {
+        yields: vec![item.clone()],
+        ..Default::default()
+    }];
+    assert_eq!(
+        switch
+            .check(&args, std::slice::from_ref(&item), &children, Some(-1))
+            .unwrap_err()
+            .kind,
+        "SwitchIndexOutside"
+    );
+    assert!(
+        switch
+            .check(&args, &[item], &children, None)
+            .unwrap()
+            .can_stop()
+    );
+}
+#[test]
+fn named_integer_faults_are_in_the_meaning() {
+    for name in ["add", "sub", "mul", "neg", "square", "convert"] {
+        let expected = if name == "convert" {
+            Fault::NotExact
+        } else {
+            Fault::IntegerOverflow
+        };
+        assert_eq!(
+            arithmetic_fault(name, DType::U64, DType::I8),
+            Some(expected)
+        );
+        assert_eq!(arithmetic_fault(name, DType::F32, DType::F32), None);
+    }
+}
+#[test]
+fn setting_result_and_nested_paths_bind_before_comparison() {
+    let mut sig = signature();
+    sig.settings = vec![SettingType::Length(0)];
+    sig.lengths = vec![vec![Source::Setting(0)]];
+    let defaults = [Presence::Default(Setting::Length(Literal(4)))];
+    for (given, want) in [(None, 4), (Some(Setting::Length(Literal(0))), 0)] {
+        let settings = sig.resolve_settings(&defaults, &[given]).unwrap();
+        assert_eq!(
+            sig.bind(&[], &[], &settings, &open(0)).unwrap().bindings,
+            [Literal(want)]
+        );
+    }
+    assert_eq!(
+        sig.resolve_settings(&[Presence::Required], &[None])
+            .unwrap_err()
+            .kind,
+        "SettingInvalid"
+    );
+    sig.settings.clear();
+    let nested = |dim| {
+        Type::State(Box::new(Type::Tuple(vec![
+            array(&[]),
+            array(&[Literal(3), dim]),
+        ])))
+    };
+    sig.results = vec![ResultRule::One(port(nested(Length(0))))];
+    sig.lengths = vec![vec![Source::Result {
+        port: 0,
+        path: vec![0, 1, 1],
+    }]];
+    assert_eq!(
+        sig.bind(&[], &[nested(Literal(2))], &[], &open(0))
+            .unwrap()
+            .bindings,
+        [Literal(2)]
+    );
+    assert_eq!(
+        sig.bind(&[], &[nested(Length(0))], &[], &open(0))
+            .unwrap_err()
+            .reason,
+        "unbound length"
+    );
+    sig.lengths[0][0] = Source::Result {
+        port: 0,
+        path: vec![0, 1, 0],
+    };
+    assert_eq!(
+        sig.bind(&[], &[nested(Literal(2))], &[], &open(0))
+            .unwrap_err()
+            .reason,
+        "unbound length"
+    );
+}
+#[test]
+fn child_can_bind_yields_but_program_needs_a_source() {
+    let child = Boundary {
+        scope: open(1),
+        yields: vec![array(&[Length(0)])],
+        ..Default::default()
+    };
+    assert_eq!(child.check_root().unwrap_err().reason, "unbound length");
+    assert_eq!(
+        child.bind(&[], &[array(&[Literal(3)])]).unwrap().bindings,
+        [Literal(3)]
+    );
+    let child = Boundary {
+        scope: open(1),
+        yields: vec![array(&[Length(0)]); 3],
+        ..Default::default()
+    };
+    for dims in [
+        [Length(0), Literal(2), Literal(3)],
+        [Literal(3), Length(0), Literal(2)],
+        [Literal(2), Literal(3), Length(0)],
+    ] {
+        assert_eq!(
+            child
+                .bind(&[], &dims.map(|x| array(&[x])))
+                .unwrap_err()
+                .reason,
+            "shape"
+        );
+    }
+}
+#[test]
+fn producer_range_checked_before_use_and_at_substitution() {
+    let mut sig = signature();
+    sig.operands = vec![
+        OperandRule::One(port(array(&[Length(0)]))),
+        OperandRule::One(port(array(&[]))),
+    ];
+    sig.results = vec![ResultRule::One(port(array(&[Length(1)])))];
+    let range = Range {
+        low: Literal(2),
+        high: Some(Length(0)),
+    };
+    sig.lengths = vec![
+        vec![Source::Operand {
+            port: 0,
+            path: vec![0],
+        }],
+        vec![Source::Fresh(Fresh::Builtin {
+            computation: "prefix".into(),
+            inputs: vec![0, 1],
+            range,
+            guard: Guard::WithinRange,
+            fault: Fault::ShapeMismatch,
+            site: 0,
+        })],
+    ];
+    let caller = Scope {
+        lengths: vec![Declaration::Fresh(Range {
+            low: Literal(2),
+            high: Some(Literal(2)),
+        })],
+        constraints: vec![],
+    };
+    let bind = |n| {
+        sig.bind(
+            &[array(&[Literal(n)]), array(&[])],
+            &[array(&[Length(0)])],
+            &[],
+            &caller,
+        )
+    };
+    assert_eq!(bind(1).unwrap_err().reason, "empty range");
+    let checks = bind(2).unwrap();
+    assert!(checks.can_stop());
+    assert_eq!(checks.run(&[2]), Ok(()));
+    assert_eq!(checks.run(&[1]), Err(Stop::Fault(Fault::ShapeMismatch)));
+}
+
+#[test]
+fn conditional_products_and_bounds_are_scoped() {
+    let product = product(Length(1), Length(2));
+    let mut s = open(3);
+    s.constraints.push(Constraint::Conditioned {
+        left: Length(0),
+        right: product.clone(),
+        premises: vec![Constraint::Divisible(Length(1), 2)],
+    });
+    let d = s.compose(&Length(0), &product, 10000).unwrap();
+    assert_eq!(d.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert_eq!(d.run(&[7, 3, 2]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    assert_eq!(d.run(&[6, 3, 2]), Ok(()));
+    s.constraints.push(Constraint::Divisible(Length(1), 2));
+    assert!(matches!(
+        s.compose(&Length(0), &product, 10000).unwrap().outcome,
+        Outcome::Implied(_)
+    ));
+    let mut s = open(3);
+    s.constraints.push(Constraint::Equal(Length(1), Length(2)));
+    assert!(s.check_shape(std::slice::from_ref(&product)).is_err());
+    s.lengths[2] = Declaration::Open(Some(Range {
+        low: Literal(0),
+        high: Some(Literal(3)),
+    }));
+    s.check_shape(std::slice::from_ref(&product)).unwrap();
+    let nested = product_of_three();
+    s.lengths[0] = s.lengths[2].clone();
+    let decision = s.compose(&nested, &Literal(4), 10000).unwrap();
+    assert_eq!(decision.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert_eq!(
+        decision.run(&[2, 2, 2]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+    let large = open(1)
+        .compose(&Length(0), &Literal(1_i64 << 32), 10000)
+        .unwrap();
+    assert_eq!(large.run(&[0]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    assert_eq!(large.run(&[1_i64 << 32]), Ok(()));
+}
+fn product_of_three() -> Dim {
+    product(Length(0), product(Length(1), Length(2)))
+}
+
+#[test]
+fn scope_refusals_and_substitution_precedence() {
+    let check = |c: Constraint| {
+        Scope {
+            constraints: vec![c],
+            ..open(2)
+        }
+        .validate(&[])
+        .unwrap_err()
+    };
+    assert_eq!(
+        check(Constraint::Equal(Length(0), Length(2))).kind,
+        "Dangling"
+    );
+    assert_eq!(
+        check(Constraint::Equal(Length(0), Literal(-1))).reason,
+        "shape"
+    );
+    assert_eq!(
+        check(Constraint::Equal(Literal(0), Literal(1))).reason,
+        "shape"
+    );
+    assert_eq!(
+        check(Constraint::Equal(Literal(0), Literal(0))).reason,
+        "spelling"
+    );
+    assert_eq!(check(Constraint::Divisible(Length(0), 0)).reason, "shape");
+    assert_eq!(
+        check(Constraint::Conditioned {
+            left: Length(0),
+            right: Length(1),
+            premises: vec![]
+        })
+        .reason,
+        "spelling"
+    );
+    assert_eq!(
+        check(Constraint::Equal(Length(0), product(Length(0), Length(1)))).reason,
+        "shape"
+    );
+    assert_eq!(
+        check(Constraint::Within(
+            Length(0),
+            Range {
+                low: Literal(3),
+                high: Some(Literal(2))
+            }
+        ))
+        .reason,
+        "empty range"
+    );
+    let mut s = open(2);
+    s.lengths[0] = Declaration::Fresh(Range {
+        low: Literal(0),
+        high: Some(Length(1)),
+    });
+    assert_eq!(
+        s.validate(&[Constraint::Equal(Length(0), Length(1))])
+            .unwrap_err()
+            .reason,
+        "unbound length"
+    );
+    let checks = Control::Call.check(
+        &[],
+        &[array(&[Literal(1)])],
+        &[Boundary {
+            scope: Scope {
+                lengths: vec![Declaration::Open(Some(Range {
+                    low: Literal(2),
+                    high: None,
+                }))],
+                constraints: vec![],
+            },
+            yields: vec![array(&[Length(0)])],
+            ..Default::default()
+        }],
+        None,
+    );
+    assert_eq!(checks.unwrap_err().reason, "shape");
+}
+#[test]
+fn switch_index_domains_and_branches() {
+    let result = array(&[]);
+    let good = Boundary {
+        yields: vec![result.clone()],
+        ..Default::default()
+    };
+    let results = [result];
+    let branches = [good.clone(), good.clone()];
+    let check = |ty, idx| Control::Switch.check(&[ty], &results, &branches, idx);
+    for e in [DType::I32, DType::I64, DType::U32, DType::U64] {
+        for i in [-1, 0, 1, 2, i128::from(u64::MAX)] {
+            let checked = check(tensor(e, &[]), Some(i));
+            if (0..2).contains(&i) {
+                assert!(checked.unwrap().can_stop());
+            } else {
+                assert_eq!(checked.unwrap_err().kind, "SwitchIndexOutside");
+            }
+        }
+    }
+    for e in [DType::U8, DType::I16, DType::Bool, DType::F32] {
+        assert_eq!(check(tensor(e, &[]), None).unwrap_err().kind, "Unsupported");
+    }
+    assert_eq!(
+        check(array(&[Literal(1)]), None).unwrap_err().reason,
+        "shape"
+    );
+    assert_eq!(
+        Control::Switch
+            .check(&[array(&[])], &results, &[], None)
+            .unwrap_err()
+            .kind,
+        "PortMismatch"
+    );
+    let invalid = Boundary {
+        scope: open(1),
+        ..good.clone()
+    };
+    for (op, ty) in [
+        (Control::Switch, array(&[])),
+        (Control::Cond, tensor(DType::Bool, &[])),
+    ] {
+        assert_eq!(
+            op.check(&[ty], &results, &[good.clone(), invalid.clone()], Some(0))
+                .unwrap_err()
+                .reason,
+            "unbound length"
+        );
+    }
+    let mut unit = array(&[]);
+    if let Type::Tensor(p, _) = &mut unit {
+        p.unit = Some("cm".into());
+    }
+    assert_eq!(check(unit, None).unwrap_err().kind, "UnitMismatch");
+}
+#[test]
+fn no_lane_or_arm_exports_fresh_but_a_call_bind_is_shared() {
+    let range = Range {
+        low: Literal(0),
+        high: Some(Literal(4)),
+    };
+    let decl = Declaration::Fresh(range.clone());
+    let child = Boundary {
+        scope: Scope {
+            lengths: vec![decl.clone()],
+            constraints: vec![],
+        },
+        yields: vec![array(&[Length(0)]); 2],
+        ..Default::default()
+    };
+    let results = vec![array(&[Length(2)]); 2];
+    let checks = Control::Call
+        .check(&[], &results, std::slice::from_ref(&child), None)
+        .unwrap();
+    assert_eq!(checks.children[0].fresh, [(0, 2)]);
+    let mut distinct = child.clone();
+    distinct.scope.lengths.push(decl);
+    distinct.yields[1] = array(&[Length(1)]);
+    assert_eq!(
+        Control::Call
+            .check(&[], &results, &[distinct], None)
+            .unwrap_err()
+            .reason,
+        "multiple length sources"
+    );
+    assert_eq!(
+        Control::Cond
+            .check(
+                &[tensor(DType::Bool, &[])],
+                &results,
+                &[child.clone(), child.clone()],
+                None
+            )
+            .unwrap_err()
+            .reason,
+        "multiple length sources"
+    );
+    let body = Boundary {
+        parameters: vec![array(&[])],
+        ..child
+    };
+    for op in [
+        Control::Map { sliced: 1, axis: 0 },
+        Control::Scan {
+            carries: 0,
+            sequences: 1,
+            axis: 0,
+            reverse: false,
+        },
+    ] {
+        let err = op
+            .check(
+                &[array(&[Literal(0)])],
+                &[
+                    array(&[Literal(0), Length(0)]),
+                    array(&[Literal(0), Length(0)]),
+                ],
+                std::slice::from_ref(&body),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.reason, "multiple length sources");
+    }
+}
+#[test]
+fn writing_is_a_use_rule_not_a_length_or_name() {
+    use mf_air::{InfoFlow, Slot, Writing};
+    let s = Slot {
+        kind: "opaque-name".into(),
+        class: InfoFlow::ScanState,
+        writing: Some(Writing {
+            port: 0,
+            axis: 0,
+            backward: false,
+        }),
+    };
+    for reverse in [false, true] {
+        let scan = Control::Scan {
+            carries: 0,
+            sequences: 2,
+            axis: 0,
+            reverse,
+        };
+        let a = AxisOrigin::Known(vec![(0, 1)]);
+        assert!(scan.check_writing(&s, &[a.clone(), a.clone()]).is_ok());
+        assert_eq!(
+            scan.check_writing(&s, &[a.clone(), AxisOrigin::Known(vec![(0, 0)])])
+                .is_err(),
+            reverse
+        );
+        assert!(scan.check_writing(&s, &[a, AxisOrigin::Unknown]).is_err());
+    }
+}
+
+#[test]
+fn repeated_result_is_a_source_at_every_nesting_level() {
+    for n in 1..=3 {
+        for path in [vec![0], vec![0, 0], vec![0, 1, 0, 0]] {
+            let make = |d| match path.len() {
+                1 => array(&[d]),
+                2 => Type::State(Box::new(array(&[d]))),
+                _ => Type::State(Box::new(Type::Tuple(vec![
+                    array(&[]),
+                    Type::Tuple(vec![array(&[d])]),
+                ]))),
+            };
+            let mut sig = signature();
+            sig.results
+                .push(ResultRule::Repeat(port(make(Length(0))), Expr::Int(n)));
+            sig.lengths.push(vec![Source::Result {
+                port: 0,
+                path: path.clone(),
+            }]);
+            let mut types = vec![make(Literal(3)); n as usize];
+            assert_eq!(
+                sig.bind(&[], &types, &[], &open(0)).unwrap().bindings,
+                [Literal(3)]
+            );
+            if n > 1 {
+                types[n as usize - 1] = make(Literal(4));
+                assert_eq!(
+                    sig.bind(&[], &types, &[], &open(0)).unwrap_err().reason,
+                    "shape"
+                );
+            }
+            sig.lengths[0] = vec![Source::Fresh(Fresh::Builtin {
+                computation: "prefix".into(),
+                inputs: vec![],
+                range: Range {
+                    low: Literal(0),
+                    high: Some(Literal(4)),
+                },
+                guard: Guard::WithinRange,
+                fault: Fault::ShapeMismatch,
+                site: 0,
+            })];
+            let scope = Scope {
+                lengths: vec![Declaration::Fresh(Range {
+                    low: Literal(0),
+                    high: Some(Literal(4)),
+                })],
+                constraints: vec![],
+            };
+            assert_eq!(
+                sig.bind(&[], &vec![make(Length(0)); n as usize], &[], &scope)
+                    .unwrap()
+                    .fresh,
+                [(0, 0)]
+            );
+        }
+    }
+}
+
+#[test]
+fn repeat_guards_survive_a_total_body_promise() {
+    for (count, n) in [
+        (Expr::Int(1), 1),
+        (Expr::Int(2), 2),
+        (Expr::Int(3), 3),
+        (Expr::Setting(0), 2),
+    ] {
+        let mut sig = signature();
+        let mut settings = vec![];
+        if matches!(count, Expr::Setting(_)) {
+            sig.settings
+                .push(SettingType::Number(DType::I64, None, None));
+            settings.push(Some(Setting::Number(
+                DType::I64,
+                (n as i64).to_le_bytes().to_vec(),
+            )));
+        }
+        sig.results.push(ResultRule::Repeat(
+            port(tensor(DType::I64, &[Length(0)])),
+            count,
+        ));
+        sig.lengths.push(vec![Source::Result {
+            port: 0,
+            path: vec![0],
+        }]);
+        let types = (0..n)
+            .map(|k| tensor(DType::I64, &[Length(k as u64)]))
+            .collect::<Vec<_>>();
+        let check = sig.bind(&[], &types, &settings, &open(n)).unwrap();
+        assert_eq!(check.can_stop(), n > 1);
+        assert_eq!(
+            check.run(&[3, 4, 3]),
+            if n > 1 {
+                Err(Stop::Fault(Fault::ShapeMismatch))
+            } else {
+                Ok(())
+            }
+        );
+        if n == 3 {
+            let mut types = types;
+            types[1] = tensor(DType::I64, &[Literal(3)]);
+            types[2] = tensor(DType::I64, &[Literal(4)]);
+            assert_eq!(
+                sig.bind(&[], &types, &settings, &open(n))
+                    .unwrap_err()
+                    .reason,
+                "shape"
+            );
+        }
+    }
+}
+
+#[test]
+fn bounded_search_distinguishes_impossible_from_unproved() {
+    let bounded = |n| {
+        Declaration::Open(Some(Range {
+            low: Literal(0),
+            high: Some(Literal(n)),
+        }))
+    };
+    let scope = Scope {
+        lengths: vec![bounded(2), bounded(3)],
+        constraints: vec![],
+    };
+    assert_eq!(
+        scope
+            .compose(&Length(0), &Literal(3), 100000)
+            .unwrap()
+            .outcome,
+        Outcome::Inconsistent
+    );
+    assert_eq!(
+        scope
+            .compose(&product(Length(0), Length(1)), &Literal(7), 100000)
+            .unwrap()
+            .outcome,
+        Outcome::Inconsistent
+    );
+    let mut scope = scope;
+    scope
+        .constraints
+        .push(Constraint::Equal(Length(0), Length(1)));
+    let d = scope.compose(&Length(0), &Length(1), 100000).unwrap();
+    assert!(matches!(d.outcome, Outcome::Implied(_)));
+    assert_eq!(d.run(&[1, 2]), Err(Stop::Fault(Fault::ShapeMismatch)));
+}
+#[test]
+fn fresh_is_unavailable_until_its_unique_producer() {
+    let range = Range {
+        low: Literal(0),
+        high: Some(Literal(2)),
+    };
+    let caller = Scope {
+        lengths: vec![Declaration::Fresh(range.clone())],
+        constraints: vec![],
+    };
+    let mut rows = caller.rows().unwrap();
+    assert_eq!(
+        rows.admit(&[], &[array(&[Length(0)])], &[], &Checks::default())
+            .unwrap_err()
+            .reason,
+        "unbound length"
+    );
+    assert_eq!(
+        rows.admit(
+            &[],
+            &[],
+            &[Some(Setting::Length(Length(0)))],
+            &Checks::default()
+        )
+        .unwrap_err()
+        .reason,
+        "unbound length"
+    );
+    assert_eq!(rows.finish().unwrap_err().reason, "unbound length");
+    let mut sig = signature();
+    sig.results.push(ResultRule::One(port(array(&[Length(0)]))));
+    sig.lengths.push(vec![Source::Fresh(Fresh::Builtin {
+        computation: "prefix".into(),
+        inputs: vec![],
+        range,
+        guard: Guard::WithinRange,
+        fault: Fault::ShapeMismatch,
+        site: 0,
+    })]);
+    let result = [array(&[Length(0)])];
+    let checks = sig.bind(&[], &result, &[], &caller).unwrap();
+    assert_eq!(checks.run(&[-1]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    rows.admit(&[], &result, &[], &checks).unwrap();
+    assert_eq!(
+        rows.admit(&[], &result, &[], &checks).unwrap_err().reason,
+        "multiple length sources"
+    );
+    rows.admit(&result, &[], &[], &Checks::default()).unwrap();
+    rows.finish().unwrap();
+    sig.lengths[0] = vec![Source::Fresh(Fresh::Row {
+        row: 0,
+        result: 0,
+        path: vec![0],
+    })];
+    assert_eq!(
+        sig.bind(&[], &result, &[], &caller).unwrap_err().reason,
+        "unbound length"
+    );
+    assert!(
+        sig.bind_body(&[], &result, &[], &caller, &rows)
+            .unwrap()
+            .can_stop()
+    );
+    sig.lengths[0] = vec![Source::Fresh(Fresh::Row {
+        row: 1,
+        result: 0,
+        path: vec![0],
+    })];
+    assert_eq!(
+        sig.bind_body(&[], &result, &[], &caller, &rows)
+            .unwrap_err()
+            .reason,
+        "unbound length"
+    );
+}
+
+#[test]
+fn elementwise_body_and_reshape_keep_their_own_checks() {
+    let x = array(&[Literal(2), Literal(3)]);
+    let checked = elementwise(&[x.clone(), x]).unwrap();
+    assert_eq!(checked.bindings[0].extent(&[]), Ok(6));
+    let h = reshape(&[Length(0), Length(1)], &[Length(2)]).unwrap();
+    assert!(h.can_stop());
+    assert_eq!(h.run(&[2, 3, 6]), Ok(()));
+    assert_eq!(h.run(&[2, 3, 7]), Err(Stop::Fault(Fault::ElementCount)));
+    assert_eq!(
+        reshape(&[Literal(3)], &[Literal(4)]).unwrap_err().kind,
+        "ElementCount"
+    );
+    assert!(
+        !reshape(&[Literal(2), Literal(3)], &[Literal(6)])
+            .unwrap()
+            .can_stop()
+    );
+    let s = reshape(&[Literal(0), Literal(i64::MAX), Literal(2)], &[Literal(0)]);
+    assert_eq!(s.unwrap_err().kind, "ProductTooLarge");
+}
+#[test]
+fn program_ranges_and_entry_are_checked_without_assumptions() {
+    let mut scope = open(1);
+    scope.lengths[0] = Declaration::Open(Some(Range {
+        low: Literal(1),
+        high: Some(Literal(10)),
+    }));
+    scope
+        .constraints
+        .push(Constraint::Equal(Length(0), Literal(5)));
+    let root = Boundary {
+        scope,
+        parameters: vec![array(&[Length(0)])],
+        entry: vec![Constraint::Divisible(Length(0), 2)],
+        ..Default::default()
+    };
+    let checks = root.entry_checks().unwrap();
+    assert_eq!(checks.run(&[4]), Ok(()));
+    for n in [-1, 0, 3, 12] {
+        assert_eq!(checks.run(&[n]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    }
+    assert_eq!(
+        root.bind(&[array(&[Literal(4)])], &[]).unwrap_err().reason,
+        "shape"
+    );
+}
+
+#[test]
+fn repeated_cut_uses_all_earlier_axes_and_rejects_linear_constants() {
+    let args = [array(&[Length(0)]), array(&[Literal(2)])];
+    let mut body = Boundary {
+        parameters: vec![array(&[]); 2],
+        yields: vec![array(&[])],
+        ..Default::default()
+    };
+    let scan = Control::Scan {
+        carries: 0,
+        sequences: 2,
+        axis: 0,
+        reverse: false,
+    };
+    let output = [array(&[Literal(2)])];
+    let child = std::slice::from_ref(&body);
+    assert_eq!(
+        scan.check(&args, &[array(&[Literal(3)])], child, None)
+            .unwrap_err()
+            .reason,
+        "shape"
+    );
+    let check = scan.check(&args, &output, child, None).unwrap();
+    assert!(check.can_stop());
+    assert_eq!(check.run(&[3]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    assert_eq!(check.run(&[2]), Ok(()));
+    assert_eq!(
+        scan.check(&args, &[array(&[])], child, None)
+            .unwrap_err()
+            .kind,
+        "AxisMissing"
+    );
+    assert_eq!(
+        scan.check(&args[..1], &output, child, None)
+            .unwrap_err()
+            .kind,
+        "PortMismatch"
+    );
+    let none = Control::Scan {
+        carries: 0,
+        sequences: 0,
+        axis: 0,
+        reverse: false,
+    };
+    assert_eq!(
+        none.check(&args, &output, child, None).unwrap_err().kind,
+        "SettingInvalid"
+    );
+    for (ty, error) in [
+        (Type::Key("threefry2x32".into(), 1), "KeyReused"),
+        (Type::State(Box::new(array(&[]))), "StateMisused"),
+        (Type::Token(Channel::Named("event".into())), "TokenMisused"),
+    ] {
+        let mut all = args.to_vec();
+        all.push(ty.clone());
+        body.parameters.push(ty);
+        assert_eq!(
+            scan.check(&all, &output, std::slice::from_ref(&body), None)
+                .unwrap_err()
+                .kind,
+            error
+        );
+        body.parameters.pop();
+    }
+}
+
+#[test]
+fn unit_floor_and_element_must_match_at_repeated_tensor_positions() {
+    let ty = |element, unit: Option<&str>, floor| {
+        Type::Tensor(
+            Precision {
+                element,
+                floor,
+                unit: unit.map(String::from),
+            },
+            vec![],
+        )
+    };
+    let concrete = |floor| ty(Element::Concrete(DType::F32), Some("cm"), floor);
+    let mut sig = signature();
+    sig.elements.push(ElementVariable {
+        domain: vec![DType::F32],
+        unit_class: Some(0),
+    });
+    let variable = ty(Element::Variable(0), None, None);
+    sig.operands.push(OperandRule::One(port(variable.clone())));
+    sig.results.push(ResultRule::One(port(variable)));
+    let bad = ty(Element::Concrete(DType::I32), None, None);
+    assert_eq!(
+        sig.bind(
+            std::slice::from_ref(&bad),
+            std::slice::from_ref(&bad),
+            &[],
+            &open(0)
+        )
+        .unwrap_err()
+        .kind,
+        "Unsupported"
+    );
+    let bind = |out| sig.bind(&[concrete(None)], &[out], &[], &open(0));
+    assert!(bind(concrete(None)).is_ok());
+    assert_eq!(
+        bind(concrete(Some(DType::F64))).unwrap_err().kind,
+        "FloorMismatch"
+    );
+    assert_eq!(
+        bind(ty(Element::Concrete(DType::F32), None, None))
+            .unwrap_err()
+            .kind,
+        "UnitMismatch"
+    );
+    assert_eq!(
+        bind(ty(Element::Concrete(DType::I32), None, None))
+            .unwrap_err()
+            .kind,
+        "Unsupported"
+    );
+}
+#[test]
+fn entry_equalities_bound_both_caller_ports_and_settings() {
+    let mut s = open(4);
+    for i in [2, 3] {
+        s.lengths[i] = Declaration::Open(Some(Range {
+            low: Literal(0),
+            high: Some(Literal(5)),
+        }));
+    }
+    let entry = [
+        Constraint::Equal(Length(0), Length(2)),
+        Constraint::Equal(Length(1), Length(3)),
+    ];
+    let p = product(Length(0), Length(1));
+    let mut sig = signature();
+    sig.results = vec![ResultRule::One(port(array(&[Length(0)])))];
+    sig.lengths = vec![vec![Source::Result {
+        port: 0,
+        path: vec![0],
+    }]];
+    let result = [array(std::slice::from_ref(&p))];
+    assert_eq!(sig.bind(&[], &result, &[], &s).unwrap_err().reason, "shape");
+    let checks = sig.bind_with_entry(&[], &result, &[], &s, &entry).unwrap();
+    assert_eq!(checks.bindings, std::slice::from_ref(&p));
+    sig.settings.push(SettingType::Length(0));
+    sig.lengths[0] = vec![Source::Setting(0)];
+    let settings = [Some(Setting::Length(p.clone()))];
+    assert!(
+        sig.bind_with_entry(&[], &result, &settings, &s, &entry)
+            .is_ok()
+    );
+    assert!(s.compose_with_entry(&p, &Literal(1), 100, &entry).is_ok());
+    let decision = s
+        .compose_with_entry(&Length(0), &Length(2), 10000, &entry)
+        .unwrap();
+    assert!(matches!(decision.outcome, Outcome::Implied(used) if used.contains(&entry[0])));
+    assert_eq!(decision.guard, Some(entry[0].clone()));
+    s.constraints.push(Constraint::Equal(Length(3), p));
+    assert!(s.rows().is_err());
+    s.rows_with_entry(&entry).unwrap().finish().unwrap();
+}
+
+#[test]
+fn runtime_product_overflow_is_a_limit_even_for_empty_tensors() {
+    let x = [Literal(0), Length(0), Length(1)];
+    let checks = reshape(&x, &[Literal(0)]).unwrap();
+    assert!(!checks.can_stop());
+    assert_eq!(checks.run(&[i64::MAX, 1]), Ok(()));
+    assert_eq!(checks.run(&[i64::MAX, 2]), Err(Stop::Limit));
+    let checks = reshape(&[Length(0), Length(1)], &[Literal(2)]).unwrap();
+    assert_eq!(checks.run(&[2, 2]), Err(Stop::Fault(Fault::ElementCount)));
+    assert_eq!(checks.run(&[i64::MAX, 2]), Err(Stop::Limit));
+    let scope = open(1);
+    let decision = scope
+        .compose(&Scale(2, Box::new(Length(0))), &Literal(2), 1000)
+        .unwrap();
+    assert_eq!(decision.run(&[2]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    assert_eq!(decision.run(&[i64::MAX]), Err(Stop::Limit));
+}
+
+#[test]
+fn empty_fresh_ranges_are_refused_on_calls_even_when_unused() {
+    let child = Boundary {
+        parameters: vec![array(&[Length(0)])],
+        yields: vec![array(&[])],
+        scope: Scope {
+            lengths: vec![
+                Declaration::Open(None),
+                Declaration::Fresh(Range {
+                    low: Literal(2),
+                    high: Some(Length(0)),
+                }),
+            ],
+            constraints: vec![],
+        },
+        entry: vec![],
+    };
+    assert_eq!(
+        child
+            .bind(&[array(&[Literal(1)])], &[array(&[])])
+            .unwrap_err()
+            .reason,
+        "empty range"
+    );
+    let checks = child.bind(&[array(&[Literal(2)])], &[array(&[])]).unwrap();
+    assert!(checks.can_stop());
+    assert!(checks.guards.is_empty());
+    assert_eq!(checks.run(&[]), Ok(()));
+}
+
+#[test]
+fn an_explicit_equality_to_a_setting_is_not_an_extra_source() {
+    let mut sig = signature();
+    sig.operands
+        .push(OperandRule::One(port(array(&[Length(0)]))));
+    sig.settings.push(SettingType::Length(0));
+    sig.lengths.push(vec![
+        Source::Operand {
+            port: 0,
+            path: vec![0],
+        },
+        Source::Setting(0),
+    ]);
+    let check = |s: &Signature, n| {
+        s.bind(
+            &[array(&[Literal(3)])],
+            &[],
+            &[Some(Setting::Length(Literal(n)))],
+            &open(0),
+        )
+    };
+    for n in [3, 4] {
+        assert_eq!(
+            check(&sig, n).unwrap_err().reason,
+            "multiple length sources"
+        );
+    }
+    sig.lengths[0].pop();
+    assert!(check(&sig, 3).is_ok());
+    assert_eq!(check(&sig, 4).unwrap_err().reason, "shape");
+}
+
+#[test]
+fn each_precision_check_covers_the_whole_row_before_shape_checks() {
+    let mut sig = signature();
+    let mut cm = tensor(DType::F32, &[]);
+    if let Type::Tensor(p, _) = &mut cm {
+        p.unit = Some("cm".into());
+    }
+    sig.operands = vec![OperandRule::One(port(cm.clone())); 2];
+    sig.results = vec![ResultRule::One(port(cm.clone()))];
+    let mut low = cm.clone();
+    if let Type::Tensor(p, _) = &mut low {
+        p.floor = Some(DType::F16);
+    }
+    let args = [low, tensor(DType::F32, &[])];
+    assert_eq!(
+        sig.bind(&args, &[array(&[])], &[], &open(0))
+            .unwrap_err()
+            .kind,
+        "Unsupported"
+    );
+    assert_eq!(
+        sig.bind(&args, std::slice::from_ref(&cm), &[], &open(0))
+            .unwrap_err()
+            .kind,
+        "UnitMismatch"
+    );
+    let args = [tensor(DType::F32, &[Literal(3)]), cm];
+    assert_eq!(
+        sig.bind(&args, &[array(&[])], &[], &open(0))
+            .unwrap_err()
+            .kind,
+        "Unsupported"
+    );
+}
