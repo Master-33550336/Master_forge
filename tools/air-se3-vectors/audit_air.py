@@ -5,6 +5,7 @@ Rebuild every preimage with the second writer, including references. Reject
 any other bytes rather than silently treating them as valid context.
 """
 import re
+from copy import deepcopy
 from math import prod
 
 from schema_data import AIR, SPEC, digest
@@ -54,6 +55,46 @@ def state_region(data):
         yield R.spelling
 
 
+def signature_port(raw,formal,rank):
+    # Read the entire port of the supported one(port) signature. The
+    # enclosing meaning is packed again below, checking every other byte.
+    entry, = split(raw)
+    encoded, = split(entry[4:])
+    t,role,name = split(encoded)
+    result = deepcopy(formal)
+    errors = []
+    if tag(t)==5:
+        result[0] = ['term','expr']
+        errors.append(R.signature_operation)
+    if role!=pack('role',['value']):
+        result[1] = ['input']
+    if name!=pack('option(text(text))',None):
+        result[2] = 'y'
+    if result[1]!=['value'] or result[2] is not None:
+        errors.append(R.signature_role)
+    if tag(t)==0:
+        precision,axes = split(t[4:])
+        _,floor,unit = split(precision)
+        if unit!=pack('option(text(text))',None):
+            assert role==pack('role',['value']) and name==pack('option(text(text))',None)
+            assert axes==pack('list(axis, axes)',formal[0][2]) and not tag(floor)
+            result[0][1][2] = 's'
+            errors.append(R.signature_unit)
+        first = split(split(axes)[0])[0]
+        if tag(first)==0:
+            i = int.from_bytes(split(first[4:])[0],'little')
+            result[0][2][0][0] = ['length',i]
+            if i>=rank:
+                errors.append(R.signature_dangling)
+        if tag(floor):
+            result[0][1][1] = ['f32']
+            errors.append(R.signature_floor)
+        if tag(first)==4:
+            result[0][2][0][0] = ['quotient',['length',0],0]
+            errors.append(R.signature_shape)
+    return result,errors
+
+
 def definition(data,body,formal,rank):
     m = split(data)
     sig = split(m[4])
@@ -69,7 +110,9 @@ def definition(data,body,formal,rank):
     deps = [[['region'],body]] if split(m[16]) else []
     claim = [True] if tag(m[14]) else None
     name = 'copy_fixture' if rank==1 else 'two_lengths'
-    signature = [[[domain,0 if rank==1 else None]],[['one',formal]],[['one',formal]],[],
+    operand,operand_errors = signature_port(sig[1],formal,rank)
+    result,result_errors = signature_port(sig[2],formal,rank)
+    signature = [[[domain,0 if rank==1 else None]],[['one',operand]],[['one',result]],[],
                  sources,constraints,['exactly',0]]
     expected = [SCHEMA,'mf.test',name,1,signature,defaults,rule,['tokenwise'],
                 [[],False,True,['pure'],['none']],['respects'],['elementwise'],[],
@@ -82,6 +125,8 @@ def definition(data,body,formal,rank):
         yield R.binders
     if defaults:
         yield R.defaults
+    yield from operand_errors
+    yield from result_errors
     if not all(sources):
         yield R.signature_unbound
     if any(len(slot)>1 for slot in sources):

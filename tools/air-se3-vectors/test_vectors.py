@@ -7,7 +7,7 @@ from verify import pack
 
 class Bytes(unittest.TestCase):
     def test_freeze(self):
-        self.assertEqual(freeze(AIR).hex(), 'fb81e777c908b4068bce2adf0733fd199111b323743b0e6659b263def38e8228')
+        self.assertEqual(freeze(AIR).hex(), '32e475604103d0810688b0b5e6676d12b42a76704a6a49bc64176761d2a55882')
         self.assertEqual(freeze(STORE).hex(), 'e7e9615cc339f0fb2b9b5b5cc27498fddd6e4e30234b5f1b1e11ca221760989b')
         self.assertEqual(digest(b'').hex(), 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262')
 
@@ -35,12 +35,12 @@ class Records(unittest.TestCase):
     def test_worked(self):
         from records import worked, exchange
         for first, ordered, view, plain in [
-            (True, 'c2c3254530acaf760199510e67109210be2b90bb50b6c15736c0eba45e9518e4',
-             '1822c0bfe92410e57ad645f261439c2cc5e5f3394534b69ad4637db7f4bf754b',
-             'af2062c121e3bf8ef95e73553ccacdff098dde403dfa6edfa2634801604498de'),
-            (False, 'd5db6c919bcbf58dca1d80e1e71c2cc9921bacddf5e2032e54f9a4fb91c31e74',
-             '044be9171ececb08de503e4ffb2e51265ea74769d0d4189daa533a5d4ae85dc2',
-             '9f9f5e1e528e364a2af01afacfa3a092ec78f6669bade081b42ab343caf23202')]:
+            (True, 'e85946b1fe58f44b885115b69a6ed73a45a5da75a8b924ed826787ee2c406e5d',
+             '9c6b2236ffc345d4d3f4de35909221b5e407a989c1c3f9bcc74e5be5cda16e76',
+             '45d62ae29d730911d4d92c36477e3a645b970ecfad4a9bd57ef1b4cd00d52958'),
+            (False, '36063f1e17cf09359cd293c9ab972a8b69bc204f07b228f8d8cee048d0cd89ab',
+             '49ef7ef05571376211b5a67ffa0cd8ccc9ba83fdb1f5d36ba80dc5b0b10ff835',
+             '56f039e89dc5ea14b34d5c08313c8e715540b1df2d25a0f18b8f5cd304d369c4')]:
             region = worked(first)
             self.assertEqual(region.root, '0x' + ordered)
             self.assertEqual(region.view, '0x' + view)
@@ -54,9 +54,9 @@ class Storage(unittest.TestCase):
         from storage import Store, chain
         from records import worked
         for graph, expected in [
-            (worked(True), '331ad498ebd38ee1c9386b5d92d9361731b75f49fe323e436ff793a55cd4e5ef'),
-            (worked(False), 'd6048577e087be40d4dc7ac762010a8ab109311f55b625b90743108355c0f646'),
-            (chain(300, 7), '6a6b003896f5577490a7fdbe0c34a92c0d61b1f940719a66182bfbe544f89ee2')]:
+            (worked(True), 'b23c825c1322c74a32971473b4058e69c9ee3a6f826199737c5ec472ec0d52ca'),
+            (worked(False), '317ad8400e01e405ce6637a879910c1962f4b354d0057b2b1ae4a8cfea25c5f1'),
+            (chain(300, 7), '59fde7ac93517f9d2ffcbd1fc04aaf8570a41773388d98219a153e7a8b6cc437')]:
             self.assertEqual(Store().region(graph).hex(), expected)
 
     def test_cuts(self):
@@ -568,7 +568,7 @@ class Corpus(unittest.TestCase):
         from audit_doubles import audit
         import json
         files = self.files
-        self.assertEqual(audit(files),193)
+        self.assertEqual(audit(files),198)
         changed = {**files,'refusals':json.loads(json.dumps(files['refusals']))}
         cases = {r['id']:r for r in changed['refusals']}
         for key in ('control-row-10-b','control-row-11-a','precedence-row-10','precedence-row-11'):
@@ -591,11 +591,11 @@ class Corpus(unittest.TestCase):
         rows['summary-before-root']['root'] = '0x'+'12'*32
         with self.assertRaises(ValueError) as caught:
             audit({**self.files,'refusals':list(rows.values())})
-        self.assertIn('2 of 193',str(caught.exception))
+        self.assertIn('2 of 198',str(caught.exception))
         for key in ('width-before-duplicate','bad-region-before-reset'):
             self.assertIn(key,str(caught.exception))
         rows['summary-before-root']['root'] = rows[rows['summary-before-root']['controls'][0]]['root']
-        with self.assertRaisesRegex(ValueError,'3 of 193'):
+        with self.assertRaisesRegex(ValueError,'3 of 198'):
             audit({**self.files,'refusals':list(rows.values())})
 
     def test_generator_rule_changes_fail_replay(self):
@@ -726,3 +726,27 @@ class Corpus(unittest.TestCase):
                 first = validate(changed,{},{}).first
                 self.assertEqual(first[0],field)
                 self.assertEqual(first[1:],(rule.schema,rule.phase,rule.name,rule.reason))
+
+    def test_definition_port_phases(self):
+        from audit_air import exchange
+        from rules import R
+        rows = {r['id']:r for r in self.files['refusals']}
+        for case,answer in [('unit',R.signature_unit),('type',R.signature_operation),
+                            ('role',R.signature_role),('name',R.signature_role),
+                            ('length',R.signature_dangling),('floor',R.signature_floor),
+                            ('divisor',R.signature_shape)]:
+            row = rows['signature-'+case]
+            actual, = exchange(bytes.fromhex(row['hex']))
+            self.assertEqual((actual.phase,actual.name,actual.reason),(4,answer.name,answer.reason))
+            self.assertEqual((row['phase'],row['name'],row['reason']),(4,answer.name,answer.reason))
+        for key in ('zero','over','disagrees'):
+            row = rows['definition-count-'+key]
+            repeated,emitted = row['submitted']['result'][2][1],row['submitted']['emit'][1]
+            self.assertTrue(repeated==0 or repeated>65536 or repeated!=emitted)
+            self.assertEqual((row['phase'],row['name'],row['reason']),(4,'PortMismatch','count'))
+        for row in self.files['scenarios']:
+            if row['family']=='split' and row['expected']==R.count:
+                self.assertEqual(row['phases']['expected'],5)
+            if row['family']=='view' and row['expected']!='accept':
+                self.assertEqual(row['phases']['expected'],4)
+                self.assertEqual(row['expected'],R.rule)

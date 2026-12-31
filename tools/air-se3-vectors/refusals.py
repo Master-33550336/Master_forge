@@ -170,6 +170,31 @@ def language(files, graphs):
         a,b = definitions[i],definitions[j]
         reject_graph('definition-'+a[0]+'-before-'+b[0],modified(a[2],b[2]),a[1],b[1],
                      controls=['definition-'+a[0],'definition-'+b[0]])
+    # Signature checks precede use of the definition. Keep the operand's
+    # variable and length in scope even when the result type is unsupported.
+    def ports(*errors):
+        arg = port(tensor(0,L,unit='s' if 'unit' in errors else None))
+        dim = length(1) if 'length' in errors else ['quotient',L,0] if 'divisor' in errors else L
+        typ = ['term','expr'] if 'type' in errors else tensor(0,dim,floor='f32' if 'floor' in errors else None)
+        result = port(typ,'input' if 'role' in errors else 'value','y' if 'name' in errors else None)
+        return modified(([4,1,0,1],arg),([4,2,0,1],result))
+
+    port_errors = dict(unit=R.signature_unit,type=R.signature_operation,role=R.signature_role,
+                       name=R.signature_role,length=R.signature_dangling,floor=R.signature_floor,
+                       divisor=R.signature_shape)
+    for key,answer in port_errors.items():
+        reject_graph('signature-'+key,ports(key),answer)
+    for a,b in [('unit','type'),('type','role'),('role','length'),('length','floor'),('floor','divisor')]:
+        reject_graph('signature-'+a+'-before-'+b,ports(a,b),port_errors[a],port_errors[b],
+                     controls=['signature-'+a,'signature-'+b])
+
+    # §6.1 and §6.5. These are literal counts at registration, before
+    # any row supplies settings or declares its list of results.
+    over = SPEC['limit']['results']+1
+    for label,n,emitted in [('zero',0,0),('over',over,over),('disagrees',2,1)]:
+        fail('definition-count-'+label,R.signature_count,stage='definition result count',
+             submitted=dict(result=['repeat',fp,['int',n]],emit=['int',emitted]))
+
     # Both orders of the same two faults. The first bad slot alone
     # cannot determine the answer (section 13.1, definitions).
     formal = port(tensor(0,L,length(1)))

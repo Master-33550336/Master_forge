@@ -92,6 +92,12 @@ At a use, an unbound body length and a range made empty by substitution belong
 to the region phase. A fresh export from a branch or loop and an already empty
 range in a signature belong to the definition phase.
 
+Signature port checks run during definition admission. The unit error in
+`signature-unit-before-type` is on the operand. The forbidden type is on the
+result. For `definition-count-*`, submit the given repeat rule and literal
+emit count at registration. Row split cases separately check the actual numbers
+of results at a use.
+
 A storage reader can reach a language refusal during reconstruction. Its `schema`
 identifies the expected answer. For scenarios, `phases` gives the phase per answer field.
 
