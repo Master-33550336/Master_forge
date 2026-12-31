@@ -182,7 +182,7 @@ A port is a type, a role and an optional name. A name is only for a value that t
 
 `parameter(slot, instance)` is a weight. One weight used twice is one parameter used twice. Two slots or two instances are two weights, also with equal values. In a signature every role is `value`, and `value` takes every role of an operand.
 
-The law of a State is `recurrent`, a value that each step replaces, or `append(axis)`, a value that grows along this axis. The delay is at least 1: how many steps later the value is read. A delay 0 or an axis that the value does not have is `StateMisused`.
+The law of a State is `recurrent`, a value that each step replaces, or `append(axis)`, a value with room on this axis for all steps. A step adds places along this axis and preserves the places already written. The delay is at least 1: how many steps later the value is read. A delay 0 or an axis that the value does not have is `StateMisused`.
 
 ### 4.8 Rank zero
 
@@ -194,6 +194,8 @@ A Key is `key("threefry2x32", 1)`: two u32 words. Another scheme or version is r
 
 A Key is used at most once on each path. An operand and a yield are uses. The branches of `cond` and `switch` are separate paths, so a Key that goes into the row counts once. A Key may be a carry of `scan` or `while`. It may not be a sliced operand, a sequence or a constant of `map`, `scan` or `while`. The test of a `while` never gets it. A second use is `KeyReused`, also if a result is never read. A Key that nobody uses is allowed.
 
+A State holding a Key, also inside a tuple, counts like a Key. Each operand and yield counts as one use, except the first operand of `state_out`, which gives up the old value. Reading it and yielding it unchanged is `KeyReused`. It may be a carry. A State without a Key has no such use limit.
+
 Only `rng_split` and `fold_in` make keys from keys. Two different keys are two different uses. Nothing here says that their bits are independent.
 
 ### 4.10 State
@@ -202,7 +204,9 @@ A value of type `state` goes from a parameter through `core.ctrl/state_out@1` to
 
 The parts of a State are its tensors and its Keys, depth first and from left to right, also those of a tuple inside a tuple. `state_out` takes one operand for each part in this order. A tuple is no operand.
 
-**Reading a State as a plain value has no rule yet.** It is refused with `StateMisused` (entry `state_read` of `[[refused]]`). No operation of version 1 gives the value that a State holds, and no reader takes a State where a tensor or a Key is asked.
+The only way to read a State as a value is `core.ctrl/state_read@1`. A State where a tensor or Key is asked is still `StateMisused`. The read leaves the State unchanged. It gives one result per part in the order above, each with role `value` and the part's type, including its floor, unit and axis roles. A parameter gives what the run brought for this step, a child parameter what its operand holds, a carry its value this round and a result of `state_out` the new value just written.
+
+The law and delay act only between steps. For delay d, step t reads the whole value yielded at step t − d, or the start if t < d. Steps begin at 0. A reset other than `never` replaces all d values. A State holding a Key must have delay 1 and reset `never`, since an earlier Key must never come back. Another delay is `StateMisused` at `states` and another reset is `StateMisused` at `resets` in section 13.1.
 
 ## 5 Lengths
 
@@ -614,7 +618,7 @@ Walk from the yields in order, the strict token last. Visit the operands of a ro
 
 ### 10.2 Yields
 
-A yield is a port and a reference. The type of the port equals the type of the source, else `ShapeMismatch`, reason `shape`. Role and name are those of the yield. A region has at least one yield, and `observations` has one entry for each, else `PortMismatch`, reason `count`. One source may be yielded twice, but not a Key or a token.
+A yield is a port and a reference. The type of the port equals the type of the source, else `ShapeMismatch`, reason `shape`. Role and name are those of the yield. A region has at least one yield, and `observations` has one entry for each, else `PortMismatch`, reason `count`. One source may be yielded twice, except a Key, a State holding a Key or a token.
 
 ### 10.3 State
 
@@ -660,7 +664,7 @@ A reader gives exactly one answer. It works in phases. The first phase that find
 6. **Rights.** Section 6.13, in the order of the table.
 7. **Program.** Section 5.6, no element variable, no Key primitive, only if the root is used as a program.
 
-At one port: a type that may not stand there (`Unsupported`), then its role or name (`PortMismatch`), then a length number that does not exist (`Dangling`), then the floor, then a divisor below 1, then `ProductTooLarge`, then an open product where none may stand (section 4.4), then a negative length.
+At a result port of `state_read`, only the role `value` is allowed (`PortMismatch`, reason `role`). At one port: a type that may not stand there (`Unsupported`), then its role or name (`PortMismatch`), then a length number that does not exist (`Dangling`), then the floor, then a divisor below 1, then `ProductTooLarge`, then an open product where none may stand (section 4.4), then a negative length.
 
 At the scope: each declaration in the order of the numbers, then each constraint in the order of the set. At `interface`: each entry predicate in the order of the set. A premise goes through all these steps before the constraint that holds it begins. The steps: a length number that does not exist (`Dangling`), a `fresh` length in an entry predicate or in the range of an `open` length (`ShapeMismatch`, reason `unbound length`, because it is not there yet), a divisor below 1, `ProductTooLarge`, an open product where none may stand, a literal limit below 0 (`ShapeMismatch`, reason `shape`, section 5.2), a range that holds no length (`empty range`), a false constraint without a length (`ShapeMismatch`, reason `shape`), a `conditioned` without a premise and without an open product (`NotCanonical`, reason `spelling`). As at a port, each step looks at the whole declaration or constraint before the next one begins. For a `conditioned` that is its two sides. In a `divisible` a number n below 1 is a divisor below 1.
 
@@ -688,6 +692,7 @@ Step 10 for form 0. Two types are compared as a whole: constructor, element with
 | `cond`, `switch` | the children in order, each with the operands after the first |
 | `map`, `scan` | no sliced operand or no sequence (`SettingInvalid`, reason `type`). The group sizes against the ports (`PortMismatch`, reason `count`). For each sliced operand or sequence, then each stacked output: it is a tensor with this axis (`AxisMissing`), and its length against the first one. Each carry against its result. The child |
 | `while` | at least one carry, and as many results (`PortMismatch`, reason `count`). Each carry against its result. The test, then the body |
+| `state_read` | the operand is a State (`StateMisused`). One operand and one result for each part (`PortMismatch`, reason `count`). Check each result against its part in order, including the roles of its axes (`ShapeMismatch`, reason `shape`) (section 4.10) |
 | `state_out` | the first operand is a State (`StateMisused`). One more operand for each part of section 4.10, and one result (`PortMismatch`, reason `count`). Each value against its part. The State against the result |
 | `index` | the operand has an axis (`AxisMissing`). The result has the other axes |
 | `stack` | each operand against the first one, with the element of the result. The result has the new axis 0 with the number of operands as its length |
@@ -778,7 +783,6 @@ Four rules unpack stored weights inside a program. They are ordinary definitions
 
 ## 18 What is not decided or not here
 
-- Reading a State as a plain value (4.10) is refused pending a decision.
 - The unit classes, comparison results, conditions and checks inside definitions (4.3) may still change.
 - The starts and resets of a State (10.3) and its least delay (4.7) may still change.
 - The learning format (14). The numeric rule of a quantizer that rounds in the run: it is built by definitions from `cast@2` and is not registered here.

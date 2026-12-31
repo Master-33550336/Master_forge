@@ -1060,12 +1060,12 @@ when = "A product of lengths leaves i64, also beside a length 0."
 phase = 5
 name = "StateMisused"
 reason = "state"
-when = "A State used as a plain value or as a constant of map, scan or while, or a state link that does not fit."
+when = "A State used as a plain value or as a constant of map, scan or while, a state link that does not fit, or a State holding a Key with a delay other than 1 or a reset other than never."
 [[refusal]]
 phase = 5
 name = "KeyReused"
 reason = "key"
-when = "A Key used twice on one path, or in every lane or round."
+when = "A Key or a State holding a Key used twice on one path, or in every lane or round."
 [[refusal]]
 phase = 5
 name = "TokenMisused"
@@ -1326,6 +1326,33 @@ faults = [
 control = "none"
 stops = "0"
 text = "The operands are a State and then its new value, one operand for each tensor and each Key in it, depth first and from left to right. The result is the State after the step. It holds the value."
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "state_read"
+version = 1
+elements = [
+]
+operands = [
+  "group 1",
+]
+results = [
+  "group 1",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The operand is a State. The results are the tensors and the Keys in it, one result for each, depth first and from left to right, bit for bit as this State value holds them."
 
 [[primitive]]
 dialect = "core.tensor"
@@ -1990,10 +2017,6 @@ text = "The Key with these two words, word 0 first. Only an approved definition 
 
 # Refused uses.
 
-[[refused]]
-use = "state_read"
-name = "StateMisused"
-rule = "A State is read as a plain value."
 [[refused]]
 use = "comparison_unit"
 name = "UnitMismatch"
