@@ -183,17 +183,14 @@ impl Broker {
                     Ok(())
                 })?,
             }
-            // The catalog keeps the stop now, also if it was refused before.
-            local.refused.remove(&Refused::Node(node));
             if done {
                 local.answered.remove(&node);
             }
         }
         Ok(())
     }
-    /// Stop one node and all below it. If the catalog has no room for the stop,
-    /// the answer is [`Error::CatalogFull`], and the stop holds only in this
-    /// process until it is sent again.
+    /// Stop one node and all below it, even when the catalog is full.
+    /// Without verified authority the stop holds only in this process.
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
         let db = &self.store.db;
         check(db, c, Right::Cancel)?;
@@ -208,13 +205,10 @@ impl Broker {
             local.answered.insert(node);
             return Ok(Answer::Stopped);
         }
-        let answer = self.stop_in_order(c, node, &mut local);
-        self.keep_refused(&answer, Refused::Node(node), &mut local);
-        answer
+        self.stop_in_order(c, node, &mut local)
     }
-    /// A stop for which the catalog has no room still holds in this process, until
-    /// the same stop has its answer or the catalog keeps it. A stop of nothing that
-    /// is known holds back nothing.
+    /// A refused stop report for a known attempt holds back this process
+    /// until the report has its answer or the catalog keeps it.
     fn keep_refused<T>(&self, answer: &Result<T>, stop: Refused, local: &mut Fences) {
         // Whatever these answers are, the catalog had the room to give them.
         let answered = matches!(answer, Ok(_) | Err(Error::Conflict));
@@ -230,15 +224,9 @@ impl Broker {
     }
     fn is_unwritten(&self, stop: Refused) -> Result<bool> {
         let db = &self.store.db;
-        Ok(match stop {
-            Refused::Node(node) => {
-                Ledger::load(db)?.state(node).is_some() && delivery(db, node)?.is_none()
-            }
-            Refused::Attempt { attempt, epoch } => {
-                let (_, key, ..) = assignment(db, attempt, epoch)?;
-                !has(db, key, FactKind::StopAsked)?
-            }
-        })
+        let Refused::Attempt { attempt, epoch } = stop;
+        let (_, key, ..) = assignment(db, attempt, epoch)?;
+        Ok(!has(db, key, FactKind::StopAsked)?)
     }
     fn stop_in_order(&self, c: Call, node: u64, local: &mut Fences) -> Result<Answer> {
         self.reconcile(c, local, &[node])?;
@@ -463,8 +451,8 @@ impl Broker {
     }
     /// JOIN: the trusted supervisor supplies a validated report, never a release command.
     /// A repeat gives back the first holds. `resolve` gives those of now. If the
-    /// catalog has no room for a report of a stop, that attempt is fenced in this
-    /// process, as a node is in [`Broker::stop`]. Its node goes on afterwards.
+    /// catalog has no room for a report of a stop, that attempt is fenced in
+    /// this process. Its node goes on afterwards.
     pub fn ack_quiesced(&mut self, c: Call, f: Fact) -> Result<Holds> {
         let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL)
             .map_err(|_| Error::Unavailable)?;

@@ -137,10 +137,13 @@ impl Operation {
     pub(super) fn closes(self) -> bool {
         self.purpose() == Purpose::Closing
     }
-    /// Whether the limit of the whole file binds it. It binds every operation,
-    /// also one that closes work.
+    /// A node stop and the rights needed to stop can grow a full catalog.
+    /// A StopAsked report is a Fact and still needs closing space.
     pub(super) fn is_bound(self) -> bool {
-        true
+        !matches!(
+            self,
+            Self::Stop | Self::RecordStop | Self::Revoke | Self::GrantCancel
+        )
     }
     /// The check of one right. No operation stands for an unnamed right.
     pub(super) fn check_of(right: Right) -> Option<Self> {
@@ -230,4 +233,17 @@ fn stored_names_never_change() {
         assert_eq!(operation.name(), right.as_str_name());
     }
     assert!(Right::try_from(10).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn only_stop_operations_can_cross_the_catalog_limit() {
+    use Operation::*;
+    let unbound: Vec<_> = Operation::ALL
+        .iter()
+        .copied()
+        .filter(|op| !op.is_bound())
+        .collect();
+    assert_eq!(unbound, [GrantCancel, Revoke, RecordStop, Stop]);
+    assert!(unbound.iter().all(|op| op.closes()));
 }

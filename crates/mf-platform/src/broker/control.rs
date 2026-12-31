@@ -20,14 +20,12 @@ pub(super) struct Fences {
     /// Stops of a node that were answered without the record of authority. The
     /// next request for such a node or for one below it writes the stop first.
     pub(super) answered: BTreeSet<u64>,
-    /// Stops that were refused, because the catalog had no room for them. Nothing
-    /// was stopped there, so nobody but the caller writes one. They hold back the
-    /// use of this process and change nothing in how a stop or a report is written.
+    /// An attempt whose stop report found no room holds back this process
+    /// until the caller sends the report again.
     pub(super) refused: BTreeSet<Refused>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Refused {
-    Node(u64),
     Attempt { attempt: u32, epoch: u64 },
 }
 impl Fences {
@@ -35,18 +33,13 @@ impl Fences {
         self.answered.is_empty() && self.refused.is_empty()
     }
     pub(super) fn nodes(&self) -> BTreeSet<u64> {
-        let refused = self.refused.iter().filter_map(|stop| match stop {
-            Refused::Node(node) => Some(*node),
-            Refused::Attempt { .. } => None,
-        });
-        self.answered.iter().copied().chain(refused).collect()
+        self.answered.clone()
     }
     pub(super) fn attempts(&self) -> impl Iterator<Item = (u32, u64)> + use<> {
-        let all: Vec<_> = self.refused.iter().copied().collect();
-        all.into_iter().filter_map(|stop| match stop {
-            Refused::Attempt { attempt, epoch } => Some((attempt, epoch)),
-            Refused::Node(_) => None,
-        })
+        self.refused
+            .clone()
+            .into_iter()
+            .map(|Refused::Attempt { attempt, epoch }| (attempt, epoch))
     }
 }
 #[derive(Clone)]
@@ -576,9 +569,11 @@ impl Control {
         answered: &Answered,
     ) -> Result<bool> {
         let operation = entry.operation;
+        if !operation.is_bound() {
+            return Ok(true);
+        }
         let now = with_row(tx, sequence, entry, answered)?;
-        Ok((operation.closes() || self.room.spares_closing(now))
-            && (!operation.is_bound() || self.room.holds(before, now)))
+        Ok((operation.closes() || self.room.spares_closing(now)) && self.room.holds(before, now))
     }
     fn conclude(
         &self,
