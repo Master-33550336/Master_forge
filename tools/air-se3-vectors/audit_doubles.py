@@ -7,9 +7,8 @@ masked errors. They never consult an expected error to decide what to read.
 from struct import error as StructError
 from typing import NamedTuple
 
-from audit_air import exchange, state_region
-from audit_storage import InvalidNumber, stored_checks, worked_reference
-from audit_stages import graph, staged
+from audit_air import exchange_trace, state_region
+from supported import locations
 from verify import R, split, tag
 from schema_data import SPEC, digest
 
@@ -19,27 +18,29 @@ def integer(data):
 
 
 def wire_checks(typ,b):
-    if typ=='exchange':
-        yield from exchange(b)
-    elif typ=='region':
+    if typ=='region':
         yield from state_region(b)
     elif typ=='dim':
         kind = tag(b)
-        if kind not in {int(x.split()[0]) for x in SPEC['type']['dim']['cases']}:
-            yield R.tag
-        if integer(b[4:12])>(len(b)-12)//8:
-            yield R.short
-        elif kind==2:
-            args = split(b[4:])
-            assert len(args)==2
-            for a in args:
-                if tag(a) not in (0,1):
-                    yield R.tag
-                    return
-                assert len(split(a[4:]))==1
-            if any(len(split(a[4:])[0])!=8 for a in args):
+        assert len(b)>=12
+        if kind in (0,0xffffffff):
+            assert integer(b[4:12])==1
+            if kind!=0:
+                yield R.tag
+            if len(b)==12:
+                yield R.short
+            else:
+                assert split(b[4:])==[bytes(8)]
+        else:
+            assert kind==2
+            a,b = split(b[4:])
+            assert tag(a) in (0,1) and tag(b)==1
+            assert split(a[4:])==[tag(a).to_bytes(8,'little')]
+            arg, = split(b[4:])
+            assert arg in (bytes(7),(2).to_bytes(8,'little'))
+            if len(arg)!=8:
                 yield R.field_length
-            if all(tag(a)==1 for a in args):
+            if tag(a)==1:
                 yield R.spelling
     else:
         assert typ in ('pair','list(u8, axes)','set(u64, axes)')
@@ -49,14 +50,20 @@ def wire_checks(typ,b):
             yield R.count_limit
         short = count>(len(b)-8)//8
         if short:
+            assert len(b)==8
             yield R.short
         if typ=='pair' and count!=2:
             yield R.field_count
         if not short:
             parts = split(b)
             width = 8 if typ.startswith('set') else 1
-            if any(len(item)!=width for item in parts):
-                yield R.field_length
+            for index,item in enumerate(parts):
+                if len(item)!=width:
+                    # These controls damage the first field of a pair or
+                    # the last set entry. A different slot is another fault.
+                    assert ((typ=='pair' and index==0 and item==b'xx') or
+                            (typ.startswith('set') and index==len(parts)-1 and item==b'x'))
+                    yield R.field_length
             if typ.startswith('set'):
                 if len(set(parts))!=len(parts):
                     yield R.duplicate
@@ -70,13 +77,18 @@ def layout_checks(row):
     # §19. The only supported input is three unsigned trits, with
     # bounds 0..1 or 0..2. Check both sign bytes and both lengths.
     prefix = b'\x12mf-packed-layout/1\x01w\x0b\x01\x00\x00\x00\x01'
-    if len(data)!=len(prefix)+74 or not data.startswith(prefix):
-        yield 'record',R.layout_record
+    assert len(data)==len(prefix)+74
+    if data[23]>1:
+        yield 'lower bound sign',R.layout_record
         return
+    assert data.startswith(prefix)
     upper,rank,size,kind,base,count,word,first,start,sign = data[-74:-64]
-    if (rank,size,kind,count,word,first,start,sign)!=(1,3,1,2,11,0,0,0) or upper not in (1,2):
-        yield 'record',R.layout_record
-        return
+    assert (rank,size,kind,count,word,first,start,sign)==(1,3,1,2,11,0,0,0)
+    assert base in (1,3) and upper in (1,2)
+    assert len(stored) in (2,3) and stored[0] in (0,9) and stored[1] in (2,5)
+    assert not any(stored[2:])
+    assert data[-64:-32] in (digest(stored),digest(b''))
+    assert data[-32:] in (digest(bytes(3)),digest(bytes([0,0,2])))
     if base<2 or base**count>256:
         yield 'record',R.layout_record
         base = 3  # restore the fixture's radix for the remaining checks
@@ -95,22 +107,33 @@ def layout_checks(row):
         yield 'logical',R.layout_digest
 
 
-def trace(row,pool,reference):
+def trace(row):
+    # No fallback for pending records, partial stages or unsupported headers.
     stage = row.get('stage')
-    if 'input' in row:
-        return list(staged(stage,row['input']))
-    if 'edges' in row:
-        rules = graph(row['nodes'],row['edges'],row['root'],stage=='after ID validation')
-    elif stage=='packed_layout':
-        return list(layout_checks(row))
-    elif 'type' in row:
-        rules = wire_checks(row['type'],bytes.fromhex(row['hex']))
-    else:
-        try:
-            return stored_checks(row,pool,reference)
-        except InvalidNumber:
-            return [('number',R.number)]
-    return [(None,r) for r in rules]
+    meta = {'id','name','reason','schema'}
+    if row['schema']=='air':
+        meta.add('phase')
+    if 'also' in row:
+        meta.update(('also','controls'))
+    if stage is not None:
+        fields = {'packed_layout':{'hex','stored'},'after ID validation':{'edges','nodes','root'},
+                  'after digest validation':{'edges','nodes','root'},
+                  'record auxiliary':{'hex'},'definition result count':{'submitted'},
+                  'writer':{'input'},'child-entry':{'input'}}
+        if stage not in fields or set(row)!=meta|fields[stage]|{'stage','defects'}:
+            raise ValueError(f'Unsupported stage or incomplete evidence for {stage}')
+        hits = list(layout_checks(row) if stage=='packed_layout' else locations(row))
+        if any(label=='lower bound sign' for label,_ in hits):
+            raise ValueError('Only unsigned trit layouts are supported')
+        if [label for label,_ in hits]!=row['defects']:
+            raise ValueError(f"Expected failing fields {row['defects']}, found {hits}")
+        return hits
+    if set(row)!=meta|{'type','hex'}:
+        raise ValueError('No complete reader for this input shape')
+    data = bytes.fromhex(row['hex'])
+    if row['type']=='exchange':
+        return list(exchange_trace(data))
+    return [(row['type'],rule) for rule in wire_checks(row['type'],data)]
 
 
 class Result(NamedTuple):
@@ -118,9 +141,14 @@ class Result(NamedTuple):
     failures: list
 
 
-def validate(row,pool,reference):
+def validate(row):
     """The reader gives one answer. Retain the trace to check isolation."""
-    hits = trace(row,pool,reference)
+    if not __debug__:
+        raise RuntimeError("Run the fixture validator without -O")
+    try:
+        hits = trace(row)
+    except (AssertionError,IndexError,KeyError,TypeError,StructError,StopIteration) as exc:
+        raise ValueError('Input outside the supported fixture shapes') from exc
     answers = [(place,r.schema,r.phase,r.name,r.reason) for place,r in hits]
     return Result(answers[0] if answers else None,answers)
 
@@ -129,9 +157,11 @@ def audit(files):
     if not __debug__:
         raise RuntimeError("Run the fixture validator without -O")
     rows = {r['id']:r for r in files['refusals']}
-    pool = {o['id']:(o['kind'],bytes.fromhex(o['hex'])) for o in files['objects']}
-    assert len(rows)==len(files['refusals']) and len(pool)==len(files['objects'])
-    reference = worked_reference(pool) if any('stored' in r and 'hex' not in r for r in rows.values()) else {}
+    assert len(rows)==len(files['refusals'])
+    pending = {r['id'] for r in files.get('J-pending',[])}
+    if pending.intersection(rows):
+        raise ValueError('A pending case cannot count as evidence')
+    controls = {c for row in rows.values() for c in row.get('controls',[])}
     failures = []
     count = 0
 
@@ -139,20 +169,25 @@ def audit(files):
         expected = (row['schema'],row.get('phase'),row['name'],row['reason'])
         if result.first is None or result.first[1:]!=expected:
             raise ValueError(f"{row['id']} expected {expected}, found {result.first or 'valid'}")
-        if 'defects' in row and [f[0] for f in result.failures]!=row['defects']:
-            raise ValueError(f"{row['id']} has different failing locations: {result.failures}")
         return result.failures
 
     for row in rows.values():
-        if 'also' not in row:
-            continue
-        count += 1
         try:
+            if 'also' not in row:
+                assert 'controls' not in row
+                if row['id'] not in controls:
+                    # Only ordinary byte and object singles lie outside this replay.
+                    plain = ('type' in row and 'hex' in row) or 'objects' in row
+                    if not plain or any(k in row for k in (
+                            'stage','input','submitted','edges','pad_to','defects')):
+                        assert len(check(row,validate(row)))==1
+                continue
+            count += 1
             a,b = (rows[key] for key in row['controls'])
             cases = (a,b,row)
             assert all('also' not in c and c.get('stage')==row.get('stage')
                        and c.get('type')==row.get('type') for c in (a,b))
-            replay = [validate(case,pool,reference) for case in cases]
+            replay = [validate(case) for case in cases]
             first,second,combined = [check(case,hits) for case,hits in zip(cases,replay)]
             if (len(first)!=1 or len(second)!=1 or combined!=first+second
                     or row['also']!=b['name']+'/'+b['reason']):
@@ -170,9 +205,11 @@ if __name__=='__main__':
     from schema_data import AIR
 
     files = {name:[json.loads(line) for line in (AIR/'vectors'/f'{name}.jsonl').read_bytes().splitlines()]
-             for name in ('refusals','objects')}
+             for name in ('refusals','J-pending')}
     total = audit(files)
     controls = {c for row in files['refusals'] for c in row.get('controls',[])}
-    cases = [r for r in files['refusals'] if 'also' in r or r['id'] in controls]
-    staged_count = sum('input' in r for r in cases)
-    print(f'{total} doubles and {len(controls)} distinct controls checked, including {staged_count} staged inputs')
+    cases = files['refusals']
+    staged_count = sum('stage' in r for r in cases)
+    print(f'{total} doubles and {len(controls)} distinct controls checked. '
+          f'{staged_count} staged rows checked including doubles and controls. '
+          f"{len(files['J-pending'])} proposals excluded.")

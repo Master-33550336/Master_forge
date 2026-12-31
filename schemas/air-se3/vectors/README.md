@@ -51,39 +51,58 @@ short answer separates these two parts.
 | objects, revisions | Look up objects by ID. Load only the indicated closure for each case. Follow a revision's manifest through its record and attachments. Never treat the whole pool as one proof list. |
 | boundary | Compare signature and State bytes without adding a hash or strict port. |
 | cuts, layouts | Compute one-based inclusive page ends from deciding bytes. Load the packed bytes and compare logical bytes and both digests. |
-| refusals | Check the first error. `also` identifies a later fault. Use the bytes or the named stored object when supplied. Otherwise submit the specified design or inject both defects at the named check. Cycles start at the graph check after digest validation. The oversized envelope uses zero padding up to the indicated length. |
+| refusals | Check the first error. Use the supplied bytes or object ID, or start at the named stage. Cycles start at the graph check after digest validation. |
+| J-pending | Proposals for integration only. Each has status `not yet validated`. Keep them out of evidence and pass counts until independently settled. |
 | pairs | Compare the stated digest domain, even when a mutation makes the preimage inadmissible. For a type outside the identity domains the plain checksum tests only its bytes. External metadata is supplied separately on the same graph. |
 | scenarios | Run each specified admission, retry, control, length or fault case. Each reader sequence shares one reader. Match requests to retries by root. Each fresh answer also applies in isolation. G2-1 through G2-12 use fixture operations where version 1 has no fresh producer. |
 
-For a refusal with two faults, run the two single-fault IDs in `controls` separately.
-Their answers must match the first refusal and `also` in order. A staged case supplies
-inputs at the stated check, with the other checks passing. A pair of identical error
-names can still distinguish the location of the first failure. Compare locations too.
-Use the staged `input` at the named check boundary. The `defects` list gives the
-failing locations in order. A local comparison supplies only the fields inspected
-at that boundary. Constraint sets use canonical byte order. Length numbers 0, 1
-and 2 are open, 3 is fresh, and 7 is undeclared. The two-slot setting fixture
-checks slot order. The one-slot case uses `extent`. A zero sliced count in `map`
-cannot exceed the input count, so its other fault is a missing stacked axis.
-For `scan`, excess carries can coexist with zero sequences.
+## Refusal replay
 
-The generator runs the same independent replay as `audit_doubles.py` before
-writing. The replay reads the inputs without using the generator's decisions.
-It checks the first refusal of each input, then uses the full trace to require
-one error per control and both errors in order in the double. It also compares
-the locations of staged errors.
+Of the 180 refusal rows, 36 have two faults. Run each ID in `controls` on
+its own, then run the double. A control must have one fault. The double
+must have both in order, with the first answer and then `also`. Check
+the failing fields too, even when the two answers have the same name.
+For example, an invalid role and a forbidden name can give the same error.
 
-The replay accepts only the fixture shapes here. It uses the second writer to
-check complete State and exchange preimages. For packing 05 it checks each
-object ID in a depth-first walk, including dependencies. It compares the decoded
-fields to the worked record pinned by the schema, or rebuilds the one-parameter
-passthrough. An unsupported variation fails the audit. A staged input starts at
-its declared boundary and supplies no earlier bytes.
+The generator runs `audit_doubles.py`'s replay before writing. It selects
+answers directly from the frozen TOML tables, independently of the generator's
+condition lookup. It checks every double, its controls and every staged row.
+It reconstructs the supported exchange and State records with the second
+writer. Other plain singles are inputs for reader tests, outside this replay.
 
-Row operand 0 has a restricted float domain. Its producer accepts a bf16 value
-with an f32 floor before the row rejects the element. At child entry, bindings
-are [X, N] for `within(X, 3..N)`. Null means X is open. A separate conditioned
-case checks an empty premise even when the outer equality holds.
+The 39 rows with a `stage` include doubles and controls. Each starts at
+its named boundary and requires an ordered `defects` list. These cover
+packed layouts, graph edges, auxiliary kinds, definition result counts
+and 10 structured `input` rows. The latter cover submitted writer checks
+and child bindings [X, N] for `within(X, 3..N)`, where null means X is open.
+The replay rejects unsupported input shapes.
+
+## Pending cases
+
+`J-pending.jsonl` holds 456 rows, including 162 doubles. It contains 372
+structured inputs, eight more submissions or recipes and 76 stored record
+or manifest cases. The manifest covers this file for integrity only. The
+proposals retain the original input under `case`. Run `generator` from the
+repository root with the built-in `seed` and look up `id` to reproduce it.
+Resolve controls in the same file and stored object IDs in `objects.jsonl`.
+The oversized envelope uses zero padding up to the indicated length.
+
+`expected` lists each proposed name, reason, phase and TOML source in
+order. A null phase denotes the storage order in section 15. `readme`
+gives line references within the schemas directory. `section` groups each
+case once by its primary rule. The tests check the packaging and retain
+partial diagnostics for these inputs. They do not establish the answers.
+
+For these proposed local checks, length numbers 0, 1 and 2 are open, 3
+is fresh and 7 is undeclared. Constraint sets use canonical byte order.
+The two-slot setting fixture checks slot order. The one-slot case uses
+`extent`. A zero sliced count in `map` cannot exceed the input count, so
+its other fault is a missing stacked axis. For `scan`, excess carries can
+coexist with zero sequences. The producer of row operand 0 accepts bf16
+with an f32 floor before the row checks its restricted float domain. A
+conditioned case checks an empty premise even when the outer equality holds.
+
+## Reading the other fields
 
 The generator selects each refusal by its condition in the schema's `when` field.
 Definition sources are checked across all lengths for absent sources before any

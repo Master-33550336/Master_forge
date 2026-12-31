@@ -1,4 +1,4 @@
-"""Validate the structured inputs at their declared check boundaries."""
+"""Graph and writer checks. Other staged helpers are partial test diagnostics."""
 from schema_data import SPEC
 from verify import R, pack
 

@@ -68,7 +68,7 @@ def language(files, graphs):
         errors = list(graph_checks(nodes,edges,'R',False))
         ids = [{R.missing_digest:'dangling',R.cycle:'cycle',R.surplus:'surplus'}[r] for r in errors]
         fail('-before-'.join(ids) if len(ids)>1 else 'graph-'+ids[0],*errors,
-             stage='after digest validation',root='R',nodes=nodes,edges=edges,
+             stage='after digest validation',defects=ids,root='R',nodes=nodes,edges=edges,
              **(dict(controls=['graph-'+k for k in ids]) if len(ids)>1 else {}))
     wire('over-limit-list','list(u8, axes)',u64(257)+frame([b'x']*257)[8:],R.count_limit)
     wire('short-list','list(u8, axes)',u64(1),R.short)
@@ -192,7 +192,7 @@ def language(files, graphs):
     # any row supplies settings or declares its list of results.
     over = SPEC['limit']['results']+1
     for label,n,emitted in [('zero',0,0),('over',over,over),('disagrees',2,1)]:
-        fail('definition-count-'+label,R.signature_count,stage='definition result count',
+        fail('definition-count-'+label,R.signature_count,stage='definition result count',defects=['repeat count'],
              submitted=dict(result=['repeat',fp,['int',n]],emit=['int',emitted]))
 
     # Both orders of the same two faults. The first bad slot alone
@@ -448,6 +448,7 @@ def stored(files,graphs,objects):
         nodes = ['A','B']+([] if missing else ['C'])
         fail('cycle-before-missing' if missing and cycle else ids[missing],
              *graph_checks(nodes,edges,'A',True),stage='after ID validation',
+             defects=ids if missing and cycle else [ids[missing]],
              root='A',edges=edges,nodes=nodes,**(dict(controls=ids) if missing and cycle else {}))
     g = graphs['emit-first']
     for k in ('order','provenance','double','generation','parents'):
@@ -501,4 +502,4 @@ def stored(files,graphs,objects):
     for i in (4,5,7,8,9):
         s = Store()
         key = s.aux(i,b'')
-        fail('aux-'+str(i),R.kind,stage='record auxiliary',hex=s.objects[key.hex()][1])
+        fail('aux-'+str(i),R.kind,stage='record auxiliary',defects=['kind'],hex=s.objects[key.hex()][1])

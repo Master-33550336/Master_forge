@@ -1,4 +1,4 @@
-"""Evaluate local comparison inputs, without consulting the edits or expected answers."""
+"""Partial diagnostics for proposed local comparisons, used only in tests."""
 from math import prod
 from verify import R
 from schema_data import SPEC

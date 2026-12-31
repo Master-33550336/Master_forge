@@ -65,13 +65,15 @@ def signature_port(raw,formal,rank):
     errors = []
     if tag(t)==5:
         result[0] = ['term','expr']
-        errors.append(R.signature_operation)
+        errors.append(('type',R.signature_operation))
     if role!=pack('role',['value']):
         result[1] = ['input']
     if name!=pack('option(text(text))',None):
         result[2] = 'y'
-    if result[1]!=['value'] or result[2] is not None:
-        errors.append(R.signature_role)
+    if result[1]!=['value']:
+        errors.append(('role',R.signature_role))
+    if result[2] is not None:
+        errors.append(('name',R.signature_role))
     if tag(t)==0:
         precision,axes = split(t[4:])
         _,floor,unit = split(precision)
@@ -79,19 +81,20 @@ def signature_port(raw,formal,rank):
             assert role==pack('role',['value']) and name==pack('option(text(text))',None)
             assert axes==pack('list(axis, axes)',formal[0][2]) and not tag(floor)
             result[0][1][2] = 's'
-            errors.append(R.signature_unit)
+            errors.append(('unit',R.signature_unit))
         first = split(split(axes)[0])[0]
         if tag(first)==0:
             i = int.from_bytes(split(first[4:])[0],'little')
+            assert i==0 or (rank==1 and i==1)
             result[0][2][0][0] = ['length',i]
             if i>=rank:
-                errors.append(R.signature_dangling)
+                errors.append(('length',R.signature_dangling))
         if tag(floor):
             result[0][1][1] = ['f32']
-            errors.append(R.signature_floor)
+            errors.append(('floor',R.signature_floor))
         if tag(first)==4:
             result[0][2][0][0] = ['quotient',['length',0],0]
-            errors.append(R.signature_shape)
+            errors.append(('divisor',R.signature_shape))
     return result,errors
 
 
@@ -112,6 +115,10 @@ def definition(data,body,formal,rank):
     name = 'copy_fixture' if rank==1 else 'two_lengths'
     operand,operand_errors = signature_port(sig[1],formal,rank)
     result,result_errors = signature_port(sig[2],formal,rank)
+    assert all(place=='unit' for place,_ in operand_errors)
+    assert all(place!='unit' for place,_ in result_errors)
+    if rank==2:
+        assert not operand_errors and not result_errors
     signature = [[[domain,0 if rank==1 else None]],[['one',operand]],[['one',result]],[],
                  sources,constraints,['exactly',0]]
     expected = [SCHEMA,'mf.test',name,1,signature,defaults,rule,['tokenwise'],
@@ -120,32 +127,39 @@ def definition(data,body,formal,rank):
     assert pack('meaning',expected)==data and len(sources)==rank
     # §13.1 phase 4. Scan all slots at each step.
     if rule[0]=='builtin':
-        yield R.form
+        yield 'form',R.form
     if not domain:
-        yield R.binders
+        yield 'binders',R.binders
     if defaults:
-        yield R.defaults
-    yield from operand_errors
-    yield from result_errors
-    if not all(sources):
-        yield R.signature_unbound
-    if any(len(slot)>1 for slot in sources):
-        yield R.signature_multiple
+        yield 'defaults',R.defaults
+    for side,errors in [('operand',operand_errors),('result',result_errors)]:
+        for place,error in errors:
+            yield f'{side} 0 {place}',error
+    for i,slot in enumerate(sources):
+        if not slot:
+            yield f'length {i}',R.signature_unbound
+    for i,slot in enumerate(sources):
+        if len(slot)>1:
+            yield f'length {i}',R.signature_multiple
     if constraints:
-        yield R.signature_empty
+        yield 'signature_empty',R.signature_empty
     if rule[0]=='table' and not rule[1][1]:
-        yield R.rule
+        yield 'rule',R.rule
     if not deps:
-        yield R.dependencies
+        yield 'dependencies',R.dependencies
     if claim and len(claim)!=len(domain):
-        yield R.claim
+        yield 'claim',R.claim
 
 
 def exchange(data):
+    for _,rule in exchange_trace(data):
+        yield rule
+
+
+def exchange_trace(data):
     early = table_check(data)
     if early:
-        yield early
-        return
+        raise ValueError(f'Unexpected envelope or table error: {early}')
     _,_,root,table = split(data)
     entries = {}
     tags = SPEC['hash']['primal_tags']
@@ -171,9 +185,9 @@ def exchange(data):
         children = [child_id]
         has_input = bool(split(split(raw)[5]))
         if constraints:
-            yield R.shape
+            yield 'shape',R.shape
         if not has_input:
-            yield R.count
+            yield 'count',R.count
     else:
         rank = {'copy_fixture':1,'two_lengths':2}[split(m)[2].decode()]
         dims = [3,4][:rank]

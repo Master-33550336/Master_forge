@@ -66,20 +66,43 @@ class Storage(unittest.TestCase):
         self.assertEqual(cuts([0]*35), [16, 32, 35])
 
 
+def diagnose(row,pool,reference):
+    """Keep partial regression checks on proposals outside the evidence path."""
+    from audit_doubles import Result, validate
+    from audit_stages import staged
+    from audit_storage import InvalidNumber, stored_checks
+    from verify import R
+    if 'objects' in row:
+        try:
+            hits = stored_checks(row,pool,reference)
+        except InvalidNumber:
+            hits = [('number',R.number)]
+    elif 'input' in row:
+        hits = staged(row['stage'],row['input'])
+    else:
+        return validate(row)
+    errors = [(place,r.schema,r.phase,r.name,r.reason) for place,r in hits]
+    return Result(errors[0] if errors else None,errors)
+
+
 class Corpus(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from generate import build
         cls.files,cls.manifest = build()
+        cls.all_cases = cls.files['refusals']+[r['case'] for r in cls.files['J-pending']]
 
     def test_coverage(self):
         from wire import SPEC, STORAGE
         files, manifest = self.files, self.manifest
         for schema, source in [('air',SPEC),('storage',STORAGE)]:
             refused = {(v['name'],v['reason'],v.get('phase')) for v in source['refusal']}
-            got = {(v['name'],v['reason'],v.get('phase')) for v in files['refusals']
+            got = {(v['name'],v['reason'],v.get('phase')) for v in self.all_cases
                    if v['schema']==schema and 'also' not in v}
             self.assertTrue(refused <= got, refused - got)
+            kept = {(v['name'],v['reason'],v.get('phase')) for v in files['refusals']
+                    if v['schema']==schema and 'also' not in v}
+            self.assertEqual(len(kept),63 if schema=='air' else 13)
         self.assertGreaterEqual(manifest['generated']['count'], 10000)
         self.assertEqual(len(files['generated']), 100)
 
@@ -164,7 +187,7 @@ class Corpus(unittest.TestCase):
     def test_unambiguous_answers(self):
         import json
         seen = {}
-        for row in self.files['refusals']:
+        for row in self.all_cases:
             inputs = {k:v for k,v in row.items() if k not in
                       ('id','also','name','reason','phase','controls','rule','site','defects')}
             key = json.dumps(inputs,sort_keys=True)
@@ -284,7 +307,7 @@ class Corpus(unittest.TestCase):
         self.assertIn('packed_layout.shape',paths)
 
     def test_precedence_controls(self):
-        cases = {r['id']:r for r in self.files['refusals']}
+        cases = {r['id']:r for r in self.all_cases}
         for name in ('short-before-field-count','dangling-before-cycle','cycle-before-surplus',
                      'page-surplus-before-dictionary','meaning-surplus-before-meaning',
                      'meaning-surplus-before-dependency','cut-before-row-tree',
@@ -368,7 +391,7 @@ class Corpus(unittest.TestCase):
 
     def test_storage_competitors(self):
         from verify import split_object
-        cases = {r['id']:r for r in self.files['refusals']}
+        cases = {r['id']:r for r in self.all_cases}
         pool = {r['id']:(r['kind'],bytes.fromhex(r['hex'])) for r in self.files['objects']}
         for key in ('page-surplus-before-dictionary','row-surplus-before-row-dictionary',
                     'meaning-surplus-before-meaning','meaning-surplus-before-dependency',
@@ -414,7 +437,7 @@ class Corpus(unittest.TestCase):
                 self.assertEqual([part[-1] for part in items[1:]],[1,3])
 
     def test_check_order_boundaries(self):
-        cases = {r['id']:r for r in self.files['refusals']}
+        cases = {r['id']:r for r in self.all_cases}
         for key in ('head-id-before-header','aux-header-before-kind','kind-before-flag',
                     'child-summary-before-strict','flag-before-child-summary',
                     'tree-before-language','language-before-summary',
@@ -423,7 +446,7 @@ class Corpus(unittest.TestCase):
                     'field-before-spelling','bad-region-before-reset'):
             self.assertIn(key,cases.keys())
         for r in cases.values():
-            if 'defects' in r and 'also' in r:
+            if 'stage' in r and 'also' in r:
                 self.assertEqual(r['defects'],[cases[x]['defects'][0] for x in r['controls']])
                 self.assertEqual(len(set(r['defects'])),2)
 
@@ -482,7 +505,7 @@ class Corpus(unittest.TestCase):
         self.assertTrue({(0,1),(1,2),(0,2),(1,0),(2,1),(2,0)}<=found.keys(),found)
 
     def test_competing_inputs(self):
-        cases = {r['id']:r for r in self.files['refusals']}
+        cases = {r['id']:r for r in self.all_cases}
         def fields(site,i):
             return cases[f'precedence-{site}-{i}']['input']
         self.assertEqual(fields('constraint',0)['constraints'],
@@ -506,10 +529,11 @@ class Corpus(unittest.TestCase):
         from precedence import constraint_checks, scope_checks, setting_checks, loop_checks
         checks = dict(constraint=constraint_checks,entry=constraint_checks,premise=constraint_checks,
                       scope=scope_checks,setting=setting_checks,map=loop_checks,scan=loop_checks)
-        rows = {r['id']:r for r in self.files['refusals']}
+        rows = {r['id']:r for r in self.all_cases}
         for row in rows.values():
-            if 'defects' not in row:
+            if 'input' not in row:
                 continue
+            self.assertIn('defects',row)
             fields = row['input']
             expected = [row['name']+'/'+row['reason']]
             if 'also' in row:
@@ -526,7 +550,7 @@ class Corpus(unittest.TestCase):
                 self.assertEqual(faults[0][1].phase,row['phase'])
 
     def test_reader_constraint_order(self):
-        rows = {r['id']:r for r in self.files['refusals']}
+        rows = {r['id']:r for r in self.all_cases}
         pair = rows['precedence-constraint-2']
         wire = [pack('constraint',c) for c in pair['input']['constraints']]
         self.assertEqual(wire,sorted(set(wire)))
@@ -546,7 +570,7 @@ class Corpus(unittest.TestCase):
             self.assertEqual(answers,expected,r['id'])
 
     def test_row_operand_before_domain(self):
-        cases = {r['id']:r for r in self.files['refusals']}
+        cases = {r['id']:r for r in self.all_cases}
         for key in ('control-row-10-b','control-row-11-a','precedence-row-10','precedence-row-11'):
             row = cases[key]['input']
             element = row['operand 0 numeric element']
@@ -555,7 +579,7 @@ class Corpus(unittest.TestCase):
             self.assertNotIn(element,row['operand 0 domain'])
 
     def test_child_range_competitors(self):
-        cases = {r['id']:r for r in self.files['refusals']}
+        cases = {r['id']:r for r in self.all_cases}
         for key,want in [('control-child-entry-1-a',(True,False)),
                          ('control-child-entry-1-b',(False,True)),
                          ('precedence-child-entry-1',(True,True))]:
@@ -568,8 +592,8 @@ class Corpus(unittest.TestCase):
         from audit_doubles import audit
         import json
         files = self.files
-        self.assertEqual(audit(files),198)
-        changed = {**files,'refusals':json.loads(json.dumps(files['refusals']))}
+        self.assertEqual(audit(files),36)
+        changed = {'refusals':json.loads(json.dumps(self.all_cases))}
         cases = {r['id']:r for r in changed['refusals']}
         for key in ('control-row-10-b','control-row-11-a','precedence-row-10','precedence-row-11'):
             cases[key]['input']['operand 0 numeric element'] = 'bool'
@@ -588,15 +612,22 @@ class Corpus(unittest.TestCase):
         rows['bad-set-width']['hex'] = frame([b'x',u64(1)]).hex()
         region = bytes.fromhex(rows['bad-region']['hex'])
         rows['bad-region']['hex'] = (region[:-16]+u64(380)+region[-8:]).hex()
-        rows['summary-before-root']['root'] = '0x'+'12'*32
+
         with self.assertRaises(ValueError) as caught:
             audit({**self.files,'refusals':list(rows.values())})
-        self.assertIn('2 of 198',str(caught.exception))
+        self.assertIn('2 of 36',str(caught.exception))
         for key in ('width-before-duplicate','bad-region-before-reset'):
             self.assertIn(key,str(caught.exception))
-        rows['summary-before-root']['root'] = rows[rows['summary-before-root']['controls'][0]]['root']
-        with self.assertRaisesRegex(ValueError,'3 of 198'):
-            audit({**self.files,'refusals':list(rows.values())})
+        from audit_storage import worked_reference
+        from verify import R
+        pool = {o['id']:(o['kind'],bytes.fromhex(o['hex'])) for o in self.files['objects']}
+        ref = worked_reference(pool)
+        cases = {r['id']:r for r in self.all_cases}
+        row = cases['summary-before-root']
+        wrong = diagnose(row|dict(root='0x'+'12'*32),pool,ref)
+        correct = diagnose(row|dict(root=cases[row['controls'][0]]['root']),pool,ref)
+        self.assertEqual(wrong.failures[:-1],correct.failures)
+        self.assertEqual(wrong.failures[-1][1:],('storage',None,R.root.name,R.root.reason))
 
     def test_generator_rule_changes_fail_replay(self):
         import precedence
@@ -613,17 +644,20 @@ class Corpus(unittest.TestCase):
                     for name,answers,fields in precedence.cases():
                         if fields['stage'] in ('scope','map','scan','writer'):
                             rejected(rows,name,*answers,**fields)
+                    singles = [r for r in rows['refusals'] if 'also' not in r]
+                    self.assertTrue(any(diagnose(r,{},{}).first[1:]!=(
+                        r['schema'],r['phase'],r['name'],r['reason']) for r in singles))
                     with self.assertRaises(ValueError):
                         audit(rows)
 
     def test_replay_earlier_faults_and_valid_controls(self):
         import json
-        from audit_doubles import audit, validate
+        from audit_doubles import audit
         from audit_storage import object_id, worked_reference
         from rules import R
         from verify import split
         files = self.files
-        cases = {r['id']:r for r in files['refusals']}
+        cases = {r['id']:r for r in self.all_cases}
         pool = {o['id']:o for o in files['objects']}
 
         objects = {k:(v['kind'],bytes.fromhex(v['hex'])) for k,v in pool.items()}
@@ -637,13 +671,13 @@ class Corpus(unittest.TestCase):
                 change(triple[key])
                 if first!='outside fixture':
                     updated = objects|{o['id']:(o['kind'],bytes.fromhex(o['hex'])) for o in extra}
-                    result = validate(triple[key],updated,reference)
+                    result = diagnose(triple[key],updated,reference)
                     if first is None:
                         self.assertIsNone(result.first)
                     else:
                         self.assertEqual(result.first[1:],(first.schema,first.phase,first.name,first.reason))
                 with self.assertRaises(ValueError):
-                    audit({**files,'refusals':list(triple.values()),'objects':files['objects']+list(extra)})
+                    audit(dict(refusals=list(triple.values())))
 
         def product(row):
             v = row['input']
@@ -672,7 +706,11 @@ class Corpus(unittest.TestCase):
             data = bytearray.fromhex(row['hex'])
             data[23] = 2
             row['hex'] = data.hex()
-        must_fail('layout-word-filling',sign,R.layout_record)
+        from audit_doubles import layout_checks
+        broken = dict(cases['layout-word-filling'])
+        sign(broken)
+        self.assertEqual(next(layout_checks(broken)),('lower bound sign',R.layout_record))
+        must_fail('layout-word-filling',sign,'outside fixture')
 
         key = 'summary-before-root'
         old = cases[key]['stored']
@@ -698,22 +736,20 @@ class Corpus(unittest.TestCase):
 
     def test_all_worked_dependencies_and_valid_root(self):
         from audit_storage import HEAD, ROOT, worked_reference
-        from audit_doubles import validate
         from rules import R
         pool = {o['id']:(o['kind'],bytes.fromhex(o['hex'])) for o in self.files['objects']}
         reference = worked_reference(pool)
         row = dict(stored=HEAD,base='emit-first',root='0x'+ROOT,objects=sorted(reference))
-        self.assertIsNone(validate(row,pool,reference).first)
+        self.assertIsNone(diagnose(row,pool,reference).first)
         for key in reference:
             missing = row|dict(objects=sorted(set(reference)-{key}))
-            answer = validate(missing,pool,reference)
+            answer = diagnose(missing,pool,reference)
             self.assertEqual(answer.first[1:],('storage',None,R.missing_object.name,R.missing_object.reason),key)
             self.assertEqual(len(answer.failures),1,key)
 
     def test_additional_stage_boundaries(self):
-        from audit_doubles import validate
         from rules import R
-        rows = {r['id']:r for r in self.files['refusals']}
+        rows = {r['id']:r for r in self.all_cases}
         for key,field,value,rule in [
                 ('precedence-port-5','axis 3 without conditioned equality',['length',3],R.dangling),
                 ('precedence-definition-5','fresh Q range',[-1,2],R.signature_shape),
@@ -723,7 +759,7 @@ class Corpus(unittest.TestCase):
             with self.subTest(key=key):
                 row = rows[key]
                 changed = row|{'input':row['input']|{field:value}}
-                first = validate(changed,{},{}).first
+                first = diagnose(changed,{},{}).first
                 self.assertEqual(first[0],field)
                 self.assertEqual(first[1:],(rule.schema,rule.phase,rule.name,rule.reason))
 
@@ -750,3 +786,124 @@ class Corpus(unittest.TestCase):
             if row['family']=='view' and row['expected']!='accept':
                 self.assertEqual(row['phases']['expected'],4)
                 self.assertEqual(row['expected'],R.rule)
+
+    def test_transposed_writer_conditions_before_import(self):
+        # Import both paths in a fresh interpreter, changing only the
+        # writer's assignment of two different signature conditions.
+        import subprocess
+        import sys
+        from pathlib import Path
+        code = """
+import sys
+from pathlib import Path
+from types import ModuleType
+source = Path('rules.py').read_text()
+for key in ('signature_unit','signature_floor'):
+    assert source.count(repr(key))==1
+source = source.replace("'signature_unit'", "'swap'").replace(
+    "'signature_floor'", "'signature_unit'").replace("'swap'", "'signature_floor'")
+sys.modules['rules'] = rules = ModuleType('rules')
+exec(compile(source,'rules.py','exec'),vars(rules))
+assert 'verify' not in sys.modules
+from generate import build
+try:
+    build()
+except ValueError as exc:
+    assert 'signature-unit-before-type' in str(exc) and 'signature-floor-before-divisor' in str(exc), exc
+else:
+    raise AssertionError('The replay accepted transposed signature conditions')
+"""
+        subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).parent,check=True)
+
+    def test_refuse_substitute_signature_control(self):
+        from audit_doubles import audit
+        rows = {r['id']:dict(r) for r in self.files['refusals']}
+        pair = rows['signature-role-before-length']
+        pair['controls'] = ['signature-name',pair['controls'][1]]
+        with self.assertRaisesRegex(ValueError,'signature-role-before-length'):
+            audit({**self.files,'refusals':list(rows.values())})
+
+    def test_pending_is_not_evidence(self):
+        import tomllib
+        from audit_doubles import validate
+        from generate import SEED
+        pending = {p['id']:p for p in self.files['J-pending']}
+        kept = {r['id'] for r in self.files['refusals']}
+        self.assertFalse(kept.intersection(pending))
+        self.assertEqual((len(kept),len(pending)),(180,456))
+        for rows,counts in [(self.files['refusals'],(36,39,10)),
+                            ([p['case'] for p in pending.values()],(162,372,372))]:
+            self.assertEqual(tuple(sum(k in r for r in rows) for k in ('also','stage','input')),counts)
+        sources = {d.name:(d/'v1.toml').read_text().splitlines() for d in (AIR,STORE)}
+        for key,p in pending.items():
+            with self.subTest(key=key):
+                r = p['case']
+                self.assertEqual(key,r['id'])
+                self.assertEqual(p['status'],'not yet validated')
+                self.assertEqual(p['seed'],SEED)
+                self.assertIn('generate.py --write',p['generator'])
+                self.assertTrue(p['readme'])
+                for ref in p['readme']:
+                    self.assertRegex(ref,r'^air-(se3|storage)/README[.]md:[0-9,-]+$')
+                with self.assertRaises(ValueError):
+                    validate(r)
+                controls = [pending[c]['case'] for c in r.get('controls',[])]
+                answers = p['expected']
+                self.assertEqual(len(answers),2 if 'also' in r else 1)
+                self.assertEqual(bool(controls),'also' in r)
+                checks = [(r,answers[0])]
+                if controls:
+                    checks.extend(zip(controls,answers,strict=True))
+                for case,answer in checks:
+                    name = 'air-se3' if case['schema']=='air' else 'air-storage'
+                    self.assertEqual(answer['schema'],case['schema'])
+                    path,span = answer['source'].split(':')
+                    self.assertEqual(path,name+'/v1.toml')
+                    lo,hi = map(int,span.split('-'))
+                    rule, = tomllib.loads('\n'.join(sources[name][lo-1:hi]))['refusal']
+                    self.assertIn('when',rule)
+                    for field in ('name','reason','phase'):
+                        self.assertEqual(answer[field],case.get(field))
+                        self.assertEqual(answer[field],rule.get(field))
+
+    def test_all_stages_require_locations(self):
+        from audit_doubles import validate
+        for row in self.all_cases:
+            if 'stage' in row:
+                self.assertIn('defects',row)
+                with self.subTest(key=row['id']),self.assertRaises(ValueError):
+                    validate({k:v for k,v in row.items() if k!='defects'})
+
+    def test_unsupported_shapes_fail_closed(self):
+        import json
+        from audit_doubles import validate
+        rows = {r['id']:r for r in self.all_cases}
+        def copy_row(key):
+            return json.loads(json.dumps(rows[key]))
+        def rejected(key,edits):
+            for path,value in edits:
+                with self.subTest(key=key,path=path,value=value):
+                    r = copy_row(key)
+                    v = r['input']
+                    for k in path[:-1]:
+                        v = v[k]
+                    v[path[-1]] = value
+                    with self.assertRaises(ValueError):
+                        validate(r)
+        for key in ('control-child-entry-1-a','control-child-entry-1-b','precedence-child-entry-1'):
+            rejected(key,[(('bindings',),[-1,2]),(('bindings',0),True),
+                          (('constraint',1),['length',-2]),(('constraint',1),['length',0,0]),
+                          (('constraint',2,0),['literal',2**70]),(('constraint',2,1),['length',1,0])])
+        closed = ['add',['literal',1],['literal',2]]
+        h = ['length',1]
+        for key in ('writer-duplicate','writer-duplicate-before-limit'):
+            rejected(key,[(('equal',),[['equal',closed,h],['equal',h,closed]])])
+        for key in ('control-entry-0-a','precedence-entry-0'):
+            rejected(key,[(('constraints',0,1),d) for d in (['length',3],['quotient',['length',3],1])])
+        for key in ('control-setting-1-b','precedence-setting-1'):
+            rejected(key,[(('settings',1,1),['quotient',['literal',1],0])])
+        for op,start in [('map',0),('scan',1)]:
+            r = copy_row(f'precedence-{op}-2')
+            r['input']['slices'][0] = r['input']['operands'][start] = [2**62,2]
+            with self.assertRaises(ValueError):
+                validate(r)

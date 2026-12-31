@@ -1,4 +1,4 @@
-"""Replay the small storage doubles from their bytes, in packing 05 §15 order.
+"""Packing 05 §15 diagnostics for tests of pending cases. No admission decision.
 
 The record fixtures here have fewer than the minimum cut size, no shared
 rows, and at most one list level. Refuse other shapes in this check.

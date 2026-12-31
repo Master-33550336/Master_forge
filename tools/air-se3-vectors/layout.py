@@ -56,4 +56,4 @@ def layouts(files):
         also = checks[errors[1]] if len(errors)>1 else None
         rejected(files,'layout-'+'-'.join(errors),checks[errors[0]],
                  also=also,**({'controls':['layout-'+k for k in errors]} if also else {}),
-                 hex=v.hex(),stored=stored.hex(),stage='packed_layout')
+                 hex=v.hex(),stored=stored.hex(),stage='packed_layout',defects=list(errors))

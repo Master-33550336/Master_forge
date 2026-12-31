@@ -2,10 +2,7 @@
 import re
 import struct
 from schema_data import AIR, TYPES, digest
-from rules import registry
-
-# Keep a separate copy, so a change to the writer cannot change a replay.
-R = registry()
+from audit_rules import R
 
 
 def schema_digest():
