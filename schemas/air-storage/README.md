@@ -58,7 +58,7 @@ A reader counts again. A wrong kind, a wrong list or a port 0 that is written ou
 
 Cuts depend only on the content, so that a small change moves few pages.
 
-**Rows.** For row i take these bytes: the component ID of the operation, one byte for the strict bit (0 or 1), `many t(port)` of its results, `t(attributes)`, the instance as in the row, the ID of the child list, the ID of the operand list. h(i) is their plain BLAKE3-256. Then g(i) is the plain BLAKE3-256 of h(max(0, i - 7)) to h(i), one after the other. The window begins with the first row of the region and does not begin again at a page. A page ends after row i if it then has at least 16 rows and the low six bits of the first byte of g(i) are 0, or if it has 256 rows, or if i is the last row.
+**Rows.** For row i take these bytes: the component ID of the operation, one byte for the strict bit (0 or 1), `many t(port)` of its results, `t(attributes)`, the instance as in the row, the ID of the child list, the ID of the operand list. h(i) is their plain BLAKE3-256. Then g(i) is the plain BLAKE3-256 of h(max(0, i - 7)) to h(i), one after the other. The window begins with the first row of the region and does not begin again at a page. A page ends after row i if it then has at least 16 rows and the low six bits of the first byte of g(i) are 0, with a maximum of 256 rows and the backup and end rules below.
 
 **Parameters.** Use the row rule, with h(i) the plain BLAKE3-256 of `t(port)` of parameter i in full, including the length. Keep the window across pages, starting at the first parameter of the region.
 
@@ -66,7 +66,9 @@ Cuts depend only on the content, so that a small change moves few pages.
 
 **List pages.** 8 to 64 entries, on the low four bits of the first byte of the ID in the entry.
 
-A reader checks every cut. Equal windows give equal hashes. In a long run of identical windows the main test can cut at the minimum on every page.
+**Backup.** For every page, from the minimum through the maximum count inclusive, take the first item that passes the test above. If none does and at most the maximum number of items remain, take all remaining items. If more remain, cut at the last item in that interval that passes with `backup` fewer low bits of the same byte, four bits for parameters, rows and gaps and two for lists. If none passes even this test, take the maximum. Begin counting again at the next item. A hash window continues across the cut.
+
+A reader computes every end again. Any other end is `NotCanonical`, reason `cut`. Equal windows give equal hashes. In a long run of identical windows the main test can cut at the minimum on every page.
 
 ## 9 air-gaps
 

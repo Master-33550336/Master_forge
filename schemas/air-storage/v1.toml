@@ -39,6 +39,7 @@ object_bytes = 67108864
 name_bytes = 1024
 
 [cut]
+backup = 2
 rows_low = 16
 rows_high = 256
 rows_bits = 6
