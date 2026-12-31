@@ -208,25 +208,26 @@ def stored_fields(files, objects):
             mutations={k:v.hex() for k,v in mutations.items()},answer='object ID must differ'))
 
 
+def split(b):
+    count, = struct.unpack_from('<Q', b)
+    pos = 8
+    values = []
+    for _ in range(count):
+        size, = struct.unpack_from('<Q', b, pos)
+        pos += 8
+        values.append(b[pos:pos+size])
+        pos += size
+    assert pos == len(b), f"Fields need {pos} bytes, tuple has {len(b)}"
+    return values
+
+def tag(b):
+    return struct.unpack_from('<I',b)[0]
+
+
 def table_check(data):
     """Check the envelope, digest edges and reachability of our exchange fixtures."""
     from wire import digest, freeze, AIR
     from rules import R
-
-    def split(b):
-        count, = struct.unpack_from('<Q', b)
-        pos = 8
-        values = []
-        for _ in range(count):
-            size, = struct.unpack_from('<Q', b, pos)
-            pos += 8
-            values.append(b[pos:pos+size])
-            pos += size
-        assert pos == len(b)
-        return values
-
-    def tag(b):
-        return struct.unpack_from('<I',b)[0]
 
     def reference(b):
         kind,h,_ = split(b)

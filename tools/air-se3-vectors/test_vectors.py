@@ -544,3 +544,56 @@ class Corpus(unittest.TestCase):
             if 'also' in r:
                 expected.append(r['also'])
             self.assertEqual(answers,expected,r['id'])
+
+    def test_row_operand_before_domain(self):
+        cases = {r['id']:r for r in self.files['refusals']}
+        for key in ('control-row-10-b','control-row-11-a','precedence-row-10','precedence-row-11'):
+            row = cases[key]['input']
+            element = row['operand 0 numeric element']
+            self.assertIn(element,('f16','bf16','f32','f64'))
+            self.assertEqual(row['operand 0 floor required f32'],'f32')
+            self.assertNotIn(element,row['operand 0 domain'])
+
+    def test_child_range_competitors(self):
+        cases = {r['id']:r for r in self.files['refusals']}
+        for key,want in [('control-child-entry-1-a',(True,False)),
+                         ('control-child-entry-1-b',(False,True)),
+                         ('precedence-child-entry-1',(True,True))]:
+            row = cases[key]['input']
+            self.assertEqual(row['constraint'],['within',['length',0],[['literal',3],['length',1]]])
+            x,n = row['bindings']
+            self.assertEqual((3>n,x is not None and not 3<=x<=n),want)
+
+    def test_generator_rejects_masked_faults(self):
+        from audit_doubles import audit
+        import json
+        files = self.files
+        self.assertEqual(audit(files),193)
+        changed = {**files,'refusals':json.loads(json.dumps(files['refusals']))}
+        cases = {r['id']:r for r in changed['refusals']}
+        for key in ('control-row-10-b','control-row-11-a','precedence-row-10','precedence-row-11'):
+            cases[key]['input']['operand 0 numeric element'] = 'bool'
+        cases['precedence-child-entry-1']['input'] = dict(cases['precedence-child-entry-0']['input'])
+        cases['precedence-child-entry-1']['input'].update({
+            'premise 0 product factors':[1,1], 'outer comparison sides':[2,3]})
+        with self.assertRaises(ValueError) as caught:
+            audit(changed)
+        for key in ('precedence-row-10','precedence-row-11','precedence-child-entry-1'):
+            self.assertIn(key,str(caught.exception))
+
+    def test_replay_bad_bytes_and_root(self):
+        from audit_doubles import audit
+        from wire import frame,u64
+        rows = {r['id']:r.copy() for r in self.files['refusals']}
+        rows['bad-set-width']['hex'] = frame([b'x',u64(1)]).hex()
+        region = bytes.fromhex(rows['bad-region']['hex'])
+        rows['bad-region']['hex'] = (region[:-16]+u64(380)+region[-8:]).hex()
+        rows['summary-before-root']['root'] = '0x'+'12'*32
+        with self.assertRaises(ValueError) as caught:
+            audit({**self.files,'refusals':list(rows.values())})
+        self.assertIn('2 of 193',str(caught.exception))
+        for key in ('width-before-duplicate','bad-region-before-reset'):
+            self.assertIn(key,str(caught.exception))
+        rows['summary-before-root']['root'] = rows[rows['summary-before-root']['controls'][0]]['root']
+        with self.assertRaisesRegex(ValueError,'3 of 193'):
+            audit({**self.files,'refusals':list(rows.values())})

@@ -212,19 +212,25 @@ def loop_pairs(site):
 # The remaining inputs are local comparisons at the indicated check, not
 # bytes of a whole program. Each column names the exact field, its passing
 # value, a change and the condition that is checked at that location.
-def comparisons(site, columns, start=0):
+def comparisons(site, columns, fixed=None):
     baseline = {place:good for place,good,_,_ in columns}
     assert len(baseline)==len(columns)
 
-    def inspect(fields):
-        for place,good,changed,rule in columns:
-            assert fields[place] in (good,changed)
-            if fields[place]!=good:
-                yield place,rule
+    if fixed:
+        baseline.update(fixed)
+    if site=='row':
+        baseline['operand 0 domain'] = ['f32']
 
-    for i,(left,right) in enumerate(pairwise(columns),start):
-        a,b = {left[0]:left[2]},{right[0]:right[2]}
-        yield from pair(site,i,inspect,baseline|a,baseline|b,baseline|a|b)
+    # These are expectations only. The independent replay in audit_doubles
+    # evaluates the final inputs, including fields left at their defaults.
+    for i,(left,right) in enumerate(pairwise(columns)):
+        ids = [f'control-{site}-{i}-{side}' for side in ('a','b')]
+        for name,edits in [(ids[0],[left]),(ids[1],[right]),(f'precedence-{site}-{i}',[left,right])]:
+            data = dict(stage=site,input=baseline|{e[0]:e[2] for e in edits},
+                        defects=[e[0] for e in edits])
+            if len(edits)==2:
+                data['controls'] = ids
+            yield name,[e[3] for e in edits],data
 
 
 def cases():
@@ -321,7 +327,7 @@ def cases():
         ('results required 2',2,3,R.count),
         ('operand 0 reference port of 1',0,99,R.dangling),
         ('result 0 role','value','input',R.role),
-        ('operand 0 numeric element','f32','bool',R.element),
+        ('operand 0 numeric element','f32','bf16',R.element),
         ('result 0 bound to f32','f32','f64',R.element),
         ('operand 1 unit required s','s','kg',R.unit),
         ('result 1 unit required s','s','m',R.unit),
@@ -372,8 +378,19 @@ def cases():
         ('N for constraint divisible by 2',2,3,R.shape)])
     yield from comparisons('child-entry',[
         ('premise 0 product factors',[1,1],[2**32,2**32],R.product),
-        ('premise 1 range after substitution',[1,2],[3,2],R.use_empty),
-        ('outer comparison sides',[2,2],[2,3],R.shape)])
+        ('premise 1 range after substitution',[1,2],[3,2],R.use_empty)],
+        fixed={'outer comparison sides':[2,2]})
+    # The conditioned case above checks an empty premise (§13.1). To
+    # expose a false comparison as well, use membership itself (§5.2).
+    def within(x,n):
+        return dict(constraint=['within',N,[literal(3),H]],bindings=[x,n])
+    def membership(v):
+        x,n = v['bindings']
+        if n<3:
+            yield 'range after substitution',R.use_empty
+        if x is not None and (x<3 or x>n):
+            yield 'membership after substitution',R.shape
+    yield from pair('child-entry',1,membership,within(None,2),within(1,4),within(1,2))
     yield from comparisons('writer-rows',[
         ('submitted row 0 required result rank 1',1,2,R.shape),
         ('submitted row 1 sub operands',2,1,R.count)])
@@ -384,19 +401,22 @@ def cases():
     yield from writer_cases()
 
 
+def writer_checks(fields):
+    axis = fields['child0_axis']
+    if axis[0]=='add' and all(x[0]=='literal' for x in axis[1:]):
+        yield 'spelling',R.spelling
+    entries = {tuple(sorted(encode('dim',x) for x in c[1:])) for c in fields['equal']}
+    if len(entries)<len(fields['equal']):
+        yield 'duplicate',R.duplicate
+    if fields['child1_rank']>SPEC['limit']['axes']:
+        yield 'limit',R.count_limit
+    if fields['sub_operands']!=2:
+        yield 'row',R.count
+
+
 def writer_cases():
+    check = writer_checks
     # §13.1 writer. The writer orders equal sides before detecting duplicates.
-    def check(fields):
-        axis = fields['child0_axis']
-        if axis[0]=='add' and all(x[0]=='literal' for x in axis[1:]):
-            yield 'spelling',R.spelling
-        entries = {tuple(sorted(encode('dim',x) for x in c[1:])) for c in fields['equal']}
-        if len(entries)<len(fields['equal']):
-            yield 'duplicate',R.duplicate
-        if fields['child1_rank']>SPEC['limit']['axes']:
-            yield 'limit',R.count_limit
-        if fields['sub_operands']!=2:
-            yield 'row',R.count
     good = dict(child0_axis=literal(3),equal=[['equal',N,H]],child1_rank=1,sub_operands=2)
     edits = [dict(child0_axis=['add',literal(1),literal(2)]),
              dict(equal=[['equal',N,H],['equal',H,N]]),dict(child1_rank=257),dict(sub_operands=1)]

@@ -86,7 +86,7 @@ def language(files, graphs):
          ['short-pair','three-fields'])
     wire('field-count-before-width','pair',frame([b'xx',b'x',b'x']),R.field_count,
          R.field_length,['three-fields','wrong-width'])
-    wire('bad-set-width','set(u64, axes)',frame([b'x',u64(1)]),R.field_length)
+    wire('bad-set-width','set(u64, axes)',frame([u64(1),b'x']),R.field_length)
     wire('width-before-duplicate','set(u64, axes)',frame([u64(1),u64(1),b'x']),
          R.field_length,R.duplicate,['bad-set-width','set-double'])
     lit = lambda x:['literal',x]
@@ -111,7 +111,7 @@ def language(files, graphs):
         data = encode('region',rec)
         end = encode('list(yield, ports)',rec[-1])
         assert data.endswith(end)
-        short = data[:-len(end)] + u64(2)
+        short = data[:-len(end)-8] + u64(8) + u64(2)
         if repeated:
             wire('bad-region-before-reset','region',short,R.short,
                  R.spelling,['bad-region','reset-repeats-start'])

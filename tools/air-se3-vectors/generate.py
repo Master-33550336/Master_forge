@@ -476,6 +476,7 @@ def lines(rows):
 
 
 def build():
+    from audit_doubles import audit
     from layout import layouts
     from refusals import language,stored
     from weights import weights
@@ -495,6 +496,7 @@ def build():
     stored(files,gs,objects)
     scenarios(files,objects)
     files['objects'] = [dict(id=h,kind=k,hex=b) for h,(k,b) in sorted(objects.items())]
+    audit(files)
     pairs(files,gs)
     semantic_pairs(files,gs)
     run = generated(files)

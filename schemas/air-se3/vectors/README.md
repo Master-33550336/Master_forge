@@ -66,6 +66,15 @@ checks slot order. The one-slot case uses `extent`. A zero sliced count in `map`
 cannot exceed the input count, so its other fault is a missing stacked axis.
 For `scan`, excess carries can coexist with zero sequences.
 
+Before writing, the generator replays each double and its two controls. The
+controls must each fail exactly one check. Continuing past the first fault must
+find both failures in schema order, including the locations for staged inputs.
+The replay covers the fixture shapes here. It does not accept general exchanges.
+Row operand 0 has a restricted float domain. Its producer accepts a bf16 value
+with an f32 floor before the row rejects the element. At child entry, bindings
+are [X, N] for `within(X, 3..N)`. Null means X is open. A separate conditioned
+case checks an empty premise even when the outer equality holds.
+
 The generator selects each refusal by its condition in the schema's `when` field.
 Definition sources are checked across all lengths for absent sources before any
 multiple sources. The two source-order exchanges exercise both [0,2] and [2,0].
