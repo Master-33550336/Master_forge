@@ -166,7 +166,7 @@ class Corpus(unittest.TestCase):
         seen = {}
         for row in self.files['refusals']:
             inputs = {k:v for k,v in row.items() if k not in
-                      ('id','also','name','reason','phase','controls','rule','site')}
+                      ('id','also','name','reason','phase','controls','rule','site','defects')}
             key = json.dumps(inputs,sort_keys=True)
             answer = (row.get('phase'),row['name'],row['reason'])
             self.assertEqual(seen.setdefault(key,answer),answer,row['id'])
@@ -331,6 +331,7 @@ class Corpus(unittest.TestCase):
             self.assertNotEqual(row.view,view([c.view for c in row.children]))
 
     def test_refusal_vocabulary(self):
+        from rules import Rule
         from wire import SPEC, STORAGE
         def check(spec,answer,phase):
             allowed = {r['name']+'/'+r['reason'] for r in spec['refusal'] if r.get('phase')==phase}
@@ -351,6 +352,7 @@ class Corpus(unittest.TestCase):
                     answer = r.get(key)
                     if not isinstance(answer,str) or '/' not in answer:
                         continue
+                    self.assertIsInstance(answer,Rule)
                     if family=='widths' and r['type']=='n':
                         check(STORAGE,answer,None)
                     else:
@@ -424,3 +426,121 @@ class Corpus(unittest.TestCase):
             if 'defects' in r and 'also' in r:
                 self.assertEqual(r['defects'],[cases[x]['defects'][0] for x in r['controls']])
                 self.assertEqual(len(set(r['defects'])),2)
+
+    def test_length_phase_by_condition(self):
+        seen = set()
+        for r in self.files['scenarios']:
+            group,test = r['family'],r['test']
+            if group=='G2-5':
+                phase = 5 if test in ('positions(K)','extent(K)') else 4
+            elif (group=='G2-6' and 'both' in test) or test=='export prefix length':
+                phase = 4
+            elif test in ('unused positions(K)','two independent fresh producers for M'):
+                phase = 5
+            elif group=='G2-12' and test=='fresh range' and r['low']==3:
+                phase = 4
+            elif group=='G2-12' and test=='fresh range' and r['high']=='N=1':
+                phase = 5
+            else:
+                continue
+            seen.add((r['expected'],phase))
+            with self.subTest(group=group,test=test,phase=phase):
+                self.assertEqual(r['phases']['expected'],phase)
+        self.assertEqual(seen,{('ShapeMismatch/'+reason,p) for p in (4,5)
+                              for reason in ('unbound length','multiple length sources','empty range')})
+
+    def test_source_priority_both_orders(self):
+        # Read source counts from the exchange bytes, independently of the writer.
+        def items(buf):
+            pos = 8
+            for _ in range(int.from_bytes(buf[:8],'little')):
+                size = int.from_bytes(buf[pos:pos+8],'little')
+                pos += 8
+                yield buf[pos:pos+size]
+                pos += size
+            self.assertEqual(pos,len(buf))
+        found = {}
+        for r in self.files['refusals']:
+            if r.get('phase')!=4 or r.get('type')!='exchange':
+                continue
+            table = list(items(bytes.fromhex(r['hex'])))[3]
+            for entry in items(table):
+                tag,_,record = items(entry)
+                if tag[:4]!=bytes(4):
+                    continue
+                signature = list(items(record))[4]
+                lengths = list(items(signature))[4]
+                slots = [list(items(slot)) for slot in items(lengths)]
+                if len(slots)!=2:
+                    continue
+                for i,sources in enumerate(slots):
+                    for j,src in enumerate(sources):
+                        self.assertEqual(src,pack('source',['operand' if j==0 else 'result',0,[i]]))
+                counts = tuple(map(len,slots))
+                found[counts] = r['id']
+                self.assertEqual(r['reason'],'unbound length' if 0 in counts else 'multiple length sources')
+        self.assertTrue({(0,1),(1,2),(0,2),(1,0),(2,1),(2,0)}<=found.keys(),found)
+
+    def test_competing_inputs(self):
+        cases = {r['id']:r for r in self.files['refusals']}
+        def fields(site,i):
+            return cases[f'precedence-{site}-{i}']['input']
+        self.assertEqual(fields('constraint',0)['constraints'],
+                         [['within',['literal',1],[['literal',3],['literal',2]]]])
+        self.assertEqual(fields('scope',5)['range'],[['literal',3],['literal',-1]])
+        self.assertEqual(fields('setting',5)['operation'],'extent')
+        self.assertEqual(fields('setting',5)['settings'],[['length',['literal',-1]]])
+        self.assertEqual(fields('setting',5)['instance'],0)
+        self.assertEqual(len(fields('setting',0)['settings']),2)
+        self.assertEqual(len(fields('setting',4)['settings']),2)
+        for site in ('map','scan'):
+            r = fields(site,2)
+            a,b,c = r['slices']
+            self.assertEqual((a[1],len(b),c[1]),(2,1,3))
+            self.assertEqual(r['axis'],1)
+        self.assertEqual(fields('map',0)['sliced'],0)
+        self.assertEqual(fields('scan',0)['sequences'],0)
+        self.assertGreater(fields('scan',0)['carries'],len(fields('scan',0)['operands']))
+
+    def test_staged_controls(self):
+        from precedence import constraint_checks, scope_checks, setting_checks, loop_checks
+        checks = dict(constraint=constraint_checks,entry=constraint_checks,premise=constraint_checks,
+                      scope=scope_checks,setting=setting_checks,map=loop_checks,scan=loop_checks)
+        rows = {r['id']:r for r in self.files['refusals']}
+        for row in rows.values():
+            if 'defects' not in row:
+                continue
+            fields = row['input']
+            expected = [row['name']+'/'+row['reason']]
+            if 'also' in row:
+                controls = [rows[x] for x in row['controls']]
+                for single in controls:
+                    self.assertNotEqual(single['input'],fields)
+                    self.assertEqual(single['stage'],row['stage'])
+                expected.append(row['also'])
+            check = checks.get(row['stage'])
+            if check:
+                faults = list(check(fields))
+                self.assertEqual([r for _,r in faults],expected,row['id'])
+                self.assertEqual([k for k,_ in faults],row['defects'])
+                self.assertEqual(faults[0][1].phase,row['phase'])
+
+    def test_reader_constraint_order(self):
+        rows = {r['id']:r for r in self.files['refusals']}
+        pair = rows['precedence-constraint-2']
+        wire = [pack('constraint',c) for c in pair['input']['constraints']]
+        self.assertEqual(wire,sorted(set(wire)))
+        self.assertEqual(pair['reason'],'shape')
+        self.assertEqual(pair['also'],'ShapeMismatch/empty range')
+        self.assertEqual(rows['precedence-constraint-0']['reason'],'empty range')
+
+    def test_graph_order(self):
+        from precedence import graph_checks
+        for r in self.files['refusals']:
+            if 'edges' not in r:
+                continue
+            answers = list(graph_checks(r['nodes'],r['edges'],r['root'],r['schema']=='storage'))
+            expected = [r['name']+'/'+r['reason']]
+            if 'also' in r:
+                expected.append(r['also'])
+            self.assertEqual(answers,expected,r['id'])

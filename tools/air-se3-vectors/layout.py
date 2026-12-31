@@ -4,6 +4,7 @@ from records import DTYPES
 from storage import t, many
 from wire import digest, n
 from refusals import rejected
+from rules import R
 
 
 def whole(i):
@@ -37,7 +38,11 @@ def layouts(files):
                 'ddabc0002bdbc5c2680b2bf51588f361eecf34549a9ab0845c322337dd860c94',
                 '81aa63a3c78bf86c3528c711885a8a8940517a01a005fa453644c238eb9744f3']
     assert [r['blake3'] for r in files['layouts'][:3]] == expected
-    order = ['record','size','stored','word','filling','range','logical']
+    # Storage §19. Digest appears twice, at two different checks.
+    checks = dict(record=R.layout_record,size=R.layout_size,stored=R.layout_digest,
+                  word=R.layout_word,filling=R.layout_filling,range=R.layout_range,
+                  logical=R.layout_digest)
+    order = list(checks)
     for errors in [[k] for k in order]+list(pairwise(order)):
         # Three trits in two bytes. Each check can fail independently:
         # a bad first word, a high spare trit, or an out-of-range last trit.
@@ -48,9 +53,7 @@ def layouts(files):
                    [1 if 'record' in errors else 3,2,11,0],0,0,
                    b'' if 'stored' in errors else stored,
                    bytes([0,0,0 if 'logical' in errors else 2]))
-        def reason(k):
-            return 'digest' if k in ('stored','logical') else k
-        also = 'LayoutRefused/'+reason(errors[1]) if len(errors)>1 else None
-        rejected(files,'storage','LayoutRefused',reason(errors[0]),'layout-'+'-'.join(errors),
+        also = checks[errors[1]] if len(errors)>1 else None
+        rejected(files,'layout-'+'-'.join(errors),checks[errors[0]],
                  also=also,**({'controls':['layout-'+k for k in errors]} if also else {}),
                  hex=v.hex(),stored=stored.hex(),stage='packed_layout')

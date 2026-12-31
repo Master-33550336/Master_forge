@@ -4,25 +4,14 @@ from itertools import permutations, product
 
 from records import (DTYPES, SCHEMA, builtin, identity, length, number, port, same,
                      signature, tensor)
+from rules import R, Rule
 from wire import digest, encode, hexed
 
 
 def scenarios(files,objects):
     def case(family, test, expected, **details):
-        # Keep phase numbers separate from run faults and other answers.
-        phases = {}
-        if isinstance(expected,str) and '/' in expected:
-            name = expected.split('/')[0]
-            if family=='G2-11' or name=='Unsupported' and expected.endswith('open program'):
-                phase = 7
-            elif family in ('G2-5','G2-6') or name=='DefinitionInvalid':
-                phase = 4
-            else:
-                phase = {'ProfileUnknown':1,'LimitExceeded':2,'Cyclic':3}.get(name,5)
-            phases['expected'] = phase
-        for key,phase in [('transposed',6),('wrong_numbering',4),('literal',5)]:
-            if '/' in details.get(key,''):
-                phases[key] = phase
+        phases = {key:value.phase for key,value in dict(expected=expected,**details).items()
+                  if isinstance(value,Rule)}
         if phases:
             details['phases'] = phases
         files['scenarios'].append(dict(family=family,test=test,expected=expected,**details))
@@ -30,14 +19,14 @@ def scenarios(files,objects):
     def g(row, test, expected, **details):
         case('G2-'+str(row),test,expected,**details)
 
-    unbound = 'ShapeMismatch/unbound length'
-    multiple = 'ShapeMismatch/multiple length sources'
-    empty = 'ShapeMismatch/empty range'
-    shape = 'ShapeMismatch/shape'
+    unbound = R.row_unbound
+    multiple = R.row_multiple
+    empty = R.use_empty
+    shape = R.shape
     for x,y in [(3,3),(0,0),(3,4),('N','M')]:
         answer = 'checked equality, bit 1' if x=='N' else list(range(x)) if x==y else shape
         g(1,'positions from x axis 1',answer,x=[2,x],y=[y],source=['operand',0,[1]])
-    for actual,out in [('default',4),(0,0),('absent required','SettingInvalid/type')]:
+    for actual,out in [('default',4),(0,0),('absent required',R.setting)]:
         g(2,'extent, default 4 unless required',out,actual=actual,source=['setting',0])
     for k in (0,2,3,'circular'):
         g(3,'positions from result',unbound if k=='circular' else list(range(k)),
@@ -46,11 +35,16 @@ def scenarios(files,objects):
         g(4,'prefix', [8,5,3][:k] if 0<=k<=3 else 'ShapeMismatch at producer before allocation',
           x=[8,5,3],k=k,range=[0,3],live=live,bit=1)
     g(4,'prefix twice with k=2','distinct binders, runtime input changes no M, D or R')
-    for op,site in product(('positions(K)','extent(K)','prefix without range','prefix without guard',
-                            'source depends on later result'),('unused','untaken arm','child')):
-        g(5,op,unbound,site=site)
+    # Body uses do not declare sources. The other three cases remove
+    # information from the definition itself (§§5.4–5.5).
+    for condition,examples in [
+            (R.row_unbound,('positions(K)','extent(K)')),
+            (R.signature_unbound,('prefix without range','prefix without guard',
+                                  'source depends on later result'))]:
+        for op,site in product(examples,('unused','untaken arm','child')):
+            g(5,op,condition,site=site)
     for setting in [3,4]:
-        g(6,'operand and setting both provide N',multiple,operand=3,setting=setting)
+        g(6,'operand and setting both provide N',R.signature_multiple,operand=3,setting=setting)
     g(6,'only operand provides N, equality to setting','accept',operand=3,setting=3)
     for what in ('rename','role','binding kind','selector','fresh range'):
         g(7,what,'same identity' if what=='rename' else 'different identity',
@@ -61,17 +55,17 @@ def scenarios(files,objects):
             g(8,'competing faults','IntegerOverflow' if order[0]=='overflow' else 'ShapeMismatch',
               order=['event A',*order,'event B'],committed=['A'],replay=['A'],key=thread)
     g(8,'untaken arm','no guard')
-    g(8,'consume threaded Key again','KeyReused/key')
+    g(8,'consume threaded Key again',R.key)
     g(9,'square f32[2,3]',6,sources=[])
     g(9,'roll f32[2,3,4] axis 1',[2,3,4],sources=[],strides=[12,4,1])
     for form in (2,3):
         g(9,'unused positions(K)',unbound,form=form)
     g(10,'unused prefix in map','fault at lane 1',ks=[2,-1,1],limit=3)
     for place in ['lane','scan round','both cond arms']:
-        g(10,'export prefix length',multiple,place=place)
+        g(10,'export prefix length',R.signature_multiple,place=place)
     g(10,'call prefix',[8,5],k=2,x=[8,5,3])
     g(10,'only unused reader','guard retained or definition refused')
-    g(11,'positions M with input f32[N]',unbound,mode='program')
+    g(11,'positions M with input f32[N]',R.program_unbound,mode='program')
     g(11,'positions M with input f32[N]',[0,1,2],mode='child',declared=3)
     for order,live in product(permutations(['N',2,3]),(True,False)):
         g(12,'one length in three results',shape,order=list(order),live=live)
@@ -82,7 +76,7 @@ def scenarios(files,objects):
               declared=decl,k=k,sources=1,admission='accept')
     g(12,'one fresh vector with lengths 2 and 3',shape)
     g(12,'two independent fresh producers for M',multiple)
-    for low,high,k,out in [(3,2,None,empty),(2,2,2,'accept'),(2,2,1,'ShapeMismatch at producer'),
+    for low,high,k,out in [(3,2,None,R.signature_empty),(2,2,2,'accept'),(2,2,1,'ShapeMismatch at producer'),
                             (2,'N=1',None,empty)]:
         g(12,'fresh range',out,low=low,high=high,k=k)
     # A repeated call and a distinct enclosing program reach the same
@@ -115,7 +109,7 @@ def scenarios(files,objects):
                  requests=requests,compare='fresh reader for each request')
     split_cases(case)
     for step in (1,2):
-        case('view','nonempty view registration','accept' if step==1 else 'DefinitionInvalid/rule',
+        case('view','nonempty view registration','accept' if step==1 else R.rule,
              operand_shape=[2],groups=[[[2,step]]],largest_index=step)
     for axes in ([],[0],[0,2,7],[1,5,63]):
         case('migration','mask to axes',['axes',axes],mask=sum(1<<i for i in axes))
@@ -123,13 +117,13 @@ def scenarios(files,objects):
         for mid in ([],[3]):
             case('reader','same stored root with untaken child range 2..N',
                  [empty,*(['accept'] if mid else []),empty],N=[first,*mid,1-first])
-    case('reader','genuine self call','Cyclic/digest')
+    case('reader','genuine self call',R.cycle)
     for k in ['i32','i64','u32','u64']:
         for i in ([-1,0,1,2] if k[0]=='i' else [0,1,2]):
             bad = i<0 or i>=2
             case('switch','two branches','SwitchIndexOutside' if bad else i,
                  dtype=k,index=i,visited=[] if bad else [i],prefix=['event A'],
-                 literal='SwitchIndexOutside/index' if bad else 'accept')
+                 literal=R.outside if bad else 'accept')
     for a,b in product(('none','time','batch'),repeat=2):
         ty = tensor('f32',length(0),length(0))
         ty[2][0][1],ty[2][1][1] = [a],[b]
@@ -151,37 +145,37 @@ def scenarios(files,objects):
         ('reduce_sum([],start=9)',9),('index([1],1)','IndexOutside'),
         ('opaque worker reports its fault','OpaqueFault'),('event A, guard fails, event B','only A commits'),
         ('cond passthrough child forced strict by its sibling','can_stop 0, strict 1'),
-        ('one row add(E,E) and unused sqrt(E), E floats','DefinitionInvalid/binders'),
+        ('one row add(E,E) and unused sqrt(E), E floats',R.binders),
         ('identity and unused sqrt(E), E floats','accept'),
-        ('identity and unused sqrt(E), E includes i32','DefinitionInvalid/binders'),
-        ('unobserved private operation in untaken program arm','Unsupported/open program'),
+        ('identity and unused sqrt(E), E includes i32',R.binders),
+        ('unobserved private operation in untaken program arm',R.open_program),
         ('input dimension N and entry divisible(N,2), N=3','ShapeMismatch before first row'),
         ('assume divisible(N,2) at program root, N=3','no check at root'),
         ('length-only open product without conditioned equality',shape),
         ('D vs H*W with conditioned(D,H*W,[])','accept, checked equality remains'),
         ('shapes [N,2] and [M,3] for where',shape),
-        ('negative exponent or negative bit index','DefinitionInvalid/rule'),
-        ('stride([2],1)','DefinitionInvalid/rule'),
+        ('negative exponent or negative bit index',R.rule),
+        ('stride([2],1)',R.rule),
         ('emit two rounds, local r shadows outer 9',[0,1]),
         ('one body called with repeat lengths 1 and 2','refuse'),
-        ('old profile opened by new reader','ProfileUnknown/profile'),
+        ('old profile opened by new reader',R.profile),
         ('optional unknown metadata','retain bytes or original read-only'),
         ('file scale 0 or nonfinite','refuse'),('nonfinite decoded weight','refuse'),
         ('codebook index outside K','IndexOutside'),('group difference inexact in F','NotExact'),
-        ('digits with twos and base 3','SettingInvalid/type'),
+        ('digits with twos and base 3',R.setting),
         ('unused object in store','accept'),('unused object in proof list','refuse'),
         ('learning write','off')]:
         case('rules',test,expected)
     for t in ['digits.base','group_dequantize.group']:
         for k in [2**63-1,2**63]:
-            case('weight-setting',t,'within setting bounds' if k<2**63 else 'SettingInvalid/type',
+            case('weight-setting',t,'within setting bounds' if k<2**63 else R.setting,
                  bits=number('u64',k))
     for a,b in product(['f64','i32'],repeat=2):
         case('binders','convert [Out,In] declaration',int((a,b)==('f64','i32')),
              first_use=['In','Out'],choice=[a,b],promises=[1,0,1,1],
-             transposed='NotApproved/promise',wrong_numbering='DefinitionInvalid/binders')
+             transposed=R.promise_right,wrong_numbering=R.binders)
     for k,where in product(DTYPES[:13],('direct','used','unused','shared child')):
-        case('binders','domain f64 and i32','accept' if k in ('f64','i32') else 'Unsupported/element type',
+        case('binders','domain f64 and i32','accept' if k in ('f64','i32') else R.element,
              dtype=k,lengths=[0,1,3],site=where)
     for a,b in product(DTYPES[:13],repeat=2):
         case('rotate_left','unused result',['u32'] if (a,b)==('u32','i64') else [],
@@ -207,9 +201,9 @@ def split_cases(case):
         op = REGISTERED['core.key/rng_split@1']
         for site in ('used','unused','untaken','record'):
             if declared>cap:
-                answer,stage = 'LimitExceeded/count or length','count before allocation'
+                answer,stage = R.count_limit,'count before allocation'
             elif requested!=declared or not 1<=requested<=cap:
-                answer,stage = 'PortMismatch/count','repeat count'
+                answer,stage = R.count,'repeat count'
             else:
                 answer,stage = 'accept','admission'
             data = dict(requested=requested,declared=declared,site=site,stage=stage,
@@ -250,7 +244,7 @@ def opaque(files):
             deps.pop()
         files['opaque'].append(dict(id=error,value=item,code=[b.hex() for b in blobs],
             hex=encode('meaning',item).hex(),digest=identity('meaning',item),
-            dependencies='accept' if error=='none' else 'DefinitionInvalid/dependencies',
+            dependencies='accept' if error=='none' else R.dependencies,
             registered=False))
 
 

@@ -58,6 +58,21 @@ For a refusal with two faults, run the two single-fault IDs in `controls` separa
 Their answers must match the first refusal and `also` in order. A staged case supplies
 inputs at the stated check, with the other checks passing. A pair of identical error
 names can still distinguish the location of the first failure. Compare locations too.
+Use the staged `input` at the named check boundary. The `defects` list gives the
+failing locations in order. A local comparison supplies only the fields inspected
+at that boundary. Constraint sets use canonical byte order. Length numbers 0, 1
+and 2 are open, 3 is fresh, and 7 is undeclared. The two-slot setting fixture
+checks slot order. The one-slot case uses `extent`. A zero sliced count in `map`
+cannot exceed the input count, so its other fault is a missing stacked axis.
+For `scan`, excess carries can coexist with zero sequences.
+
+The generator selects each refusal by its condition in the schema's `when` field.
+Definition sources are checked across all lengths for absent sources before any
+multiple sources. The two source-order exchanges exercise both [0,2] and [2,0].
+At a use, an unbound body length and a range made empty by substitution belong
+to the region phase. A fresh export from a branch or loop and an already empty
+range in a signature belong to the definition phase.
+
 A storage reader can reach a language refusal during reconstruction. Its `schema`
 identifies the expected answer. For scenarios, `phases` gives the phase per answer field.
 

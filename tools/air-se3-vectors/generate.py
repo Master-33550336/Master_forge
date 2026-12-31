@@ -8,6 +8,7 @@ from random import Random
 
 from records import (DTYPES, KEY, ORDER, STRICT, REGISTERED, SCHEMA, Region, builtin,
                      exchange, identity, length, number, port, tensor, worked)
+from rules import R
 from storage import Store, add, chain, cuts
 from verify import pack, stored_fields, varint
 from wire import (AIR, STORE, SPEC, STORAGE, TYPES, digest, encode, fields, frame,
@@ -48,9 +49,9 @@ def constructors(files):
         if parts:
             for action, changed in [('missing',parts[:-1]), ('repeated',parts + parts[-1:])]:
                 files['structure'].append(dict(id=name+'.'+action, type=typ,
-                    hex=(tag + frame(changed)).hex(), answer='Malformed/field count'))
+                    hex=(tag + frame(changed)).hex(), answer=R.field_count))
         files['structure'].append(dict(id=name+'.extra', type=typ,
-            hex=(tag+frame(parts+[b''])).hex(), answer='Malformed/field count'))
+            hex=(tag+frame(parts+[b''])).hex(), answer=R.field_count))
         if len(parts) >= 2:
             if parts[0] == parts[1]:
                 args = list(args)
@@ -66,7 +67,7 @@ def constructors(files):
                 cap = SPEC['limit'][limit]
                 for k in (0,1,cap,cap+1):
                     row = dict(id=path+'.'+str(k), type=kind, count=k, prefix=u64(k).hex(),
-                               answer='LimitExceeded/count or length' if k>cap else 'within count limit')
+                               answer=R.count_limit if k>cap else 'within count limit')
                     if k <= cap:
                         if kind.startswith('set('):
                             row['entries'] = 'divisible(length(0), i+1) in unsigned byte order for 0 <= i < count'
@@ -160,7 +161,7 @@ def depths(files):
             v = wrap(v)
             if depth>=64:
                 files['depth'].append(dict(depth=depth,**value(typ,v),
-                    expected='accept' if depth==64 else 'LimitExceeded/count or length'))
+                    expected='accept' if depth==64 else R.count_limit))
 
 
 def limits(files):
@@ -169,12 +170,12 @@ def limits(files):
                      'digest':[hexed(bytes(32)),hexed(b'\xff'*32)]}
         for v in endpoints[typ] if typ in endpoints else [0,2**int(typ[1:])-1]:
             files['widths'].append(dict(**value(typ,v), longer=raw(typ,v).hex()+'00',
-                                        answer='Malformed/field length'))
+                                        answer=R.field_length))
     for i in sorted({0,2**64-1} | {2**b+x for b in range(7,64,7) for x in (-1,0,1)}):
         data = n(i)
         assert data == varint(i)
         files['widths'].append(dict(type='n', value=i, hex=data.hex(),
-            longer=(data[:-1]+bytes([data[-1]|128,0])).hex(), answer='Malformed/number'))
+            longer=(data[:-1]+bytes([data[-1]|128,0])).hex(), answer=R.number))
     for i in [0,1,-1,2**64-1,-2**64,2**130+3]:
         magnitude = abs(i).to_bytes((abs(i).bit_length()+7)//8, 'little')
         data = frame([bytes([i<0]),magnitude])
@@ -192,14 +193,14 @@ def limits(files):
             assert item[1][1] == hexed(bits)
             files['elements'].append(dict(element=typ, integer=i, **value('setting',item),
                 longer=raw('setting',['number',[[typ],hexed(bits+b'\0')]]).hex(),
-                answer='SettingInvalid/type'))
+                answer=R.setting))
     for typ, width, nan in [('f64',64,0x7ff8000000000000),('f32',32,0x7fc00000),
                             ('bf16',16,0x7fc0),('f16',16,0x7e00)]:
         for word in [0,1<<(width-1),nan+1,nan+2,(1<<(width-1))|nan|3]:
             data = hexed(word.to_bytes(width//8,'little'))
             files['elements'].append(dict(element=typ, bits=word,
                 **value('setting',['number',[[typ],data]]),
-                longer=raw('setting',['number',[[typ],data+'00']]).hex(),answer='SettingInvalid/type'))
+                longer=raw('setting',['number',[[typ],data+'00']]).hex(),answer=R.setting))
     for schema, spec in [('air',SPEC),('storage',STORAGE)]:
         for name, cap in spec['limit'].items():
             for i in [cap-1,cap,cap+1]:
@@ -209,8 +210,8 @@ def limits(files):
                     hex=(n(i) if schema=='storage' else u64(i)).hex(), within_limit=ok))
     storage_counts(files)
     depths(files)
-    for data,answer in [('ff'*9+'02','number'),('ff'*10+'00','number'),('80','short')]:
-        files['widths'].append(dict(type='n',invalid=data,answer='Malformed/'+answer))
+    for data,answer in [('ff'*9+'02',R.number),('ff'*10+'00',R.number),('80',R.object_short)]:
+        files['widths'].append(dict(type='n',invalid=data,answer=answer))
     for a in DTYPES[:4]+DTYPES[13:]:
         for b in DTYPES[:4]+DTYPES[13:]:
             def covers(x,y):
@@ -430,7 +431,7 @@ def pairs(files,gs):
             if child=='guard':
                 # Only one tag. Mutate it on the wire instead of inventing another.
                 files['structure'].append(dict(id='guard.unknown',type='guard',
-                    hex='01000000'+'00'*8,answer='Malformed/tag'))
+                    hex='01000000'+'00'*8,answer=R.tag))
                 continue
             right[pos] = alternate(child,left[pos])
             xs = [wrap(domain,path,v) for v in (left,right)]

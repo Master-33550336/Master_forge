@@ -211,6 +211,7 @@ def stored_fields(files, objects):
 def table_check(data):
     """Check the envelope, digest edges and reachability of our exchange fixtures."""
     from wire import digest, freeze, AIR
+    from rules import R
 
     def split(b):
         count, = struct.unpack_from('<Q', b)
@@ -233,21 +234,21 @@ def table_check(data):
 
     profile,schema,root,table = split(data)
     if profile != b'air-se/3':
-        return 'ProfileUnknown/profile'
+        return R.profile
     if schema != freeze(AIR):
-        return 'ProfileUnknown/schema'
+        return R.schema
     entries = [split(entry) for entry in split(table)]
     keys = [(tag(k),h) for k,h,_ in entries]
     if len(set(keys))!=len(keys):
-        return 'Duplicate/entry'
+        return R.duplicate
     if keys!=sorted(keys):
-        return 'NotCanonical/order'
+        return R.order
     edges = {}
     for k,h,b in entries:
         kind = tag(k)
         context = 'w1 air-se/3 '+['meaning','parameter','node','region'][kind]
         if digest(b,context)!=h:
-            return 'DigestMismatch/entry'
+            return R.entry_digest
         record = split(b)
         links = []
         if kind==0:
@@ -265,7 +266,7 @@ def table_check(data):
             links.extend(reference(split(y)[1]) for y in split(record[7]))
         edges[kind,h] = links
     if (3,root) not in edges or any(e not in edges for refs in edges.values() for e in refs):
-        return 'Dangling/digest'
+        return R.missing_digest
     reached = set()
     stack = [(3,root)]
     while stack:
@@ -274,5 +275,5 @@ def table_check(data):
             reached.add(key)
             stack.extend(edges[key])
     if len(reached)!=len(edges):
-        return 'Surplus/entry'
+        return R.surplus
     return None

@@ -65,8 +65,8 @@
       "sha256": "3d243b0872e4cf506d8a8fe1a60836aafbf3728aa782282f22dc3a8f2dc80d38"
     },
     "refusals.jsonl": {
-      "count": 521,
-      "sha256": "a86ddb2c6bea881e7fea73b27715a8efeb12ac96b643a9341a3f46b536e75ecb"
+      "count": 621,
+      "sha256": "03c1e5ba687c6a69c6917ea621086a739bc61cd5ca1addccce21599bb4778192"
     },
     "retries.jsonl": {
       "count": 3,
@@ -82,7 +82,7 @@
     },
     "scenarios.jsonl": {
       "count": 548,
-      "sha256": "4420a903bf41197e9c71275f140ee6e8182a8d194b877a603ed1371cb9da63c6"
+      "sha256": "702c9cf2f1a20d201d4defac58e99bef2dd45eeb6ccec67985accfae1f6b1098"
     },
     "stored-fields.jsonl": {
       "count": 8,

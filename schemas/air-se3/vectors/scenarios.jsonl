@@ -20,12 +20,12 @@
 {"bit":1,"expected":"ShapeMismatch at producer before allocation","family":"G2-4","k":4,"live":true,"range":[0,3],"test":"prefix","x":[8,5,3]}
 {"bit":1,"expected":"ShapeMismatch at producer before allocation","family":"G2-4","k":4,"live":false,"range":[0,3],"test":"prefix","x":[8,5,3]}
 {"expected":"distinct binders, runtime input changes no M, D or R","family":"G2-4","test":"prefix twice with k=2"}
-{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"unused","test":"positions(K)"}
-{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"untaken arm","test":"positions(K)"}
-{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"child","test":"positions(K)"}
-{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"unused","test":"extent(K)"}
-{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"untaken arm","test":"extent(K)"}
-{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"child","test":"extent(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":5},"site":"unused","test":"positions(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":5},"site":"untaken arm","test":"positions(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":5},"site":"child","test":"positions(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":5},"site":"unused","test":"extent(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":5},"site":"untaken arm","test":"extent(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":5},"site":"child","test":"extent(K)"}
 {"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"unused","test":"prefix without range"}
 {"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"untaken arm","test":"prefix without range"}
 {"expected":"ShapeMismatch/unbound length","family":"G2-5","phases":{"expected":4},"site":"child","test":"prefix without range"}
@@ -57,9 +57,9 @@
 {"expected":"ShapeMismatch/unbound length","family":"G2-9","form":2,"phases":{"expected":5},"test":"unused positions(K)"}
 {"expected":"ShapeMismatch/unbound length","family":"G2-9","form":3,"phases":{"expected":5},"test":"unused positions(K)"}
 {"expected":"fault at lane 1","family":"G2-10","ks":[2,-1,1],"limit":3,"test":"unused prefix in map"}
-{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","phases":{"expected":5},"place":"lane","test":"export prefix length"}
-{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","phases":{"expected":5},"place":"scan round","test":"export prefix length"}
-{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","phases":{"expected":5},"place":"both cond arms","test":"export prefix length"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","phases":{"expected":4},"place":"lane","test":"export prefix length"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","phases":{"expected":4},"place":"scan round","test":"export prefix length"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","phases":{"expected":4},"place":"both cond arms","test":"export prefix length"}
 {"expected":[8,5],"family":"G2-10","k":2,"test":"call prefix","x":[8,5,3]}
 {"expected":"guard retained or definition refused","family":"G2-10","test":"only unused reader"}
 {"expected":"ShapeMismatch/unbound length","family":"G2-11","mode":"program","phases":{"expected":7},"test":"positions M with input f32[N]"}
@@ -88,7 +88,7 @@
 {"admission":"accept","declared":["M","Q"],"expected":[[0,1],[0,1]],"family":"G2-12","k":2,"sources":1,"test":"return one fresh positions vector twice"}
 {"expected":"ShapeMismatch/shape","family":"G2-12","phases":{"expected":5},"test":"one fresh vector with lengths 2 and 3"}
 {"expected":"ShapeMismatch/multiple length sources","family":"G2-12","phases":{"expected":5},"test":"two independent fresh producers for M"}
-{"expected":"ShapeMismatch/empty range","family":"G2-12","high":2,"k":null,"low":3,"phases":{"expected":5},"test":"fresh range"}
+{"expected":"ShapeMismatch/empty range","family":"G2-12","high":2,"k":null,"low":3,"phases":{"expected":4},"test":"fresh range"}
 {"expected":"accept","family":"G2-12","high":2,"k":2,"low":2,"test":"fresh range"}
 {"expected":"ShapeMismatch at producer","family":"G2-12","high":2,"k":1,"low":2,"test":"fresh range"}
 {"expected":"ShapeMismatch/empty range","family":"G2-12","high":"N=1","k":null,"low":2,"phases":{"expected":5},"test":"fresh range"}
