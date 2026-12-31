@@ -58,6 +58,8 @@ pub(super) fn claim(
 
 fn kind(r: &mut Record, k: Kind) {
     let (tag, args): (&str, Vec<u32>) = match k {
+        Kind::Primitive => ("primitive", vec![]),
+        Kind::While => ("while", vec![]),
         Kind::Token => ("token", vec![]),
         Kind::Reverse => ("reverse", vec![]),
         Kind::Unknown => ("unknown", vec![]),

@@ -1,23 +1,47 @@
 use super::*;
-use mf_air::{AirBuilder, Dim, InfoFlow, Kind as AirKind, Reader, Row, Type, inspection};
+use mf_air::{AirBuilder, Control, Dim, InfoFlow, Kind as AirKind, Reader, Row, Type, inspection};
 
 fn width(t: &Type) -> Option<u32> {
     match t {
         Type::Tensor(_, dims) => match dims.as_slice() {
             [] => Some(1),
-            [Dim::Lit(w)] => Some(*w),
+            [Dim::Lit(w)] if *w != u32::MAX => Some(*w),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// Follow only region yields and actual data links. An ambiguous join, a
-/// shared operand or a missing template has no compositional interpretation.
-/// Profiles without an ordered encoding cannot supply a verification subject.
+impl Node {
+    // A typed question may still have no applicable width checker.
+    pub(super) fn withheld(&self) -> Option<&'static str> {
+        let row = self.site.as_ref()?;
+        if self.air.is_none() {
+            return Some("UnsupportedProfile");
+        }
+        if let AirKind::Region(params) = &row.kind
+            && (params.len() > 1 || row.links.len() != 1)
+        {
+            return Some("AmbiguousPort");
+        }
+        if self.input == 0 || self.output == 0 {
+            return Some("UnsupportedWidth");
+        }
+        if matches!(
+            self.kind,
+            Kind::While | Kind::Primitive | Kind::Unknown | Kind::Scan { .. } | Kind::Cond
+        ) {
+            return Some("CheckerUnavailable");
+        }
+        None
+    }
+}
+
+/// Validate the whole typed snapshot before interpreting any projection.
+/// The AIR walk counts only child regions against MAX_REGION_DEPTH.
+/// Operand paths are iterated once per site and once per ordered use.
 pub fn from_air(reader: &Reader) -> Result<Node, mf_air::Error> {
     inspection::validate(reader)?;
-    let digest = inspection::digest(reader)?;
     let mut b = AirBuilder::new();
     for v in reader.views() {
         b.push(Row {
@@ -27,100 +51,103 @@ pub fn from_air(reader: &Reader) -> Result<Node, mf_air::Error> {
             derivative: v.derivative.map(|d| *d.as_bytes()),
         });
     }
-    let root = b.rows().len() - 1;
-    // Reader sites are already the reachable, ordered projection. Keep AIR's
-    // own link IDs throughout, including two occurrences with equal meanings.
-    let records = b.encode(root)?;
-    let mut nodes: BTreeMap<usize, (Node, usize)> = BTreeMap::new();
+    let root = b
+        .rows()
+        .len()
+        .checked_sub(1)
+        .ok_or(mf_air::Error::Binding)?;
+    // JOIN: provide the pinned profile's verified site identities for /3.
+    // Never guess one from a width, diagnostic text or a local occurrence.
+    let records = match inspection::digest(reader) {
+        Ok(expected) => {
+            let records = b.encode(root)?;
+            if records.len() != root + 1 || records[root].digest() != expected {
+                return Err(mf_air::Error::Binding);
+            }
+            Some(records)
+        }
+        Err(mf_air::Error::Unsupported(_)) => None,
+        Err(e) => return Err(e),
+    };
+    let mut nodes = Vec::<Node>::with_capacity(root + 1);
     for (id, row) in b.rows().iter().enumerate() {
-        let name = format!("n{id}");
-        let mut parts = vec![];
-        let mut depth = 0;
-        for link in &row.links {
-            if let Some((child, d)) = nodes.remove(link) {
-                parts.push(child);
-                depth = depth.max(d + 1);
-            }
-        }
-        if depth > MAX_DEPTH {
-            return Err(mf_air::Error::Limit);
-        }
-        let mut input = 0;
-        let mut output = 0;
-        let kind = match (&row.kind, parts.as_slice()) {
-            (AirKind::Region(params), [body]) if params.len() <= 1 && row.links.len() == 1 => {
-                input = match params.as_slice() {
-                    [parameter] => width(parameter).unwrap_or(0),
-                    _ => body.input,
+        let digest = records.as_ref().map(|r| r[id].digest());
+        let mut parts: Vec<_> = row.links.iter().map(|&i| nodes[i].clone()).collect();
+        let mut derivative = None;
+        let (kind, input, output) = match &row.kind {
+            AirKind::Region(params) => {
+                let input = match params.as_slice() {
+                    [] => parts.first().map_or(0, |n| n.input),
+                    [p] => width(p).unwrap_or(0),
+                    _ => 0,
                 };
-                output = body.output;
-                if input == 0 || output == 0 || body.kind == Kind::Unknown {
-                    Kind::Unknown
-                } else {
-                    Kind::Region
-                }
+                let output = match parts.as_slice() {
+                    [y] => y.output,
+                    _ => 0,
+                };
+                (Kind::Region, input, output)
             }
-            (AirKind::Op(op), children) if children.len() == row.links.len() && !op.external => {
-                output = width(&op.ty).unwrap_or(0);
-                input = children.first().map_or(output, |c| c.input);
-                let derivative = row.derivative.map(|rule| op.def.derivative_meaning(rule));
-                match (op.def.name.as_str(), children) {
-                    _ if output == 0 || children.iter().any(|c| c.kind == Kind::Unknown) => {
-                        Kind::Unknown
+            AirKind::Op(op) => {
+                derivative = row.derivative.map(|d| op.def.derivative_meaning(d));
+                let output = width(&op.ty).unwrap_or(0);
+                let args = &parts[row.regions..];
+                let input = args.first().map_or(output, |arg| arg.output);
+                match op.def.name.as_str() {
+                    _ if op.external => (Kind::Unknown, input, output),
+                    "cond" => (Kind::Cond, parts[0].input, output),
+                    "while" => (Kind::While, input, output),
+                    "scan" => {
+                        let steps = match &op.control {
+                            Some(Control::Scan {
+                                steps: Dim::Lit(n), ..
+                            }) => *n,
+                            None => {
+                                let count = b.rows()[row.links[0]].links.len();
+                                match &b.rows()[row.links[1 + count]].kind {
+                                    AirKind::Op(x) => width(&x.ty).unwrap_or(0),
+                                    _ => return Err(mf_air::Error::Binding),
+                                }
+                            }
+                            _ => 0,
+                        };
+                        (
+                            Kind::Scan {
+                                steps,
+                                width: input,
+                                start: 0,
+                            },
+                            input,
+                            output,
+                        )
                     }
-                    ("call", [body]) if row.regions == 1 && body.kind == Kind::Region => {
-                        Kind::Call { partial: true }
-                    }
-                    ("call", [body, arg]) if row.regions == 1 && body.kind == Kind::Region => {
-                        input = arg.input;
+                    "call" if args.len() == 1 && digest.is_some() => {
+                        let input = args[0].input;
+                        let body = parts.remove(0);
                         let mut call = Node::new(
                             &format!("call{id}"),
-                            Kind::Call { partial: true },
+                            Kind::Call { partial: false },
                             body.input,
                             output,
-                            vec![parts.remove(0)],
+                            vec![body],
                         );
-                        call.air = Some(records[id].digest());
+                        call.air = digest;
                         call.synthetic = true;
-                        call.derivative = derivative;
                         parts.push(call);
-                        depth += 1;
-                        Kind::Compose
+                        (Kind::Compose, input, output)
                     }
-                    (_, []) if op.info_flow() == InfoFlow::Tokenwise && output > 0 => Kind::Token,
-                    (_, [child]) if op.info_flow() == InfoFlow::Tokenwise && output > 0 => {
-                        let mut local = Node::new(
-                            &format!("op{id}"),
-                            Kind::Token,
-                            child.output,
-                            output,
-                            vec![],
-                        );
-                        local.air = Some(records[id].digest());
-                        local.synthetic = true;
-                        local.derivative = derivative;
-                        parts.push(local);
-                        Kind::Compose
-                    }
-                    _ => Kind::Unknown,
+                    "call" => (Kind::Call { partial: true }, input, output),
+                    _ if op.info_flow() == InfoFlow::Tokenwise => (Kind::Token, input, output),
+                    _ => (Kind::Primitive, input, output),
                 }
             }
-            _ => Kind::Unknown,
         };
-        let mut n = Node::new(&name, kind, input, output, parts);
-        n.air = Some(records[id].digest());
-        if let AirKind::Op(op) = &row.kind
-            && kind != Kind::Compose
-        {
-            n.derivative = row.derivative.map(|rule| op.def.derivative_meaning(rule));
-        }
-        nodes.insert(id, (n, depth));
+        let mut n = Node::new(&format!("n{id}"), kind, input, output, parts);
+        n.air = digest;
+        n.site = Some(Arc::new(row.clone()));
+        n.derivative = derivative;
+        nodes.push(n);
     }
-    let (node, _) = nodes.remove(&root).ok_or(mf_air::Error::Binding)?;
-    if node.air != Some(digest) {
-        return Err(mf_air::Error::Binding);
-    }
-    Ok(node)
+    nodes.pop().ok_or(mf_air::Error::Binding)
 }
 
 #[cfg(test)]

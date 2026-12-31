@@ -15,10 +15,13 @@ use super::contracts::{Clause, Contract, Contracts, Subject};
 use super::policy::Preset;
 use mf_types::{ObjectId, ObjectType, SemDigest};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Token,
+    Primitive,
+    While,
     Width { factor: u32 },
     Reverse,
     Compose,
@@ -41,35 +44,40 @@ pub enum Rewrite {
 /// use mf_daemon::mf_verify::obligations::{Node,Kind};
 /// fn replace(n:&mut Node){ n.kind=Kind::Token; n.children.clear(); }
 /// ```
+#[derive(Clone)]
 pub struct Node {
     id: String,
     kind: Kind,
     input: u32,
     output: u32,
-    children: Vec<Node>,
+    children: Children,
+    site: Option<Arc<mf_air::Row>>,
     rewrites: Vec<Rewrite>,
     air: Option<SemDigest>,
     synthetic: bool,
     derivative: Option<mf_types::MeaningDigest>,
 }
-// These operations are available even before the nesting check runs.
-impl Clone for Node {
-    fn clone(&self) -> Self {
-        fn shallow(n: &Node) -> Node {
-            Node {
-                id: n.id.clone(),
-                children: Vec::new(),
-                rewrites: n.rewrites.clone(),
-                ..*n
-            }
-        }
-        let mut copy = shallow(self);
-        let mut pending = vec![(self, &mut copy)];
-        while let Some((source, target)) = pending.pop() {
-            target.children = source.children.iter().map(shallow).collect();
-            pending.extend(source.children.iter().zip(&mut target.children));
-        }
-        copy
+// Sharing a producer never copies its descendants. The slot becomes
+// empty only while dropping the last reference, including concurrent drops.
+#[derive(Clone)]
+struct Children(Option<Arc<Vec<Node>>>);
+impl std::ops::Deref for Children {
+    type Target = Vec<Node>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("live children")
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for Children {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(self.0.as_mut().expect("live children"))
+    }
+}
+impl<'a> IntoIterator for &'a Children {
+    type Item = &'a Node;
+    type IntoIter = std::slice::Iter<'a, Node>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 impl std::fmt::Debug for Node {
@@ -90,9 +98,16 @@ impl std::fmt::Debug for Node {
 impl Drop for Node {
     fn drop(&mut self) {
         // Even a rejected tree may be much deeper than the verification limit.
-        let mut pending = std::mem::take(&mut self.children);
+        let mut pending = self
+            .children
+            .0
+            .take()
+            .and_then(Arc::into_inner)
+            .unwrap_or_default();
         while let Some(mut n) = pending.pop() {
-            pending.append(&mut n.children);
+            if let Some(mut children) = n.children.0.take().and_then(Arc::into_inner) {
+                pending.append(&mut children);
+            }
         }
     }
 }
@@ -103,7 +118,8 @@ impl Node {
             kind,
             input,
             output,
-            children,
+            children: Children(Some(Arc::new(children))),
+            site: None,
             rewrites: vec![],
             air: None,
             synthetic: false,
@@ -125,12 +141,17 @@ impl Node {
     pub fn children(&self) -> &[Node] {
         &self.children
     }
+    /// Exact typed site. Child regions precede operands. A projection
+    /// selects its result by the original setting, including result zero.
+    pub fn air_row(&self) -> Option<&mf_air::Row> {
+        self.site.as_deref()
+    }
     pub fn rewrites(&self) -> &[Rewrite] {
         &self.rewrites
     }
     /// Only manually specified nodes can supply an explicit rewrite history.
     pub fn with_rewrites(mut self, rewrites: Vec<Rewrite>) -> Result<Self, &'static str> {
-        if self.air.is_some() {
+        if self.site.is_some() || self.air.is_some() {
             return Err("Read the edited AIR design again");
         }
         self.rewrites = rewrites;
@@ -147,6 +168,9 @@ impl Node {
             return false;
         }
         match (self.kind, self.children.as_slice()) {
+            (Kind::Token, args) if self.site.is_some() => {
+                x == y && args.iter().all(|a| a.output == x)
+            }
             (Kind::Token | Kind::Reverse, []) => x == y,
             (Kind::Width { factor }, []) => factor > 0,
             (Kind::Compose, [a, b]) => x == a.input && a.output == b.input && y == b.output,
@@ -318,6 +342,7 @@ pub struct ObligationGraph {
     contracts: Contracts,
     preset: Preset,
 }
+#[derive(Clone)]
 struct Summary {
     gradient: ObjectId,
     subject: ObjectId,
@@ -370,6 +395,7 @@ impl ObligationGraph {
         db: &Contracts,
         children: Vec<Summary>,
         context: ObjectId,
+        results: &BTreeMap<String, Summary>,
     ) -> Result<Summary, &'static str> {
         let subject = keys::subject(n, context, db.applicability(&n.subject()), &children);
         let gradient = keys::gradient(n, subject, &children);
@@ -380,16 +406,24 @@ impl ObligationGraph {
             (Kind::Residual, [_]) => ("residual_width", None),
             (Kind::Scan { .. } | Kind::Region | Kind::Call { .. }, [_])
             | (Kind::Token | Kind::Width { .. } | Kind::Reverse, []) => ("shape", None),
+            (Kind::Cond, _) if n.site.is_some() => ("branch_widths", None),
+            _ if n.site.is_some() => ("shape", None),
             (Kind::Unknown, _) => ("ContractMissing", None),
             _ => return Err("Check the number of children"),
         };
         let contract = db
             .applicability(&n.subject())
             .and_then(|key| db.get(key).ok());
+        let builtin = (n.site.is_some() || n.synthetic) && n.kind != Kind::Unknown;
+        let standard = Contract::standard(scan);
         let clauses = contract.map(|c| &c.clauses);
-        let missing =
-            n.kind == Kind::Unknown || clauses.is_none_or(|cs| !cs.contains(&Clause::Shape));
-        let route = if missing {
+        let missing = if n.site.is_some() || n.synthetic {
+            !builtin && contract.is_none()
+        } else {
+            n.kind == Kind::Unknown || clauses.is_none_or(|cs| !cs.contains(&Clause::Shape))
+        };
+        let diagnostic = n.withheld();
+        let route = if missing || diagnostic.is_some() {
             Route::Unresolved
         } else if self.preset == Preset::Strict {
             Route::Kernel
@@ -398,8 +432,25 @@ impl ObligationGraph {
         };
         let mut signature = Obligation::new(Class::Structural, route, &[]);
         signature.edge = edge;
-        signature.premises = contract.is_some_and(|c| n.signature_holds(c));
-        signature.deps = children.iter().map(|c| c.shape.clone()).collect();
+        signature.diagnostic = diagnostic;
+        signature.premises =
+            route != Route::Unresolved && n.signature_holds(contract.unwrap_or(&standard));
+        if let Some(row) = n.air_row() {
+            for (position, source) in row.links.iter().enumerate() {
+                let dep = &results[&format!("n{source}")].shape;
+                let mut usage =
+                    Obligation::new(Class::Structural, route, std::slice::from_ref(dep));
+                usage.diagnostic = diagnostic;
+                usage.premises = signature.premises;
+                signature.deps.push(self.add(
+                    subject,
+                    format!("{}/use.{position}", n.id),
+                    usage,
+                )?);
+            }
+        } else {
+            signature.deps = children.iter().map(|c| c.shape.clone()).collect();
+        }
         let shape = self.add(
             subject,
             format!(
@@ -409,7 +460,7 @@ impl ObligationGraph {
             ),
             signature,
         )?;
-        if n.kind == Kind::Unknown {
+        if n.kind == Kind::Unknown && missing {
             return Ok(Summary {
                 subject,
                 gradient,
@@ -419,8 +470,13 @@ impl ObligationGraph {
             });
         }
         let mut local = vec![shape.clone()];
+        if n.kind == Kind::While {
+            let test = Obligation::new(Class::Structural, Route::Kernel, &local);
+            local.push(self.add(subject, format!("{}/termination_test", n.id), test)?);
+        }
         let extra = match n.kind {
-            Kind::Scan { .. } => Some(("termination_step", Route::Kernel)),
+            Kind::Scan { .. } | Kind::While => Some(("termination_step", Route::Kernel)),
+            Kind::Compose if n.site.is_some() => Some(("termination_call", Route::Kernel)),
             Kind::Call { partial: true } => Some(("termination_call", Route::Kernel)),
             Kind::Cond => Some(("termination_test", Route::Kernel)),
             Kind::Width { factor } if factor > 1 => Some(("tile_divisibility", Route::Solver)),
@@ -434,13 +490,21 @@ impl ObligationGraph {
             local.push(self.add(subject, format!("{}/{name}", n.id), extra)?);
         }
         let sufficient = !missing
-            && n.kind != Kind::Reverse
+            && diagnostic.is_none()
+            && !matches!(
+                n.kind,
+                Kind::Reverse | Kind::Unknown | Kind::While | Kind::Primitive
+            )
             && children.iter().all(|c| c.sufficient && c.flow.is_some());
         let mut flow = missing.then(|| shape.clone());
         let fixed = local.clone();
         let mut carry = None;
         // State premises precede consumers regardless of selector spelling.
-        let entries = clauses.into_iter().flatten();
+        let mut duties = clauses.cloned().unwrap_or_default();
+        if builtin {
+            duties.extend(standard.clauses);
+        }
+        let entries = duties.iter();
         let carries = entries.clone().filter(|c| matches!(c, Clause::Carry(_)));
         let resets = entries.clone().filter(|c| matches!(c, Clause::Reset(_)));
         let consumers =
@@ -545,7 +609,7 @@ impl ObligationGraph {
     }
 }
 
-// Match the AIR nesting limit.
+// Independent safeguard for hand-authored verification trees.
 const MAX_DEPTH: usize = 128;
 pub fn obligations(
     root: &Node,
@@ -564,17 +628,19 @@ pub fn obligations(
     };
     let mut seen = BTreeSet::new();
     let mut work = vec![(root, false, 0, ObjectType::BLOB.id_of(b"root-context/1"))];
-    let mut results = BTreeMap::new();
+    let mut results = BTreeMap::<String, Summary>::new();
     while let Some((n, ready, depth, context)) = work.pop() {
         if ready {
-            let children = n
-                .children
-                .iter()
-                .map(|c| results.remove(&c.id).expect("visited child"))
-                .collect();
-            results.insert(n.id.clone(), g.visit(n, contracts, children, context)?);
+            let children = n.children.iter().map(|c| results[&c.id].clone()).collect();
+            results.insert(
+                n.id.clone(),
+                g.visit(n, contracts, children, context, &results)?,
+            );
         } else {
-            if depth > MAX_DEPTH {
+            if root.site.is_some() && results.contains_key(&n.id) {
+                continue;
+            }
+            if root.site.is_none() && depth > MAX_DEPTH {
                 return Err("Reduce design nesting");
             }
             if n.id.trim().is_empty() || n.id.contains(['.', '/']) || !seen.insert(&n.id) {
@@ -591,10 +657,14 @@ pub fn obligations(
         }
     }
     if preset == Preset::Frontier {
+        let mut sign_off = Obligation::new(Class::SignOff, Route::Person, &[]);
+        if root.site.is_some() {
+            sign_off.premises = g.checks[&results[&root.id].shape].premises;
+        }
         g.add(
             results[&root.id].gradient,
             format!("{}/sign_off", root.id),
-            Obligation::new(Class::SignOff, Route::Person, &[]),
+            sign_off,
         )?;
     }
     Ok(g)
@@ -604,7 +674,11 @@ pub fn obligations(
 pub fn generate(root: &Node) -> Result<ObligationGraph, &'static str> {
     let mut db = Contracts::default();
     let mut work = vec![root];
+    let mut seen = BTreeSet::new();
     while let Some(n) = work.pop() {
+        if root.site.is_some() && !seen.insert(n.id()) {
+            continue;
+        }
         if n.kind != Kind::Unknown {
             let id = db
                 .put_contract(Contract::standard(matches!(n.kind, Kind::Scan { .. })))
