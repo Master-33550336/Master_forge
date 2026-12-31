@@ -1,7 +1,7 @@
 """Select conditions, never a phase inferred from a refusal name or family."""
 from types import SimpleNamespace
 
-from wire import SPEC, STORAGE
+from schema_data import SPEC, STORAGE
 
 
 class Rule(str):
@@ -122,11 +122,3 @@ def registry():
 
 
 R = registry()
-
-
-def source_faults(sources):
-    # §13.1, definitions. Finish each pass over *all* slots before the next.
-    return [rule for predicate,rule in (
-        (lambda slot: not slot,R.signature_unbound),
-        (lambda slot: len(slot)>1,R.signature_multiple))
-        if any(map(predicate,sources))]

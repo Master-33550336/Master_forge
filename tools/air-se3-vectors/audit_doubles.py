@@ -4,110 +4,46 @@ These are small readers for the cases exercised here. They report every
 failed condition in schema order, continuing past the first one to expose
 masked errors. They never consult an expected error to decide what to read.
 """
-from math import prod
+from struct import error as StructError
+from typing import NamedTuple
 
-from precedence import (constraint_checks, graph_checks, loop_checks, scope_checks,
-                        setting_checks, writer_checks)
-from rules import R
-from stage_checks import local_checks
-from verify import split, table_check, tag
-from wire import SPEC, digest
+from audit_air import exchange, state_region
+from audit_storage import InvalidNumber, stored_checks, worked_reference
+from audit_stages import graph, staged
+from verify import R, split, tag
+from schema_data import SPEC, digest
 
 
 def integer(data):
     return int.from_bytes(data,'little')
 
 
-def literal(data):
-    assert tag(data)==1
-    return int.from_bytes(split(data[4:])[0],'little',signed=True)
-
-
-def definition(m):
-    sig = split(m[4])
-    op = tag(m[6])
-    if tag(m[13])==2 and op not in (1,2,3):
-        yield R.form
-    sizes = []
-    for variable in split(sig[0]):
-        domain = list(map(tag,split(split(variable)[0])))
-        sizes.append(len(domain))
-        if not domain or domain!=sorted(set(domain)):
-            yield R.binders
-    if len(split(m[5]))!=len(split(sig[3])):
-        yield R.defaults
-    counts = [len(split(slot)) for slot in split(sig[4])]
-    if 0 in counts:
-        yield R.signature_unbound
-    if any(n>1 for n in counts):
-        yield R.signature_multiple
-    for c in split(sig[5]):
-        if tag(c)==2:
-            lo,high = split(split(c[4:])[1])
-            if tag(high)==1 and literal(lo)>literal(split(high[4:])[0]):
-                yield R.signature_empty
-    if op==3:
-        table, = split(m[6][4:])
-        if not split(split(table)[1]):
-            yield R.rule
-    if tag(m[13])==2 and not split(m[16]):
-        yield R.dependencies
-    if tag(m[14])==1:
-        entries, = split(m[14][4:])
-        if len(split(entries))!=prod(sizes):
-            yield R.claim
-
-
-def exchange(data):
-    early = table_check(data)
-    if early:
-        yield early
-        return
-    _,_,root,table = split(data)
-    records = {(tag(k),h):split(b) for k,h,b in map(split,split(table))}
-    for (kind,_),m in records.items():
-        if kind==0:
-            yield from definition(m)
-    # The child fixtures have one call. Finish the child before inspecting
-    # the number of operands on the parent.
-    for (kind,h),child in records.items():
-        if kind!=3 or h==root:
-            continue
-        for c in split(split(child[2])[1]):
-            if tag(c)==1:
-                dim,k = split(c[4:])
-                if literal(dim)%integer(k):
-                    yield R.shape
-    for (kind,_),node in records.items():
-        if kind==2:
-            for child in split(node[4]):
-                if len(split(records[3,child][1]))!=len(split(node[5])):
-                    yield R.count
-
-
 def wire_checks(typ,b):
     if typ=='exchange':
         yield from exchange(b)
     elif typ=='region':
-        region = split(b)
-        if integer(region[7][:8])>(len(region[7])-8)//8:
-            yield R.short
-        if any(tag(s)==tag(r)==1 for s,r in zip(split(region[4]),split(region[5]))):
-            yield R.spelling
+        yield from state_region(b)
     elif typ=='dim':
         kind = tag(b)
-        if kind>=len(SPEC['type']['dim']['cases']):
+        if kind not in {int(x.split()[0]) for x in SPEC['type']['dim']['cases']}:
             yield R.tag
         if integer(b[4:12])>(len(b)-12)//8:
             yield R.short
         elif kind==2:
             args = split(b[4:])
+            assert len(args)==2
+            for a in args:
+                if tag(a) not in (0,1):
+                    yield R.tag
+                    return
+                assert len(split(a[4:]))==1
             if any(len(split(a[4:])[0])!=8 for a in args):
                 yield R.field_length
             if all(tag(a)==1 for a in args):
                 yield R.spelling
     else:
         assert typ in ('pair','list(u8, axes)','set(u64, axes)')
+        assert len(b)>=8
         count = integer(b[:8])
         if typ!='pair' and count>SPEC['limit']['axes']:
             yield R.count_limit
@@ -131,8 +67,16 @@ def wire_checks(typ,b):
 def layout_checks(row):
     data = bytes.fromhex(row['hex'])
     stored = bytes.fromhex(row['stored'])
+    # §19. The only supported input is three unsigned trits, with
+    # bounds 0..1 or 0..2. Check both sign bytes and both lengths.
+    prefix = b'\x12mf-packed-layout/1\x01w\x0b\x01\x00\x00\x00\x01'
+    if len(data)!=len(prefix)+74 or not data.startswith(prefix):
+        yield 'record',R.layout_record
+        return
     upper,rank,size,kind,base,count,word,first,start,sign = data[-74:-64]
-    assert (rank,kind,count,word,first,start,sign)==(1,1,2,11,0,0,0)
+    if (rank,size,kind,count,word,first,start,sign)!=(1,3,1,2,11,0,0,0) or upper not in (1,2):
+        yield 'record',R.layout_record
+        return
     if base<2 or base**count>256:
         yield 'record',R.layout_record
         base = 3  # restore the fixture's radix for the remaining checks
@@ -151,44 +95,53 @@ def layout_checks(row):
         yield 'logical',R.layout_digest
 
 
-def evaluate(row,pool,roots):
+def trace(row,pool,reference):
     stage = row.get('stage')
     if 'input' in row:
-        fields = row['input']
-        if 'constraints' in fields:
-            return list(constraint_checks(fields))
-        checks = {'setting':setting_checks,'scope':scope_checks,'map':loop_checks,
-                  'scan':loop_checks,'writer':writer_checks}
-        if stage in checks:
-            return list(checks[stage](fields))
-        return local_checks(stage,fields)
+        return list(staged(stage,row['input']))
     if 'edges' in row:
-        rules = graph_checks(row['nodes'],row['edges'],row['root'],stage=='after ID validation')
+        rules = graph(row['nodes'],row['edges'],row['root'],stage=='after ID validation')
     elif stage=='packed_layout':
         return list(layout_checks(row))
     elif 'type' in row:
         rules = wire_checks(row['type'],bytes.fromhex(row['hex']))
     else:
-        from audit_storage import stored_checks
-        return stored_checks(row,pool,roots)
+        try:
+            return stored_checks(row,pool,reference)
+        except InvalidNumber:
+            return [('number',R.number)]
     return [(None,r) for r in rules]
 
 
+class Result(NamedTuple):
+    first: tuple | None
+    failures: list
+
+
+def validate(row,pool,reference):
+    """The reader gives one answer. Retain the trace to check isolation."""
+    hits = trace(row,pool,reference)
+    answers = [(place,r.schema,r.phase,r.name,r.reason) for place,r in hits]
+    return Result(answers[0] if answers else None,answers)
+
+
 def audit(files):
+    if not __debug__:
+        raise RuntimeError("Run the fixture validator without -O")
     rows = {r['id']:r for r in files['refusals']}
     pool = {o['id']:(o['kind'],bytes.fromhex(o['hex'])) for o in files['objects']}
-    roots = {g['id']:g['root'] for g in files['graphs']}
+    assert len(rows)==len(files['refusals']) and len(pool)==len(files['objects'])
+    reference = worked_reference(pool) if any('stored' in r and 'hex' not in r for r in rows.values()) else {}
     failures = []
     count = 0
 
-    def check(row,hits):
-        actual = [(r.schema,r.phase,r.name,r.reason) for _,r in hits]
+    def check(row,result):
         expected = (row['schema'],row.get('phase'),row['name'],row['reason'])
-        if not hits or actual[0]!=expected:
-            raise ValueError(f"{row['id']} expected {expected}, found {actual}")
-        if 'defects' in row and [place for place,_ in hits]!=row['defects']:
-            raise ValueError(f"{row['id']} has different failing locations: {hits}")
-        return [(place,*answer) for (place,_),answer in zip(hits,actual)]
+        if result.first is None or result.first[1:]!=expected:
+            raise ValueError(f"{row['id']} expected {expected}, found {result.first or 'valid'}")
+        if 'defects' in row and [f[0] for f in result.failures]!=row['defects']:
+            raise ValueError(f"{row['id']} has different failing locations: {result.failures}")
+        return result.failures
 
     for row in rows.values():
         if 'also' not in row:
@@ -197,13 +150,29 @@ def audit(files):
         try:
             a,b = (rows[key] for key in row['controls'])
             cases = (a,b,row)
-            replay = [evaluate(case,pool,roots) for case in cases]
+            assert all('also' not in c and c.get('stage')==row.get('stage')
+                       and c.get('type')==row.get('type') for c in (a,b))
+            replay = [validate(case,pool,reference) for case in cases]
             first,second,combined = [check(case,hits) for case,hits in zip(cases,replay)]
             if (len(first)!=1 or len(second)!=1 or combined!=first+second
                     or row['also']!=b['name']+'/'+b['reason']):
                 raise ValueError(f'controls {first}, {second}, combined {combined}')
-        except (ValueError,AssertionError,IndexError,KeyError) as exc:
-            failures.append(f"{row['id']}: {exc}")
+        except (ValueError,AssertionError,IndexError,KeyError,TypeError,StructError) as exc:
+            detail = str(exc) or 'input outside the supported fixture shapes'
+            failures.append(f"{row['id']}: {detail}")
     if failures:
         raise ValueError(f'{len(failures)} of {count} doubles failed replay\n'+'\n'.join(failures))
     return count
+
+
+if __name__=='__main__':
+    import json
+    from schema_data import AIR
+
+    files = {name:[json.loads(line) for line in (AIR/'vectors'/f'{name}.jsonl').read_bytes().splitlines()]
+             for name in ('refusals','objects')}
+    total = audit(files)
+    controls = {c for row in files['refusals'] for c in row.get('controls',[])}
+    cases = [r for r in files['refusals'] if 'also' in r or r['id'] in controls]
+    staged_count = sum('input' in r for r in cases)
+    print(f'{total} doubles and {len(controls)} distinct controls checked, including {staged_count} staged inputs')

@@ -10,12 +10,13 @@ Run from the repository root.
 
 ```sh
 python3 tools/air-se3-vectors/check.py
+python3 tools/air-se3-vectors/audit_doubles.py
 python3 -m unittest discover -s tools/air-se3-vectors
 python3 tools/air-se3-vectors/generate.py
 ```
 
 The first command needs only Python 3.9 or newer. It checks the exact set of JSON Lines files,
-counts and SHA-256 digests. The last two need Python 3.11 or newer on a Unix host with a C
+counts and SHA-256 digests. The other commands need Python 3.11 or newer on a Unix host with a C
 compiler and the locked BLAKE3 crate already in the local Cargo cache. They fetch nothing.
 Use `generate.py --write` only to rebuild the fixtures after reviewing a change.
 
@@ -66,10 +67,19 @@ checks slot order. The one-slot case uses `extent`. A zero sliced count in `map`
 cannot exceed the input count, so its other fault is a missing stacked axis.
 For `scan`, excess carries can coexist with zero sequences.
 
-Before writing, the generator replays each double and its two controls. The
-controls must each fail exactly one check. Continuing past the first fault must
-find both failures in schema order, including the locations for staged inputs.
-The replay covers the fixture shapes here. It does not accept general exchanges.
+The generator runs the same independent replay as `audit_doubles.py` before
+writing. The replay reads the inputs without using the generator's decisions.
+It checks the first refusal of each input, then uses the full trace to require
+one error per control and both errors in order in the double. It also compares
+the locations of staged errors.
+
+The replay accepts only the fixture shapes here. It uses the second writer to
+check complete State and exchange preimages. For packing 05 it checks each
+object ID in a depth-first walk, including dependencies. It compares the decoded
+fields to the worked record pinned by the schema, or rebuilds the one-parameter
+passthrough. An unsupported variation fails the audit. A staged input starts at
+its declared boundary and supplies no earlier bytes.
+
 Row operand 0 has a restricted float domain. Its producer accepts a bf16 value
 with an f32 floor before the row rejects the element. At child entry, bindings
 are [X, N] for `within(X, 3..N)`. Null means X is open. A separate conditioned

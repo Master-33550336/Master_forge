@@ -1,7 +1,20 @@
 """Separate implementation: write lengths back into a single buffer."""
 import re
 import struct
-from wire import TYPES
+from schema_data import AIR, TYPES, digest
+from rules import registry
+
+# Keep a separate copy, so a change to the writer cannot change a replay.
+R = registry()
+
+
+def schema_digest():
+    data = bytearray(struct.pack('<Q',2))
+    for name in ('v1.toml','README.md'):
+        contents = (AIR/name).read_bytes()
+        data.extend(struct.pack('<Q',len(contents)))
+        data.extend(contents)
+    return digest(bytes(data),'w1 air-se/3 schema')
 
 
 def pack(typ, value):
@@ -188,7 +201,6 @@ def split_object(kind, data):
 
 
 def stored_fields(files, objects):
-    from wire import digest
     by_kind = {}
     for key,(kind,encoded) in objects.items():
         data = bytes.fromhex(encoded)
@@ -226,8 +238,6 @@ def tag(b):
 
 def table_check(data):
     """Check the envelope, digest edges and reachability of our exchange fixtures."""
-    from wire import digest, freeze, AIR
-    from rules import R
 
     def reference(b):
         kind,h,_ = split(b)
@@ -236,7 +246,7 @@ def table_check(data):
     profile,schema,root,table = split(data)
     if profile != b'air-se/3':
         return R.profile
-    if schema != freeze(AIR):
+    if schema != schema_digest():
         return R.schema
     entries = [split(entry) for entry in split(table)]
     keys = [(tag(k),h) for k,h,_ in entries]

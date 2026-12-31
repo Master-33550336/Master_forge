@@ -597,3 +597,132 @@ class Corpus(unittest.TestCase):
         rows['summary-before-root']['root'] = rows[rows['summary-before-root']['controls'][0]]['root']
         with self.assertRaisesRegex(ValueError,'3 of 193'):
             audit({**self.files,'refusals':list(rows.values())})
+
+    def test_generator_rule_changes_fail_replay(self):
+        import precedence
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from audit_doubles import audit
+        from refusals import rejected
+        from rules import R
+        for key,bad in [('use_empty',R.signature_empty),('setting',R.role),('duplicate',R.order)]:
+            with self.subTest(key=key):
+                changes = SimpleNamespace(**(vars(R)|{key:bad}))
+                rows = dict(refusals=[],objects=[],graphs=[])
+                with patch.object(precedence,'R',changes):
+                    for name,answers,fields in precedence.cases():
+                        if fields['stage'] in ('scope','map','scan','writer'):
+                            rejected(rows,name,*answers,**fields)
+                    with self.assertRaises(ValueError):
+                        audit(rows)
+
+    def test_replay_earlier_faults_and_valid_controls(self):
+        import json
+        from audit_doubles import audit, validate
+        from audit_storage import object_id, worked_reference
+        from rules import R
+        from verify import split
+        files = self.files
+        cases = {r['id']:r for r in files['refusals']}
+        pool = {o['id']:o for o in files['objects']}
+
+        objects = {k:(v['kind'],bytes.fromhex(v['hex'])) for k,v in pool.items()}
+        reference = worked_reference(objects)
+
+        def must_fail(key,change,first,extra=()):
+            with self.subTest(key=key):
+                double = next(r for r in cases.values() if 'also' in r and
+                              (key==r['id'] or key in r['controls']))
+                triple = {k:json.loads(json.dumps(cases[k])) for k in [double['id'],*double['controls']]}
+                change(triple[key])
+                if first!='outside fixture':
+                    updated = objects|{o['id']:(o['kind'],bytes.fromhex(o['hex'])) for o in extra}
+                    result = validate(triple[key],updated,reference)
+                    if first is None:
+                        self.assertIsNone(result.first)
+                    else:
+                        self.assertEqual(result.first[1:],(first.schema,first.phase,first.name,first.reason))
+                with self.assertRaises(ValueError):
+                    audit({**files,'refusals':list(triple.values()),'objects':files['objects']+list(extra)})
+
+        def product(row):
+            v = row['input']
+            expr = v['settings'][0][1] if 'settings' in v else v['axis 3 without conditioned equality']
+            expr[1] = ['literal',2]
+        for key in ('control-port-5-b','precedence-port-5','precedence-port-6','precedence-setting-4'):
+            must_fail(key,product,{'control-port-5-b':None,'precedence-port-5':R.product,
+                                   'precedence-port-6':R.shape,'precedence-setting-4':R.shape}[key])
+        for key,field,x,answer in [('control-index-0-b','operand rank required 2',3,None),
+                            ('precedence-definition-4','sources for M',2,R.signature_multiple),
+                            ('precedence-row-11','result 0 role','metric',R.role),
+                            ('precedence-region-fields-2','parameter 0 role','objective',R.role),
+                            ('precedence-port-2','parameter constructor','term',R.operation)]:
+            must_fail(key,lambda r:r['input'].update({field:x}),answer)
+
+        def corrupt(row):
+            data = bytearray.fromhex(row['hex'])
+            # Skip region framing, schema field, parameter list and port framing.
+            at = 8+8+32+8+16+16
+            self.assertEqual(data[at:at+4],split(split(split(data)[1])[0])[0][:4])
+            data[at:at+4] = b'\xff'*4
+            row['hex'] = data.hex()
+        for key in ('bad-region-before-reset','reset-repeats-start'):
+            must_fail(key,corrupt,R.tag)
+        def sign(row):
+            data = bytearray.fromhex(row['hex'])
+            data[23] = 2
+            row['hex'] = data.hex()
+        must_fail('layout-word-filling',sign,R.layout_record)
+
+        key = 'summary-before-root'
+        old = cases[key]['stored']
+        data = bytes.fromhex(pool[old]['hex'])
+        self.assertTrue(data[39]&128 and data[40]<128)
+        data = data[:40]+bytes([data[40]|128,0])+data[41:]
+        new = object_id('air-region',data)
+        def overlong(row):
+            row['stored'] = new
+            row['objects'] = sorted(set(row['objects'])-{old}|{new})
+        must_fail(key,overlong,R.number,[dict(id=new,kind='air-region',hex=data.hex())])
+        def missing(row):
+            from audit_storage import HEAD, expand
+            # Follow the first operation to its body dependency.
+            rows = reference[HEAD][1][3]
+            op = expand(reference,rows)[0][0][0]
+            meaning = reference[op][1][1]
+            dependency, = reference[meaning][1][1]
+            row['objects'].remove(dependency[1])
+        must_fail(key,missing,R.missing_object)
+        correct = cases['summary']['root']
+        must_fail(key,lambda r:r.update(root=correct,base='emit-last'),'outside fixture')
+
+    def test_all_worked_dependencies_and_valid_root(self):
+        from audit_storage import HEAD, ROOT, worked_reference
+        from audit_doubles import validate
+        from rules import R
+        pool = {o['id']:(o['kind'],bytes.fromhex(o['hex'])) for o in self.files['objects']}
+        reference = worked_reference(pool)
+        row = dict(stored=HEAD,base='emit-first',root='0x'+ROOT,objects=sorted(reference))
+        self.assertIsNone(validate(row,pool,reference).first)
+        for key in reference:
+            missing = row|dict(objects=sorted(set(reference)-{key}))
+            answer = validate(missing,pool,reference)
+            self.assertEqual(answer.first[1:],('storage',None,R.missing_object.name,R.missing_object.reason),key)
+            self.assertEqual(len(answer.failures),1,key)
+
+    def test_additional_stage_boundaries(self):
+        from audit_doubles import validate
+        from rules import R
+        rows = {r['id']:r for r in self.files['refusals']}
+        for key,field,value,rule in [
+                ('precedence-port-5','axis 3 without conditioned equality',['length',3],R.dangling),
+                ('precedence-definition-5','fresh Q range',[-1,2],R.signature_shape),
+                ('precedence-declarations-0','declaration 0 range',[-1,2],R.shape),
+                ('precedence-region-1','map 0 constant type','Key',R.key),
+                ('precedence-switch-0','child length M bindings',2,R.row_multiple)]:
+            with self.subTest(key=key):
+                row = rows[key]
+                changed = row|{'input':row['input']|{field:value}}
+                first = validate(changed,{},{}).first
+                self.assertEqual(first[0],field)
+                self.assertEqual(first[1:],(rule.schema,rule.phase,rule.name,rule.reason))

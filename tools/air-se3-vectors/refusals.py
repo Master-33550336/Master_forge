@@ -4,9 +4,17 @@ from copy import deepcopy
 from records import (KEY, LOG, SCHEMA, Operation, Region, definition, exchange, identity, roll,
                      length, number, port, same, signature, tensor)
 from precedence import cases, graph_checks
-from rules import R, Rule, source_faults
+from rules import R, Rule
 from storage import Store
 from wire import SPEC, encode, frame, hexed, u64
+
+
+def source_faults(sources):
+    # §13.1, definitions. Finish each pass over *all* slots before the next.
+    return [rule for predicate,rule in (
+        (lambda slot: not slot,R.signature_unbound),
+        (lambda slot: len(slot)>1,R.signature_multiple))
+        if any(map(predicate,sources))]
 
 
 def rejected(files, case, answer, also=None, **data):
