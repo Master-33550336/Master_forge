@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read, Write},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 fn reason(e: Error) -> String {
@@ -90,6 +90,70 @@ fn capture(c: &mut Capture, r: Report) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Observations of a single run, kept until the next report or run. These are
+/// clock readings only. The interpreter performs no warm-up or device sync.
+struct Case {
+    case: u64,
+    repeats: u32,
+    first: Option<Instant>,
+    wall: Duration,
+    times: Option<Vec<Duration>>,
+    nonfinite: Option<u64>,
+}
+impl Case {
+    fn new(case: u64, repeats: u32) -> Self {
+        Self {
+            case,
+            repeats,
+            first: None,
+            wall: Duration::ZERO,
+            times: Some(vec![]),
+            nonfinite: Some(0),
+        }
+    }
+    fn record(&mut self, start: Instant, end: Instant, sent: &Capture) {
+        self.wall = end - *self.first.get_or_insert(start);
+        self.nonfinite = self.nonfinite.and_then(|n| n.checked_add(sent.nonfinite()));
+        if sent.refusal.is_some() {
+            self.times = None;
+        } else if let Some(times) = &mut self.times {
+            times.push(end - start);
+        }
+    }
+    fn report(self) -> Option<ExecReport> {
+        let (median_half_ns, p95_ns) = match self.times {
+            Some(times) => Some(middle_and_p95(times)?).unzip(),
+            None => (None, None),
+        };
+        // This CPU interpreter is the backend. It measures neither memory peak.
+        Some(ExecReport {
+            case: Some(self.case),
+            repeats: Some(self.repeats),
+            nonfinite: Some(self.nonfinite?),
+            wall_ns: Some(self.wall.as_nanos().try_into().ok()?),
+            median_half_ns,
+            p95_ns,
+            device: Some("cpu".into()),
+            backend_version: Some(concat!("mf-reference ", env!("CARGO_PKG_VERSION")).into()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Adding the middle two times gives the median in half nanoseconds, also
+/// for odd counts where the same time is used twice.
+fn middle_and_p95(mut times: Vec<Duration>) -> Option<(u64, u64)> {
+    times.sort_unstable();
+    let n = times.len();
+    let low = times[n.checked_sub(1)? / 2].as_nanos();
+    let high = times[n / 2].as_nanos();
+    let rank = n.checked_mul(95)?.div_ceil(100);
+    Some((
+        (low + high).try_into().ok()?,
+        times[rank - 1].as_nanos().try_into().ok()?,
+    ))
+}
+
 struct Sender<W> {
     pipe: W,
     codec: Codec,
@@ -109,6 +173,25 @@ impl<W: Write> Sender<W> {
         self.sequence += 1;
         Ok(())
     }
+    fn send_capture(
+        &mut self,
+        mut result: Capture,
+        run: &mut Case,
+        start: Instant,
+        end: Instant,
+    ) -> Result<(), StreamError> {
+        match self.send(Message::Capture(result.clone())) {
+            Err(StreamError::Refused(_)) => {
+                result.outputs.clear();
+                result.nonfinite = Some(0);
+                result.refusal = Some("OutputTooLarge".into());
+                self.send(Message::Capture(result.clone()))?;
+            }
+            r => r?,
+        }
+        run.record(start, end, &result);
+        Ok(())
+    }
     fn finish(&mut self, outcome: Outcome, reason: &str) -> Result<(), StreamError> {
         self.send(Message::Final(Final {
             attempt: Some(self.attempt),
@@ -122,6 +205,7 @@ impl<W: Write> Sender<W> {
         let start = Instant::now();
         let mut loaded = None;
         let mut case = 0;
+        let mut last = None;
         for sequence in 1u64.. {
             let frame = match self.codec.receive(input) {
                 Ok(Some(f)) => f,
@@ -166,6 +250,7 @@ impl<W: Write> Sender<W> {
                         Ok(v) => v,
                         Err(e) => return self.finish(Outcome::Refused, &reason(e)),
                     };
+                    let mut run = Case::new(case, c.repeats());
                     for repeat in 0..c.repeats() {
                         let mut result = Capture {
                             attempt: c.attempt,
@@ -177,23 +262,19 @@ impl<W: Write> Sender<W> {
                             nonfinite: Some(0),
                             ..Default::default()
                         };
-                        result.refusal = match reference(&p, &slots) {
+                        let begin = Instant::now();
+                        let answer = reference(&p, &slots);
+                        let end = Instant::now();
+                        result.refusal = match answer {
                             Ok(r) => capture(&mut result, r).err().map(String::from),
                             Err(Error::WrongArithmetic) => {
                                 return self.finish(Outcome::Failed, "WrongArithmetic");
                             }
                             Err(e) => Some(reason(e)),
                         };
-                        match self.send(Message::Capture(result.clone())) {
-                            Err(StreamError::Refused(_)) => {
-                                result.outputs.clear();
-                                result.nonfinite = Some(0);
-                                result.refusal = Some("OutputTooLarge".into());
-                                self.send(Message::Capture(result))?;
-                            }
-                            r => r?,
-                        }
+                        self.send_capture(result, &mut run, begin, end)?;
                     }
+                    last = Some(run);
                     case += 1;
                 }
                 CallKind::Report => self.send(Message::Heartbeat(Heartbeat {
@@ -203,6 +284,7 @@ impl<W: Write> Sender<W> {
                         meter: Some(Meter::WallNanoseconds as i32),
                         amount: Some(start.elapsed().as_nanos() as u64),
                     }],
+                    report: last.take().and_then(Case::report),
                 }))?,
                 CallKind::Unload => loaded = None,
                 CallKind::Stop => return self.finish(Outcome::Stopped, "Stopped"),
@@ -253,5 +335,112 @@ mod tests {
             "Unsupported(sample)"
         );
         assert_eq!(reason(Error::ShapeMismatch), "ShapeMismatch");
+    }
+
+    #[test]
+    fn median_and_nearest_rank() {
+        let of = |times: &[u64]| {
+            middle_and_p95(times.iter().map(|&n| Duration::from_nanos(n)).collect())
+        };
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[7]), Some((14, 7)));
+        assert_eq!(of(&[6, 3]), Some((9, 6)));
+        assert_eq!(of(&[9, 1, 5]), Some((10, 9)));
+        assert_eq!(of(&[5, 5, 1, 5]), Some((10, 5)));
+        for (n, twice, rank) in [(20, 21, 19), (21, 22, 20), (120, 121, 114)] {
+            assert_eq!(of(&(1..=n).rev().collect::<Vec<_>>()), Some((twice, rank)));
+        }
+    }
+
+    #[test]
+    fn an_overflow_omits_the_whole_report() {
+        let mut run = Case::new(0, 2);
+        let now = Instant::now();
+        for count in [u64::MAX, 1] {
+            run.record(
+                now,
+                now,
+                &Capture {
+                    nonfinite: Some(count),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(run.report().is_none());
+        for time in [
+            Duration::from_nanos(u64::MAX),
+            Duration::from_secs(u64::MAX),
+        ] {
+            let mut run = Case::new(0, 1);
+            run.times = Some(vec![time]);
+            run.wall = time;
+            assert!(run.report().is_none());
+        }
+        let mut refused = Case::new(0, 1);
+        refused.times = None;
+        refused.wall = Duration::from_secs(u64::MAX);
+        assert!(refused.report().is_none());
+    }
+
+    #[test]
+    fn a_refusal_or_oversized_output_counts_as_sent() {
+        for reason in ["ShapeMismatch", "OutputTooLarge"] {
+            let mut sender = Sender {
+                pipe: vec![],
+                codec: Codec::new(256, MAX_DEPTH, &[JOBS]).unwrap(),
+                request: RequestId::from_raw(5),
+                attempt: 41,
+                sequence: 1,
+            };
+            let mut run = Case::new(3, 3);
+            let begin = Instant::now();
+            for (repeat, count) in [(0, 2), (1, 0), (2, 1)] {
+                let mut c = Capture {
+                    attempt: Some(sender.attempt),
+                    sequence: Some(sender.sequence),
+                    design: Some(vec![1; 32]),
+                    case: Some(3),
+                    repeat: Some(repeat),
+                    seed: Some(9),
+                    nonfinite: Some(count),
+                    ..Default::default()
+                };
+                if repeat == 1 {
+                    if reason == "OutputTooLarge" {
+                        c.outputs.push(Value {
+                            name: Some("out.0".into()),
+                            element: Some(ElementType::F64 as i32),
+                            shape: vec![32],
+                            words: Some(f64::INFINITY.to_le_bytes().repeat(32)),
+                        });
+                        c.nonfinite = Some(32);
+                    } else {
+                        c.refusal = Some(reason.into());
+                    }
+                }
+                let start = begin + Duration::from_nanos(10 * u64::from(repeat));
+                sender
+                    .send_capture(c, &mut run, start, start + Duration::from_nanos(2))
+                    .unwrap();
+            }
+            let mut bytes = sender.pipe.as_slice();
+            let mut sum = 0;
+            for repeat in 0..3 {
+                let Message::Capture(c) = sender.codec.receive(&mut bytes).unwrap().unwrap().body
+                else {
+                    panic!()
+                };
+                assert_eq!(c.refusal.as_deref(), (repeat == 1).then_some(reason));
+                assert_eq!(c.nonfinite(), [2, 0, 1][repeat]);
+                sum += c.nonfinite();
+            }
+            assert!(bytes.is_empty());
+            let r = run.report().unwrap();
+            assert_eq!(
+                (r.repeats, r.nonfinite, r.wall_ns),
+                (Some(3), Some(sum), Some(22))
+            );
+            assert_eq!((r.median_half_ns, r.p95_ns), (None, None));
+        }
     }
 }
