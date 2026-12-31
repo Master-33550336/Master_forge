@@ -425,10 +425,87 @@ impl Builder {
         Ok(id)
     }
 }
+fn submitted(cap: &str, n: usize) -> Result<()> {
+    if n as u64 > wire::limit_named(cap) {
+        return Err(limit());
+    }
+    Ok(())
+}
+
+impl Region {
+    // Check the submitted fields before cloning or dropping a row. The
+    // finished exchange has a separate limit on the whole record table.
+    fn check_submission(&self) -> Result<()> {
+        submitted("rows", self.rows.len())?;
+        submitted("ports", self.parameters.len())?;
+        submitted("ports", self.yields.len())?;
+        submitted("ports", self.interface.observations.len())?;
+        submitted("lengths", self.scope.lengths.len())?;
+        submitted("states", self.states.len())?;
+        submitted("states", self.starts.len())?;
+        submitted("states", self.resets.len())?;
+        let mut projection = Projection::default();
+        for port in self
+            .parameters
+            .iter()
+            .chain(self.yields.iter().map(|(p, _)| p))
+        {
+            Value::read("port", &projection.port(port)?)?;
+        }
+        for length in &self.scope.lengths {
+            Value::read("length", &projection.length(length)?)?;
+        }
+        for set in [&self.scope.constraints, &self.interface.entry] {
+            Value::read("set(constraint, constraints)", &projection.set(set)?)?;
+        }
+        for start in &self.starts {
+            if let Start::Literal(bits) = start {
+                submitted("literal_bytes", bits.len())?;
+            }
+        }
+        for reset in &self.resets {
+            if let Reset::Literal(bits) = reset {
+                submitted("literal_bytes", bits.len())?;
+            }
+        }
+        for row in &self.rows {
+            submitted("results", row.results.len())?;
+            for port in &row.results {
+                Value::read("port", &projection.port(port)?)?;
+            }
+            submitted("settings", row.attributes.settings.len())?;
+            for value in row.attributes.settings.iter().flatten() {
+                match value {
+                    Setting::Literal(bits) | Setting::Number(_, bits) => {
+                        submitted("literal_bytes", bits.len())?
+                    }
+                    Setting::Numbers(_, values) => {
+                        submitted("setting_items", values.len())?;
+                        for bits in values {
+                            submitted("literal_bytes", bits.len())?;
+                        }
+                    }
+                    Setting::Axes(axes) => submitted("axes", axes.len())?,
+                    Setting::Length(d) => {
+                        Value::read("dim", &projection.dim(d, 1)?)?;
+                    }
+                    Setting::Common(_) => (),
+                }
+            }
+            submitted("children", row.children.len())?;
+            submitted("ports", row.inputs.len())?;
+        }
+        Ok(())
+    }
+}
+
 impl Program {
     /// Encode in memory only. The storage write switch is a separate policy.
     pub fn encode(&self, pins: &[Pin], rights: &Approvals) -> Result<Vec<u8>> {
         Pin::new(PROFILE, Some(*schema()), Codec::Se3)?.check_lock(pins)?;
+        for r in &self.regions {
+            r.check_submission()?;
+        }
         let mut builder = Builder::default();
         for (i, r) in self.regions.iter().enumerate() {
             builder.region(r, i + 1 == self.regions.len(), true)?;
@@ -539,5 +616,58 @@ mod setting_tests {
             }
             assert_eq!(bytes[0], bytes[1]);
         }
+    }
+    #[test]
+    fn rows_are_counted_before_discarding_unused_results() {
+        assert_eq!(submitted("rows", 16_777_216), Ok(()));
+        assert_eq!(submitted("rows", 16_777_217), Err(limit()));
+    }
+
+    #[test]
+    fn submitted_limits_precede_operation_lookup_and_pruning() {
+        let mut region = Region {
+            rows: vec![Node::default()],
+            ..Default::default()
+        };
+        let error = |region: &Region| {
+            Program {
+                regions: vec![region.clone()],
+            }
+            .encode(
+                &[Pin::new(PROFILE, Some(*schema()), Codec::Se3).unwrap()],
+                &Approvals::default(),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(error(&region), unsupported());
+        region.rows[0].attributes.settings = vec![None; 257];
+        assert_eq!(error(&region), limit());
+        for setting in [
+            Setting::Numbers(DType::U8, vec![vec![0]; 257]),
+            Setting::Literal(vec![0; 65537]),
+            Setting::Axes(vec![0; 257]),
+            Setting::Number(DType::I64, vec![0; 65537]),
+            Setting::Numbers(DType::I64, vec![vec![0; 65537]]),
+        ] {
+            region.rows[0].attributes.settings = vec![Some(setting)];
+            assert_eq!(error(&region), limit());
+        }
+        region.rows[0].attributes.settings.clear();
+        region.starts.push(Start::Literal(vec![1; 65537]));
+        assert_eq!(error(&region), limit());
+        region.starts.clear();
+        region.resets.push(Reset::Literal(vec![1; 65537]));
+        assert_eq!(error(&region), limit());
+        region.resets.clear();
+        let mut deep = Constraint::Divisible(Dim::Length(0), 2);
+        for _ in 0..63 {
+            deep = Constraint::Conditioned {
+                left: Dim::Length(0),
+                right: Dim::Length(1),
+                premises: vec![deep],
+            };
+        }
+        region.scope.constraints.push(deep);
+        assert_eq!(error(&region), limit());
     }
 }

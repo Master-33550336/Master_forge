@@ -1,7 +1,9 @@
 //! Evaluate the expressions of registered tables. Unknown dimensions keep
 //! their identity when copied through lists, locals and products.
 use super::*;
+mod meter;
 use crate::v3_types::Comparison::{False, True, Unknown};
+use meter::Meter;
 fn invalid() -> Error {
     error("DefinitionInvalid", "rule")
 }
@@ -129,6 +131,7 @@ fn shape(t: &Type) -> Result<Item> {
     Ok(List(axes.iter().map(|a| Number(a.dim.clone())).collect()))
 }
 struct Eval<'a> {
+    meter: Meter,
     settings: &'a [Option<Setting>],
     locals: Vec<Item>,
     operands: Vec<Item>,
@@ -157,6 +160,43 @@ impl Eval<'_> {
         }
     }
     fn eval(&mut self, e: &Expr) -> Result<Item> {
+        let base = self.meter.live;
+        self.meter.visit()?;
+        self.meter.hold(8)?;
+        let mut extra = 0;
+        let result = self.compute(e, &mut extra);
+        if let Ok(value) = &result {
+            let bytes = value.bytes()?;
+            if matches!(
+                e,
+                Expr::Local(_)
+                    | Expr::Setting(_)
+                    | Expr::Declared
+                    | Expr::Shape(_)
+                    | Expr::List(..)
+                    | Expr::Range(_)
+            ) {
+                extra = value.len();
+            }
+            self.meter.extra(extra)?;
+            self.meter.hold(bytes)?;
+            self.meter.live = base + bytes;
+        } else {
+            self.meter.live = base;
+        }
+        result
+    }
+
+    // An undecided branch can contain a calculation with no value. Its
+    // completed work still counts, and a limit is never a branch result.
+    fn arm(&mut self, expr: &Expr) -> Result<()> {
+        match self.eval(expr) {
+            Err(e) if e.name == "LimitExceeded" => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn compute(&mut self, e: &Expr, extra: &mut u64) -> Result<Item> {
         Ok(match e {
             Expr::Int(n) => int(*n),
             Expr::Local(i) => self.locals.get(*i as usize).ok_or_else(invalid)?.clone(),
@@ -164,28 +204,41 @@ impl Eval<'_> {
             Expr::Declared => self.declared.clone(),
             Expr::Shape(k) => self.operands.get(*k as usize).ok_or_else(invalid)?.clone(),
             Expr::List(_, v) if v.len() as u64 > wire::limit_named("rule_items") => {
-                return Err(invalid());
+                return Err(limit());
             }
             Expr::List(_, v) => List(v.iter().map(|x| self.eval(x)).collect::<Result<_>>()?),
             Expr::Range(x) => {
                 let Some(n) = self.eval(x)?.integer()? else {
                     return Ok(Open);
                 };
-                if n < 0 || n as u64 > wire::limit_named("rule_items") {
+                if n < 0 {
                     return Err(invalid());
+                }
+                if n as u64 > wire::limit_named("rule_items") {
+                    return Err(limit());
                 }
                 List((0..n).map(int).collect())
             }
             Expr::Each(xs, body) | Expr::Keep(xs, body) => {
                 let values = self.eval(xs)?;
+                *extra = values.len();
                 if values == Open {
+                    self.meter.hold(8)?;
+                    self.locals.push(Open);
+                    let result = self.arm(body);
+                    self.locals.pop();
+                    self.meter.live -= 8;
+                    result?;
                     return Ok(Open);
                 }
+                let mut unknown = false;
                 let mut out = vec![];
                 for x in values.list()? {
+                    self.meter.hold(8)?;
                     self.locals.push(x.clone());
                     let entry = self.eval(body);
                     self.locals.pop();
+                    self.meter.live -= 8;
                     let entry = entry?;
                     if matches!(e, Expr::Each(..)) {
                         out.push(entry)
@@ -193,14 +246,17 @@ impl Eval<'_> {
                         match entry.flag()? {
                             True => out.push(x.clone()),
                             False => (),
-                            Unknown => return Ok(Open),
+                            Unknown => unknown = true,
                         }
                     }
                 }
-                List(out)
+                if unknown { Open } else { List(out) }
             }
             Expr::At(xs, i) | Expr::Stride(xs, i) => {
                 let values = self.eval(xs)?;
+                if matches!(e, Expr::Stride(..)) {
+                    *extra = values.len();
+                }
                 let Some(i) = self.eval(i)?.integer()? else {
                     return Ok(Open);
                 };
@@ -211,7 +267,9 @@ impl Eval<'_> {
                 let i = usize::try_from(i).map_err(|_| invalid())?;
                 let item = l.get(i).ok_or_else(invalid)?;
                 if matches!(e, Expr::Stride(..)) {
-                    product(&l[i + 1..])?
+                    let tail = &l[i + 1..];
+                    *extra = extra.checked_add(tail.len() as u64).ok_or_else(limit)?;
+                    product(tail)?
                 } else {
                     item.clone()
                 }
@@ -222,6 +280,9 @@ impl Eval<'_> {
                     return Ok(Open);
                 }
                 let l = values.list()?;
+                if !matches!(e, Expr::Count(_)) {
+                    *extra = values.len();
+                }
                 match e {
                     Expr::Count(_) => int(l.len() as i64),
                     Expr::Product(_) => product(l)?,
@@ -246,6 +307,7 @@ impl Eval<'_> {
                     return Ok(Open);
                 }
                 for (i, x) in l.list()?.iter().enumerate() {
+                    *extra = i as u64 + 1;
                     match x.compare(&v)? {
                         True => return Ok(int(i as i64)),
                         Unknown => return Ok(Open),
@@ -291,7 +353,12 @@ impl Eval<'_> {
                     Open
                 }
             }
-            Expr::Equal(a, b) => Bool(self.eval(a)?.compare(&self.eval(b)?)?),
+            Expr::Equal(a, b) => {
+                let left = self.eval(a)?;
+                let right = self.eval(b)?;
+                *extra = left.pairs(&right);
+                Bool(left.compare(&right)?)
+            }
             Expr::And(a, b) | Expr::Or(a, b) => {
                 let stop = if matches!(e, Expr::And(..)) {
                     False
@@ -319,7 +386,11 @@ impl Eval<'_> {
             Expr::Choose(c, a, b) => match self.eval(c)?.flag()? {
                 True => self.eval(a)?,
                 False => self.eval(b)?,
-                Unknown => Open,
+                Unknown => {
+                    self.arm(a)?;
+                    self.arm(b)?;
+                    Open
+                }
             },
             Expr::Bits(x, i, n) => {
                 let (Some(x), Some(i), Some(n)) = (
@@ -345,15 +416,28 @@ impl Eval<'_> {
         })
     }
 }
+pub(super) fn emit_count(table: &[u8]) -> Result<Option<Expr>> {
+    let emit = items(field(table, 1)).last().ok_or_else(invalid)?;
+    if tag(emit) != 4 {
+        return Err(invalid());
+    }
+    Ok(some(arg(emit, 0)).map(decode::expr))
+}
 pub(super) fn known_count(expr: &Expr, signature: &Signature) -> Result<Option<usize>> {
-    let settings = vec![None; signature.settings.len()];
-    let mut state = Eval {
-        settings: &settings,
-        locals: vec![],
-        operands: vec![],
-        declared: Open,
-    };
-    state.eval(expr)?.integer()?.map(check_count).transpose()
+    if let Expr::Int(n) = expr {
+        return check_count(*n).map(Some);
+    }
+    // The only varying count in the registry is the split setting. Its
+    // signature and emit read the very same slot. Registration never
+    // substitutes arbitrary unknowns for the declared setting domain.
+    if let Expr::Setting(i) = expr {
+        return signature
+            .settings
+            .get(*i as usize)
+            .map(|_| None)
+            .ok_or_else(invalid);
+    }
+    arity(expr, &[]).map(Some)
 }
 fn check_count(count: i64) -> Result<usize> {
     if count < 1 || count as u64 > wire::limit_named("results") {
@@ -363,6 +447,7 @@ fn check_count(count: i64) -> Result<usize> {
 }
 pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
     let mut eval = Eval {
+        meter: Meter::default(),
         settings,
         locals: vec![],
         operands: vec![],
@@ -410,6 +495,7 @@ fn frame<'a>(
     settings: &'a [Option<Setting>],
 ) -> Result<Eval<'a>> {
     Ok(Eval {
+        meter: Meter::initial(inputs, outputs, settings)?,
         locals: vec![],
         settings,
         operands: inputs
@@ -422,113 +508,215 @@ fn frame<'a>(
                 }
             })
             .collect::<Result<_>>()?,
-        declared: shape(outputs.first().ok_or_else(invalid)?)?,
+        declared: outputs.first().map(shape).transpose()?.unwrap_or(Open),
     })
 }
 
-// Reduction expressions have their own local numbering. A zero term count
-// is valid here, unlike the number of results in a repeat or an emit.
-pub(super) fn reduction(
-    rule: &[u8],
-    inputs: &[Type],
-    outputs: &[Type],
-    settings: &[Option<Setting>],
-) -> Result<Option<Dim>> {
-    if tag(rule) != 1 {
-        return Ok(None);
+// Called after signature binding and constraints. Each row has new counters,
+// including the two count checks and the separate reduction, if any.
+pub(super) fn expand(row: &operation::Row<'_>, inputs: &[Type], outputs: &[Type]) -> Result<bool> {
+    let mut state = frame(inputs, outputs, row.settings)?;
+    if let [ResultRule::Repeat(_, count)] = row.sig.results.as_slice() {
+        state.repeat(count, outputs.len())?;
     }
-    let mut state = frame(inputs, outputs, settings)?;
-    match state.eval(&decode::expr(arg(rule, 0)))? {
-        Number(terms) => Ok(Some(terms)),
-        _ => Err(invalid()),
+    let stop = state.invoke(field(row.m, 6), outputs)?;
+    state.reduction(field(row.m, 10))?;
+    Ok(stop)
+}
+
+impl Eval<'_> {
+    fn repeat(&mut self, expr: &Expr, expected: usize) -> Result<()> {
+        let base = self.meter.live;
+        self.count(expr, expected)?;
+        self.meter.live = base;
+        Ok(())
+    }
+    fn count(&mut self, expr: &Expr, expected: usize) -> Result<()> {
+        let n = self.eval(expr)?.integer()?.ok_or_else(invalid)?;
+        if check_count(n)? != expected {
+            return Err(error("PortMismatch", "count"));
+        }
+        Ok(())
+    }
+    // Zero terms are valid, unlike zero results from a repeat or emit.
+    fn reduction(&mut self, rule: &[u8]) -> Result<Option<Dim>> {
+        if tag(rule) != 1 {
+            return Ok(None);
+        }
+        self.meter.visit()?;
+        let base = self.meter.live;
+        let value = self.eval(&decode::expr(arg(rule, 0)))?;
+        self.meter.live = base;
+        match value {
+            Number(terms) => Ok(Some(terms)),
+            _ => Err(invalid()),
+        }
+    }
+    fn invoke(&mut self, rule: &[u8], outputs: &[Type]) -> Result<bool> {
+        match tag(rule) {
+            1 => {
+                self.meter.visit()?;
+                self.meter.visit()?;
+                Ok(false)
+            }
+            2 => {
+                self.meter.visit()?;
+                let shapes = self
+                    .operands
+                    .iter()
+                    .cloned()
+                    .chain(outputs.iter().map(shape).collect::<Result<Vec<_>>>()?)
+                    .collect::<Vec<_>>();
+                for (i, x) in shapes.iter().enumerate() {
+                    for y in &shapes[i + 1..] {
+                        self.meter.extra(x.pairs(y))?;
+                        if x.compare(y)? == False {
+                            return Err(error("ShapeMismatch", "shape"));
+                        }
+                    }
+                }
+                for x in &shapes {
+                    self.meter.extra(x.len())?;
+                }
+                self.meter.visit()?;
+                Ok(false)
+            }
+            3 => self.instructions(arg(rule, 0), outputs),
+            _ => Err(unsupported()),
+        }
+    }
+    fn instructions(&mut self, t: &[u8], outputs: &[Type]) -> Result<bool> {
+        let base = self.meter.live;
+        let original = self.operands.len();
+        let rows = field(t, 1);
+        let rounds = if let Some(expr) = emit_count(t)? {
+            self.count(&expr, outputs.len())?;
+            Some(outputs.len())
+        } else {
+            None
+        };
+        let answer = self.run(rows, outputs, rounds);
+        self.meter.live = base;
+        self.operands.truncate(original);
+        self.locals.clear();
+        answer
+    }
+    fn run(&mut self, rows: &[u8], outputs: &[Type], count: Option<usize>) -> Result<bool> {
+        let mut stop = false;
+        for inst in items(rows) {
+            self.meter.visit()?;
+            let first = arg(inst, 0);
+            match tag(inst) {
+                0 => {
+                    let value = self.eval(&decode::expr(first))?;
+                    self.locals.push(value)
+                }
+                1 => {
+                    let base = self.meter.live;
+                    let answer = self.eval(&decode::expr(first))?.flag()?;
+                    self.meter.live = base;
+                    let fault = decode::fault(arg(inst, 1));
+                    if answer == False {
+                        return match fault {
+                            Fault::ShapeMismatch => Err(error("ShapeMismatch", "shape")),
+                            Fault::AxisMissing => Err(error("AxisMissing", "axis")),
+                            Fault::ElementCount => Err(error("ElementCount", "elements")),
+                            Fault::NotPermutation => Err(error("NotPermutation", "axes")),
+                            Fault::SettingInvalid => Err(error("SettingInvalid", "type")),
+                            Fault::EmptyAxis => Ok(true),
+                            _ => Err(invalid()),
+                        };
+                    }
+                    stop |= answer != True;
+                }
+                2 => {
+                    let base = self.meter.live;
+                    let expected = self.eval(&decode::expr(first))?;
+                    for output in outputs {
+                        let actual = shape(output)?;
+                        self.meter.visit()?;
+                        self.meter.extra(expected.pairs(&actual))?;
+                        match expected.compare(&actual)? {
+                            True => (),
+                            False => return Err(error("ShapeMismatch", "shape")),
+                            Unknown => stop = true,
+                        }
+                    }
+                    self.meter.live = base;
+                }
+                3 => {
+                    self.meter.hold(16)?;
+                    self.operands.push(List(vec![int(2)]))
+                }
+                4 => {
+                    let args = items(arg(inst, 1))
+                        .map(|x| (tag(x), arg(x, 0), decode::expr(arg(x, 1))))
+                        .collect::<Vec<_>>();
+                    for r in 0..count.unwrap_or(1) {
+                        let base = self.meter.live;
+                        if count.is_some() {
+                            self.meter.hold(8)?;
+                            self.locals.push(int(r as i64))
+                        }
+                        for (kind, data, expr) in &args {
+                            self.meter.visit()?;
+                            let value = self.eval(expr)?;
+                            if *kind == 0 {
+                                let source = self
+                                    .operands
+                                    .get(unsigned(data) as usize)
+                                    .ok_or_else(invalid)?;
+                                if let List(groups) = &value {
+                                    self.meter.extra(source.len())?;
+                                    self.meter.extra(value.len())?;
+                                    for group in groups {
+                                        self.meter.extra(group.len())?;
+                                    }
+                                    view(&value, source)?;
+                                }
+                            } else {
+                                stop |= match value.integer()? {
+                                    None => true,
+                                    Some(n) => match decode::dtype(data) {
+                                        DType::I32 => i32::try_from(n).is_err(),
+                                        DType::I64 => false,
+                                        DType::U32 => u32::try_from(n).is_err(),
+                                        DType::U64 => n < 0,
+                                        _ => return Err(invalid()),
+                                    },
+                                };
+                            }
+                        }
+                        self.meter.visit()?;
+                        self.meter.live = base;
+                        if count.is_some() {
+                            self.locals.pop();
+                        }
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(stop)
     }
 }
-pub(super) fn check(
+#[cfg(test)]
+fn check(
     t: &[u8],
     inputs: &[Type],
     outputs: &[Type],
     settings: &[Option<Setting>],
 ) -> Result<bool> {
-    let mut state = frame(inputs, outputs, settings)?;
-    let mut stop = false;
-    for inst in items(field(t, 1)) {
-        let first = arg(inst, 0);
-        match tag(inst) {
-            0 => {
-                let value = state.eval(&decode::expr(first))?;
-                state.locals.push(value)
-            }
-            1 => {
-                let answer = state.eval(&decode::expr(first))?.flag()?;
-                let fault = decode::fault(arg(inst, 1));
-                if answer == False {
-                    return match fault {
-                        Fault::ShapeMismatch => Err(error("ShapeMismatch", "shape")),
-                        Fault::AxisMissing => Err(error("AxisMissing", "axis")),
-                        Fault::ElementCount => Err(error("ElementCount", "elements")),
-                        Fault::NotPermutation => Err(error("NotPermutation", "axes")),
-                        Fault::SettingInvalid => Err(error("SettingInvalid", "type")),
-                        Fault::EmptyAxis => Ok(true),
-                        _ => Err(invalid()),
-                    };
-                }
-                stop |= answer != True;
-            }
-            2 => {
-                let expected = state.eval(&decode::expr(first))?;
-                for output in outputs {
-                    match expected.compare(&shape(output)?)? {
-                        True => (),
-                        False => return Err(error("ShapeMismatch", "shape")),
-                        Unknown => stop = true,
-                    }
-                }
-            }
-            3 => state.operands.push(List(vec![int(2)])),
-            4 => {
-                let count = some(first)
-                    .map(|n| arity(&decode::expr(n), settings))
-                    .transpose()?;
-                if count.is_some_and(|n| n != outputs.len()) {
-                    return Err(error("PortMismatch", "count"));
-                }
-                let args = items(arg(inst, 1))
-                    .map(|x| (tag(x), arg(x, 0), decode::expr(arg(x, 1))))
-                    .collect::<Vec<_>>();
-                for r in 0..count.unwrap_or(1) {
-                    if count.is_some() {
-                        state.locals.push(int(r as i64))
-                    }
-                    for (kind, data, expr) in &args {
-                        let value = state.eval(expr)?;
-                        if *kind == 0 {
-                            let source = state
-                                .operands
-                                .get(unsigned(data) as usize)
-                                .ok_or_else(invalid)?;
-                            view(&value, source)?;
-                        } else {
-                            stop |= match value.integer()? {
-                                None => true,
-                                Some(n) => match decode::dtype(data) {
-                                    DType::I32 => i32::try_from(n).is_err(),
-                                    DType::I64 => false,
-                                    DType::U32 => u32::try_from(n).is_err(),
-                                    DType::U64 => n < 0,
-                                    _ => return Err(invalid()),
-                                },
-                            };
-                        }
-                    }
-                    if count.is_some() {
-                        state.locals.pop();
-                    }
-                }
-            }
-            _ => return Err(invalid()),
-        }
-    }
-    Ok(stop)
+    frame(inputs, outputs, settings)?.instructions(t, outputs)
+}
+#[cfg(test)]
+fn reduction(
+    rule: &[u8],
+    inputs: &[Type],
+    outputs: &[Type],
+    settings: &[Option<Setting>],
+) -> Result<Option<Dim>> {
+    frame(inputs, outputs, settings)?.reduction(rule)
 }
 #[cfg(test)]
 mod tests {
@@ -554,13 +742,13 @@ mod tests {
         use Expr::*;
         let end = |n| Count(Box::new(Range(Box::new(Int(n)))));
         assert_eq!(arity(&end(256), &[]), Ok(256));
-        assert_eq!(arity(&end(257), &[]), Err(invalid()));
+        assert_eq!(arity(&end(257), &[]), Err(limit()));
         assert_eq!(
             arity(
                 &Count(Box::new(List(ExprType::Int, vec![Int(1); 257]))),
                 &[]
             ),
-            Err(invalid())
+            Err(limit())
         );
         assert_eq!(arity(&Local(0), &[]), Err(invalid()));
         assert_eq!(arity(&Setting(0), &[]), Err(invalid()));
@@ -583,6 +771,7 @@ mod tests {
     }
     fn closed() -> Eval<'static> {
         Eval {
+            meter: Meter::default(),
             settings: &[],
             operands: vec![],
             locals: vec![],
@@ -867,3 +1056,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod counts;

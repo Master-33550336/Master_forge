@@ -110,9 +110,9 @@ fn project(b: &Boundary, order: &[usize]) -> Result<(Vec<u8>, Vec<u8>)> {
     ))
 }
 impl Projection {
-    fn range(&mut self, r: &Range) -> Result<Vec<u8>> {
-        let lo = self.dim(&r.low, 1)?;
-        let high = r.high.as_ref().map(|x| self.dim(x, 1)).transpose()?;
+    fn range(&mut self, r: &Range, depth: u64) -> Result<Vec<u8>> {
+        let lo = self.dim(&r.low, depth)?;
+        let high = r.high.as_ref().map(|x| self.dim(x, depth)).transpose()?;
         Ok(tuple(&[&lo, &option(high.as_deref())]))
     }
     pub(in crate::se3) fn length(&mut self, l: &Length) -> Result<Vec<u8>> {
@@ -120,37 +120,47 @@ impl Projection {
             Length::Open(r) => sum(
                 0,
                 &[&option(
-                    r.as_ref().map(|r| self.range(r)).transpose()?.as_deref(),
+                    r.as_ref().map(|r| self.range(r, 1)).transpose()?.as_deref(),
                 )],
             ),
-            Length::Fresh(r) => sum(1, &[&self.range(r)?]),
+            Length::Fresh(r) => sum(1, &[&self.range(r, 1)?]),
         })
     }
-    fn constraint(&mut self, c: &Constraint) -> Result<Vec<u8>> {
+    fn constraint(&mut self, c: &Constraint, depth: u64) -> Result<Vec<u8>> {
         Ok(match c {
             Constraint::Equal(a, b)
             | Constraint::Conditioned {
                 left: a, right: b, ..
             } => {
-                let mut x = self.dim(a, 1)?;
-                let mut y = self.dim(b, 1)?;
+                let mut x = self.dim(a, depth + 1)?;
+                let mut y = self.dim(b, depth + 1)?;
                 if x > y {
                     std::mem::swap(&mut x, &mut y)
                 }
                 if let Constraint::Conditioned { premises, .. } = c {
-                    sum(3, &[&x, &y, &self.set(premises)?])
+                    sum(3, &[&x, &y, &self.nested_set(premises, depth + 1)?])
                 } else {
                     sum(0, &[&x, &y])
                 }
             }
-            Constraint::Divisible(x, n) => sum(1, &[&self.dim(x, 1)?, &n.to_le_bytes()]),
-            Constraint::Within(x, r) => sum(2, &[&self.dim(x, 1)?, &self.range(r)?]),
+            Constraint::Divisible(x, n) => sum(1, &[&self.dim(x, depth + 1)?, &n.to_le_bytes()]),
+            Constraint::Within(x, r) => {
+                sum(2, &[&self.dim(x, depth + 1)?, &self.range(r, depth + 1)?])
+            }
         })
     }
     pub(in crate::se3) fn set(&mut self, cs: &[Constraint]) -> Result<Vec<u8>> {
+        self.nested_set(cs, 1)
+    }
+    fn nested_set(&mut self, cs: &[Constraint], depth: u64) -> Result<Vec<u8>> {
+        if cs.len() as u64 > wire::limit_named("constraints")
+            || (!cs.is_empty() && depth > wire::limit_named("length_depth"))
+        {
+            return Err(limit());
+        }
         let mut values = cs
             .iter()
-            .map(|c| self.constraint(c))
+            .map(|c| self.constraint(c, depth))
             .collect::<Result<Vec<_>>>()?;
         values.sort_unstable();
         wire::order(values.iter())?;

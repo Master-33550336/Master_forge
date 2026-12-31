@@ -52,7 +52,7 @@ impl Environment<'_> {
             Expr::Shape(i) if self.operands.get(*i as usize) == Some(&true) => list(Int),
             Expr::List(t, xs) => {
                 if xs.len() as u64 > wire::limit_named("rule_items") {
-                    return Err(invalid());
+                    return Err(limit());
                 }
                 for x in xs {
                     self.expect(x, t.clone())?

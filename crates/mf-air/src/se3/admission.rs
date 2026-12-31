@@ -75,9 +75,6 @@ fn rows(region: &[u8], entries: &Table<'_>) -> Result<Vec<Digest>> {
         if k.0 != Tag::Node || !seen.insert(k) {
             continue;
         }
-        if seen.len() as u64 > wire::limit_named("rows") {
-            return Err(limit());
-        }
         stack.push((k, true));
         let base = stack.len();
         stack.extend(items(field(entries[&k], 5)).map(|v| (key(v), false)));
@@ -169,13 +166,7 @@ fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, re
                 }
                 let rule = field(m, 6);
                 let count = if tag(rule) == 3 {
-                    let emit = items(field(arg(rule, 0), 1))
-                        .last()
-                        .ok_or_else(unsupported)?;
-                    if tag(emit) != 4 {
-                        return Err(error("DefinitionInvalid", "rule"));
-                    }
-                    some(arg(emit, 0)).map(decode::expr)
+                    table::emit_count(arg(rule, 0))?
                 } else {
                     None
                 };

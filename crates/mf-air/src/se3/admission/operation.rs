@@ -151,6 +151,13 @@ impl Row<'_> {
         } {
             return Err(count());
         }
+        let rule = field(self.m, 6);
+        if tag(rule) == 3
+            && let Some(e) = table::emit_count(arg(rule, 0))?
+            && table::arity(&e, self.settings)? != results
+        {
+            return Err(count());
+        }
         Ok(())
     }
     pub fn forced(&self) -> bool {
@@ -239,13 +246,10 @@ impl Row<'_> {
                 _ => return Err(unsupported()),
             }
         } else {
-            match tag(rule) {
-                1 => (),
-                2 => stops.always |= elementwise(&[args, results].concat())?.can_stop(),
-                3 => stops.always |= table::check(arg(rule, 0), args, results, self.settings)?,
-                _ => return Err(unsupported()),
+            stops.always |= table::expand(self, args, results)?;
+            if tag(rule) == 2 {
+                stops.always |= elementwise(&[args, results].concat())?.can_stop();
             }
-            table::reduction(field(self.m, 10), args, results, self.settings)?;
             let body = self.body.ok_or_else(unsupported)?;
             let types = variables(&body.boundary, args, results);
             if !self.promised(&types) {
