@@ -3,7 +3,8 @@
 use mf_platform::{authority::*, broker::*, store::Config};
 use mf_types::{Bytes, DomainId, ObjectId, ObjectType, ProjectId, RequestId};
 use std::{fs, path::PathBuf};
-struct Dir(PathBuf, u128);
+const DOMAIN_QUOTA: u64 = 1 << 18;
+struct Dir(PathBuf, u128, u64);
 impl Dir {
     fn new() -> Self {
         static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -14,7 +15,7 @@ impl Dir {
             fs::create_dir(path.join(dir)).unwrap();
         }
         // Independent installations must have distinct store identities.
-        Self(path, id as u128 + 1)
+        Self(path, id as u128 + 1, DOMAIN_QUOTA)
     }
     fn open(&self) -> Broker {
         self.connect(!self.0.join("catalog/catalog.sqlite").exists())
@@ -52,8 +53,7 @@ impl Dir {
         closing_space: u64,
     ) -> Result<Broker> {
         let open = if create { Broker::create } else { Broker::open };
-        // Room for every fixture where each folder takes a block as well.
-        let quota = Bytes::new(1 << 18);
+        let quota = Bytes::new(self.2);
         let [limit, closing] = [catalog_limit, closing_space].map(Bytes::new);
         let config = Config::new(Some(30.), Bytes::new(4096), quota, limit, closing);
         open(&self.0.join("catalog"), scope, config.unwrap(), local)
@@ -3853,6 +3853,7 @@ fn copy(d: &Dir) -> Dir {
     }
     let mut other = Dir::new();
     other.1 = d.1;
+    other.2 = d.2;
     below(&d.0, &other.0);
     other
 }
@@ -3862,19 +3863,34 @@ fn copy(d: &Dir) -> Dir {
 #[test]
 fn a_request_that_may_not_fit_stages_nothing() {
     use mf_types::segment::SegmentStore;
-    let (d, mut b) = running();
+    const CELLS: u64 = 60;
+    const LEVELS: u64 = 16;
+    let mut dir = Dir::new();
+    // Each small object needs one allocation unit plus the four directory
+    // units reserved by the store. Allow for every cell, its evidence, the
+    // earlier levels and the domain directories, even on a large-block volume.
+    let unit = mf_os::storage_unit(&dir.0).unwrap();
+    let request = (CELLS + 1) * 5 * unit;
+    dir.2 = DOMAIN_QUOTA + request + LEVELS * 5 * unit;
+    let (d, mut b) = running_at(dir);
     let (c, k) = (call(), key());
     b.submit(c, 5, k).unwrap();
     b.ack_quiesced(c, capture(b"result")).unwrap();
     b.ack_quiesced(c, fact(BILL)).unwrap();
     drop(b);
     let send = |way: &str, mut b: Broker| -> std::result::Result<(), String> {
-        let text = |e: Error| e.to_string();
+        let text = |e: Error| {
+            assert!(
+                matches!(e, Error::CatalogFull(Purpose::NewUpTo(_))),
+                "{way}: {e}"
+            );
+            e.to_string()
+        };
         let mut wide = proposal(1000, Cell::default(), 42);
         match way {
             "review" => b.review(c, &wide).map(drop).map_err(text),
             "wide review" => {
-                wide.cells = (0..60)
+                wide.cells = (0..CELLS)
                     .map(|cell| (cell, (Cell::default(), vec![cell as u8])))
                     .collect();
                 b.review(c, &wide).map(drop).map_err(text)
@@ -3894,7 +3910,7 @@ fn a_request_that_may_not_fit_stages_nothing() {
         }
     };
     let (mut accepted, mut refused) = (0, 0);
-    for level in 0..16u64 {
+    for level in 0..LEVELS {
         for way in ["review", "wide review", "publish", "seal"] {
             let used = catalog_size(&d).1;
             let measured = copy(&d);
@@ -3912,8 +3928,21 @@ fn a_request_that_may_not_fit_stages_nothing() {
                         accepted += 1;
                     }
                     Err(why) => {
+                        // The segment interface carries only the text of the refusal.
                         let words = "This request may need up to ";
-                        assert!(why.contains(words), "{level} {way}: {why}");
+                        let bytes = why
+                            .strip_prefix(words)
+                            .and_then(|rest| rest.split_once(' '))
+                            .and_then(|(n, _)| n.parse().ok())
+                            .unwrap_or_else(|| panic!("{level} {way}: {why}"));
+                        assert_eq!(why, Error::CatalogFull(Purpose::NewUpTo(bytes)).to_string());
+                        let used = storage(&d.0.join("catalog/domains/1"));
+                        let db =
+                            rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+                        let query = "SELECT quota_bytes FROM domain WHERE id=1";
+                        let quota: i64 = db.query_row(query, [], |row| row.get(0)).unwrap();
+                        let quota = u64::try_from(quota).unwrap();
+                        assert!(used + request <= quota, "{level} {way}: no domain room");
                         assert_eq!(at_rest(&d), kept, "{level} {way}: {room} of {growth}");
                         refused += 1;
                         // Nothing stands in the way of the same request.
@@ -4062,7 +4091,7 @@ fn only_stop_operations_can_grow_a_full_catalog() {
         let [kind, ordinary, id, path] = child.splitn(4, '|').collect::<Vec<_>>()[..] else {
             panic!("{child}")
         };
-        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap()));
+        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap(), DOMAIN_QUOTA));
         return write(&d, ordinary.parse().unwrap(), kind);
     }
     let (busy, ordinary) = all_used();
@@ -4475,7 +4504,7 @@ fn same_as_direct(test: &str, way: Way, rights: &[Right], closes: &[Close], writ
         // This process only meets the limit, and its fences end with it.
         let (ordinary, path) = child.split_once(' ').unwrap();
         let (id, path) = path.split_once(' ').unwrap();
-        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap()));
+        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap(), DOMAIN_QUOTA));
         return meet_the_limit(&d, ordinary.parse().unwrap(), closes, writes, true);
     }
     let (busy, ordinary) = all_used();
@@ -5206,7 +5235,7 @@ fn a_fence_ends_once_the_catalog_has_its_stop() {
         let [n, id, path] = child.splitn(3, ' ').collect::<Vec<_>>()[..] else {
             panic!("{child}");
         };
-        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap()));
+        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap(), DOMAIN_QUOTA));
         stops[n.parse::<usize>().unwrap()](&mut d.open(), only).unwrap();
         return;
     }
