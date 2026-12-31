@@ -528,3 +528,103 @@ fn interrupted_stream_never_publishes_a_prefix() {
     assert!(!stage.exists());
     assert_eq!(store.gc(1).unwrap(), 0);
 }
+
+#[test]
+fn packed_object_upgrade_preserves_every_backing() {
+    require_local_store!();
+    for point in [
+        "migration begin",
+        "before rebuild object",
+        "after drop object",
+        "before copy object",
+        "after rebuild object",
+        "before version 8",
+        "after version 8",
+        "before validation",
+        "after validation",
+        "migration published",
+    ] {
+        let root = Fixture::new();
+        let mut store = seeded(&root);
+        let body = put(&mut store);
+        let head = store
+            .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+            .unwrap();
+        let handle = store.seal(request()).unwrap();
+        let objects = |db: &Connection| {
+            db.prepare("SELECT digest,kind,bytes,born,backing FROM object ORDER BY digest")
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let original = objects(&store.db);
+        assert_eq!(original.len(), 2);
+        drop(store);
+        let db = inspect(&root);
+        db.execute_batch("PRAGMA foreign_keys=OFF; BEGIN").unwrap();
+        let old = migration::definitions(migration::STEPS[0])
+            .find(|d| d.starts_with("CREATE TABLE object ("))
+            .unwrap();
+        migration::rebuild(&db, &old).unwrap();
+        db.execute_batch("PRAGMA user_version=5; COMMIT").unwrap();
+        drop(db);
+        kill_at(&root.0, "open", point);
+        let db = inspect(&root);
+        let version = db
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+            .unwrap();
+        assert_eq!(version, if point == "migration published" { 8 } else { 5 });
+        assert_eq!(objects(&db), original);
+        drop(db);
+        for _ in 0..2 {
+            let mut store = open(&root);
+            assert_eq!(store.snapshot().unwrap().head(PROJECT).unwrap(), head);
+            assert_eq!(objects(&store.db), original);
+            assert_eq!(
+                SegmentStore::read(&store, &handle).unwrap(),
+                request().bytes
+            );
+            assert_eq!(
+                store
+                    .db
+                    .query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
+                    .unwrap(),
+                8
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_air_cannot_enter_as_raw_bytes() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    for name in [
+        "air-region",
+        "air-parameters",
+        "air-list",
+        "air-rows",
+        "air-gaps",
+        "air-meaning",
+        "manifest",
+    ] {
+        let kind = ObjectType::ALL
+            .into_iter()
+            .find(|k| k.name() == name)
+            .unwrap();
+        let spec = ObjectSpec::new(name, Bytes::new(3), kind.id_of(b"abc")).unwrap();
+        assert!(store.put(spec, &b"abc"[..], spec.length).is_err());
+        assert!(!store.files.path(spec.expected).exists());
+    }
+}

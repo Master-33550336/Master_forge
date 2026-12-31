@@ -198,8 +198,17 @@ mod tests {
             let x = b.op(Op::builtin("input", ty.clone(), 0), &[]);
             let y = b.op(Op::builtin("neg", ty, 0), &[x]);
             let n = read(&b, y);
-            assert_eq!(n.kind, Kind::Unknown);
-            assert_eq!(n.children[0].kind, Kind::Unknown);
+            // §53.12, line 6538, narrowing 21. Do not turn a matrix
+            // into a vector or lose the primitive's own questions.
+            let g = generate(&n).unwrap();
+            for id in ["n0/shape", "n1/shape"] {
+                let check = &g.checks[id];
+                assert_eq!(check.diagnostic(), Some("UnsupportedWidth"));
+                assert_eq!(check.route(), Route::Unresolved);
+                assert!(!check.premises);
+            }
+            assert_eq!(n.children()[0].id(), "n0");
+            assert!(!g.checks.keys().any(|k| k.ends_with("/ContractMissing")));
         }
     }
     #[test]
@@ -254,3 +263,8 @@ mod tests {
         assert_ne!(a.key("n2/shape"), b.key("n2/shape"));
     }
 }
+
+#[cfg(test)]
+mod census;
+#[cfg(test)]
+mod reader_tests;
