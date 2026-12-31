@@ -184,7 +184,7 @@ A port is a type, a role and an optional name. A name is only for a value that t
 
 `parameter(slot, instance)` is a weight. One weight used twice is one parameter used twice. Two slots or two instances are two weights, also with equal values. In a signature every role is `value`, and `value` takes every role of an operand.
 
-The law of a State is `recurrent`, a value that each step replaces, or `append(axis)`, a value with room on this axis for all steps. A step adds places along this axis and preserves the places already written. The delay is at least 1: how many steps later the value is read. A delay 0 or an axis that the value does not have is `StateMisused`.
+The law of a State is `recurrent`, a value that each step replaces, or `append(axis)`, a value with room on this axis for all steps. A step adds places along this axis and preserves the places already written. The delay gives the number of steps until a value is read. Its minimum is 1 (`minimum_delay`). A delay 0 or an axis that the value does not have is `StateMisused`.
 
 ### 4.8 Rank zero
 
@@ -624,7 +624,7 @@ A yield is a port and a reference. The type of the port equals the type of the s
 
 ### 10.3 State
 
-`states` has one entry for each parameter with the role `state`, in the order of the parameters: the parameter and the yield that holds its next value. The yield has the same type and role. No yield stands there twice. `starts` and `resets` have one entry for each of them. `given`: the run brings the first value. `zeros`: all zero, only for tensors. `literal`: the bits, only for a tensor whose axes are literals. A reset is the start again, `zeros`, a literal, or `never`. Another shape of these is `StateMisused`.
+`states` has one entry for each parameter with the role `state`, in the order of the parameters: the parameter and the yield that holds its next value. The yield has the same type and role. No yield stands there twice. `starts` and `resets` have one entry for each of them. `given`: the run brings the first value. `zeros`: all zero, only for tensors. `literal`: the bits, only for a tensor whose axes are literals. A reset of `start` restores the starting value. A reset of `zeros` or `literal` supplies a value under the same rules as a start. A reset of `never` leaves the State untouched. Another shape of these is `StateMisused`.
 
 Each of them has one spelling. A `literal` whose bits are all 0, also one without elements, is written `zeros`. The bits of minus zero are not all 0, so it stays a `literal`. A reset to the value of the start is written `start`, never `zeros` beside `zeros` or the same `literal` twice. Another spelling is `NotCanonical`, reason `spelling`.
 
@@ -785,7 +785,6 @@ Four rules unpack stored weights inside a program. They are ordinary definitions
 
 ## 18 What is not decided or not here
 
-- The starts and resets of a State (10.3) and its least delay (4.7) may still change.
 - The learning format (14). The numeric rule of a quantizer that rounds in the run: it is built by definitions from `cast@2` and is not registered here.
 - Nodes that nobody reads are refused by the SDK when a design is finished. That is a rule for authors and no rule of this format. A record of another writer drops them after all checks.
 - Timing fields, delivery of events, the test envelope of the private writer, dynamics and interactions of several models, and any claim that a converted model is as good as its source.

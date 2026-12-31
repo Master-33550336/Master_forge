@@ -73,6 +73,7 @@ commuting_pairs = 256
 promises = 28561
 dependencies = 65536
 states = 65536
+minimum_delay = 1
 rows = 16777216
 split = 4294967296
 preimage_bytes = 67108864
