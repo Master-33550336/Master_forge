@@ -85,7 +85,9 @@ fn main() {
             let id = f.next().unwrap();
             assert_eq!(a.put(k, bytes(f.next().unwrap())).unwrap().to_hex(), id);
         }
-        let objects = a.measure(root).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let objects = a
+            .measure(root, 1 << 30)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut pages = 0;
         let mut rows = 0;
         let mut changed_pages = 0;

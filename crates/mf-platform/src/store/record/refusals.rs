@@ -84,6 +84,9 @@ fn two_faults_in_walk_order() {
     let (mut a, r) = chain(16, 0);
     let root = a.pack(&r, Summary::default()).unwrap();
     let row = a.objects().find(|v| v.1 == ObjectType::AIR_ROWS).unwrap().0;
+    let removed = a.objects.remove(&row).unwrap();
+    assert_eq!(read(&a, root), Error::Missing);
+    a.objects.insert(row, removed);
     a.objects.get_mut(&row).unwrap().1.push(1);
     assert_eq!(read(&a, root), Error::Object);
     a.objects.remove(&profile());
@@ -137,4 +140,85 @@ fn layout_bad_digits() {
         }
     }
     assert!(count >= 2);
+}
+
+#[test]
+fn equal_digest_distinct_records() {
+    let (mut a, mut r) = chain(2, 0);
+    let port = r.rows[0].results[0].clone();
+    let mut ty = 2u32.to_le_bytes().to_vec();
+    ty.extend(tuple(&[&[0; 12]]));
+    let token = tuple(&[&ty, &[0; 12], &[0; 12]]);
+    let [scope, states, starts, resets, _, _] = fixed(&r.boundary).unwrap();
+    let interface = tuple(&[&tuple(&[&[0; 12], &[0; 12]]), &[0; 8]]);
+    r.boundary = tuple(&[
+        scope,
+        states,
+        starts,
+        resets,
+        &interface,
+        &tuple(&[&port, &token]),
+    ]);
+    r.parameters = vec![port.clone(), port, token];
+    r.rows[0].inputs[1] = Link::Parameter(1);
+    r.rows[1].inputs[1] = Link::Result(0, 0);
+    r.exits.push(Link::Parameter(2));
+    let again = a.pack(&r, Summary::default()).unwrap();
+    r.rows.insert(1, r.rows[0].clone());
+    r.rows[2].inputs[1] = Link::Result(1, 0);
+    r.exits[0] = Link::Result(2, 0);
+    let twice = a.pack(&r, Summary::default()).unwrap();
+    let mut uses = Uses::default();
+    let x = a.unpack(again, &mut uses, &AddFixture).unwrap();
+    let y = a.unpack(twice, &mut uses, &AddFixture).unwrap();
+    assert_ne!(again, twice);
+    assert_eq!(x.root, y.root);
+    assert_ne!(
+        x.uses[&Link::Result(0, 0)].consumers,
+        y.uses[&Link::Result(0, 0)].consumers
+    );
+    assert!(Arc::ptr_eq(
+        &x.uses[&Link::Parameter(2)],
+        &y.uses[&Link::Parameter(2)]
+    ));
+    for (name, record) in [("again", again), ("twice", twice)] {
+        let line = EXAMPLES
+            .lines()
+            .find(|l| l.starts_with(&format!("child {name} ")))
+            .unwrap();
+        assert!(line.ends_with(&format!(
+            "root {} record {}",
+            x.root.to_hex(),
+            record.to_hex()
+        )));
+    }
+    r.exits[1] = Link::Parameter(0);
+    assert_eq!(a.pack(&r, Summary::default()), Err(STRICT));
+}
+
+#[test]
+fn range_after_word_and_filling() {
+    let mut data = vec![0x9c, 0x00];
+    let mut record = tests::frozen_error("layout three values");
+    let end = record.len() - 64;
+    let high = record[..end]
+        .windows(4)
+        .position(|v| v == [0, 1, 2, 1])
+        .unwrap()
+        + 2;
+    record[high] = 1;
+    // The first word already has an out-of-range digit.
+    for (last, expected) in [(243, "word"), (3, "filling"), (0, "range")] {
+        data[1] = last;
+        record[end..end + 32].copy_from_slice(blake3::hash(&data).as_bytes());
+        assert_eq!(check_layout(&record, &data), Err(Error::Layout(expected)));
+    }
+}
+
+#[test]
+fn bounded_expansion() {
+    let (mut a, r) = chain(300, 8);
+    let id = a.pack(&r, Summary::default()).unwrap();
+    assert_eq!(a.measure(id, 0), Err(Error::Limit));
+    assert!(a.measure(id, MAX_OBJECT).is_ok());
 }

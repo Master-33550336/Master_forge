@@ -64,7 +64,7 @@ fn parameters(page: &[Data]) -> Result<Data> {
     b.extend(entries);
     Ok(b)
 }
-fn rows(page: &[Packed]) -> Data {
+pub(super) fn rows(page: &[Packed]) -> Data {
     let mut dict: [Dictionary; 4] = Default::default();
     let mut entries = vec![];
     count(&mut entries, page.len());

@@ -13,8 +13,8 @@ pub(super) fn unhex(s: &str) -> Vec<u8> {
 #[test]
 fn numbers_and_page_cuts() {
     for line in EXAMPLES.lines() {
-        if line.starts_with("number ") {
-            let (num, bytes) = line[7..].rsplit_once(" bytes ").unwrap();
+        if let Some(value) = line.strip_prefix("number ") {
+            let (num, bytes) = value.rsplit_once(" bytes ").unwrap();
             let value = num.parse().unwrap();
             let mut out = Vec::new();
             number(&mut out, value);
@@ -148,7 +148,7 @@ fn frozen_manifest_refusals() {
     assert_eq!(n, 6);
 }
 
-fn frozen_error(title: &str) -> Vec<u8> {
+pub(super) fn frozen_error(title: &str) -> Vec<u8> {
     let mut lines = EXAMPLES.lines().skip_while(|l| !l.starts_with(title));
     unhex(lines.find_map(|l| l.strip_prefix("  bytes ")).unwrap())
 }

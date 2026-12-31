@@ -153,7 +153,7 @@ impl Store {
             .revision(m, codec, &mut Uses::default())
             .map_err(invalid)?;
         self.generation(key, m, Some(p.expected))?;
-        if let Some(full) = self.admit(1, |_| Ok(()))? {
+        if let Some(full) = self.admit(closure.len() as u64 + 1, |_| Ok(()))? {
             return Err(catalog_full(full));
         }
         let mut dependencies = Vec::new();

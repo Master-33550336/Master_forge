@@ -1,5 +1,25 @@
 use super::*;
 
+// Charge data expanded through dictionary references and repeated pages
+// before copying. An object-byte limit alone does not bound that work.
+struct Allowance(usize);
+impl Allowance {
+    fn take(&mut self, n: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(n).ok_or(Error::Limit)?;
+        Ok(())
+    }
+    fn copies<T>(&mut self, n: usize) -> Result<()> {
+        self.take(
+            n.checked_mul(std::mem::size_of::<T>())
+                .ok_or(Error::Limit)?,
+        )
+    }
+    fn port(&mut self, b: &[u8]) -> Result<()> {
+        self.copies::<Data>(1)?;
+        self.take(b.len())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Profile,
@@ -128,6 +148,7 @@ fn dictionary<T: Ord>(values: &[T], indices: impl IntoIterator<Item = u64>) -> R
 }
 
 fn page(
+    work: &mut Allowance,
     r: &mut Cursor<'_>,
     ty: ObjectType,
     codec: &impl Fn(&str, &[u8]) -> Result<()>,
@@ -154,6 +175,10 @@ fn page(
         })?;
         r.end()?;
         dictionary(&types, entries.iter().map(|p| p.0))?;
+        for (i, role, name) in &entries {
+            work.port(&types[*i as usize])?;
+            work.take(32 + role.len() + name.len())?;
+        }
         return Ok(Value::Parameters(
             entries
                 .into_iter()
@@ -185,6 +210,9 @@ fn page(
     dictionary(&results, rows.iter().flat_map(|v| v.1.iter().copied()))?;
     dictionary(&children, rows.iter().map(|v| v.4))?;
     dictionary(&inputs, rows.iter().map(|v| v.5))?;
+    for i in rows.iter().flat_map(|row| &row.1) {
+        work.port(&results[*i as usize])?;
+    }
     Ok(Value::Rows(
         rows.into_iter()
             .map(|(op, ports, attributes, instance, kids, args)| Packed {
@@ -204,6 +232,7 @@ fn page(
 }
 
 fn parse(
+    work: &mut Allowance,
     kind: Kind,
     bytes: &[u8],
     codec: &impl Fn(&str, &[u8]) -> Result<()>,
@@ -294,7 +323,7 @@ fn parse(
                 },
             )
         }
-        Kind::Page(ty, 0) => page(&mut r, ty, codec, &mut edges)?,
+        Kind::Page(ty, 0) => page(work, &mut r, ty, codec, &mut edges)?,
         Kind::Page(ty, level) => {
             let entries = r.many(ROWS, |r| Ok((r.id()?, r.n()?)))?;
             edges.extend(
@@ -342,7 +371,7 @@ struct Pages<'a> {
     lists_ok: bool,
 }
 impl Tree {
-    fn pages<'a>(&self, values: &'a Values, cap: usize) -> Result<Pages<'a>> {
+    fn pages<'a>(&self, values: &'a Values, cap: usize, work: &mut Allowance) -> Result<Pages<'a>> {
         let mut p = Pages {
             leaves: vec![],
             ends: vec![],
@@ -367,6 +396,7 @@ impl Tree {
                 if next.len().saturating_add(list.len()) > cap {
                     return Err(Error::Limit);
                 }
+                work.copies::<(ObjectId, u64)>(list.len())?;
                 next.extend_from_slice(list);
                 ends.push(next.len());
             }
@@ -442,10 +472,10 @@ impl WireLink {
 }
 
 impl Head {
-    fn expand(&self, values: &Values) -> Result<Region> {
-        let parameters = self.parameters.pages(values, PORTS)?;
-        let rows = self.rows.pages(values, ROWS)?;
-        let gaps = self.gaps.pages(values, ROWS)?;
+    fn expand(&self, values: &Values, work: &mut Allowance) -> Result<Region> {
+        let parameters = self.parameters.pages(values, PORTS, work)?;
+        let rows = self.rows.pages(values, ROWS, work)?;
+        let gaps = self.gaps.pages(values, ROWS, work)?;
         let mut region = Region {
             boundary: self.boundary.clone(),
             parameters: vec![],
@@ -456,6 +486,9 @@ impl Head {
             let Value::Parameters(p) = v else {
                 return Err(TREE);
             };
+            for port in p {
+                work.port(port)?;
+            }
             region.parameters.extend_from_slice(p);
         }
         let mut packed: Vec<&Packed> = Vec::new();
@@ -463,6 +496,18 @@ impl Head {
             let Value::Rows(page) = v else {
                 return Err(TREE);
             };
+            work.copies::<Row>(page.len())?;
+            for row in page {
+                work.take(row.attributes.len())?;
+                for port in &row.results {
+                    work.port(port)?;
+                }
+                work.copies::<Link>(links(values, row.inputs)?.len())?;
+                let Value::Children(children) = &values[&row.children] else {
+                    return Err(Error::Kind);
+                };
+                work.copies::<ObjectId>(children.len())?;
+            }
             packed.extend(page);
         }
         let yields = boundary(&self.boundary)?;
@@ -564,6 +609,7 @@ impl Head {
 impl Archive {
     fn walk(
         &self,
+        work: &mut Allowance,
         root: ObjectId,
         codec: &impl Fn(&str, &[u8]) -> Result<()>,
     ) -> Result<(Values, Vec<ObjectId>)> {
@@ -578,9 +624,7 @@ impl Archive {
                 finished.push(id);
                 continue;
             }
-            if visiting.contains(&id) {
-                return Err(Error::Cyclic);
-            }
+            check_cycle(&visiting, id)?;
             if let Some(previous) = seen.get(&id) {
                 if *previous != kind {
                     return Err(Error::Kind);
@@ -597,7 +641,7 @@ impl Archive {
             if bytes.len() > MAX_OBJECT {
                 return Err(Error::Limit);
             }
-            let (value, edges) = parse(kind, bytes, codec)?;
+            let (value, edges) = parse(work, kind, bytes, codec)?;
             seen.insert(id, kind);
             visiting.insert(id);
             values.insert(id, value);
@@ -609,8 +653,13 @@ impl Archive {
 
     /// Re-encode a fixture for byte accounting only. This does not
     /// authorize its use or return any semantic identity.
-    pub fn measure(&self, root: ObjectId) -> Result<BTreeMap<ObjectId, (ObjectType, usize)>> {
-        let (values, order) = self.walk(root, &|kind, b| {
+    pub fn measure(
+        &self,
+        root: ObjectId,
+        expansion_bytes: usize,
+    ) -> Result<BTreeMap<ObjectId, (ObjectType, usize)>> {
+        let mut work = Allowance(expansion_bytes);
+        let (values, order) = self.walk(&mut work, root, &|kind, b| {
             if matches!(kind, "port" | "attributes" | "meaning" | "region_boundary") {
                 fields(b)?;
             } else {
@@ -630,7 +679,7 @@ impl Archive {
                     out.meaning(m, &ids)?
                 }
                 Value::Head(h) => {
-                    let r = h.expand(&values)?;
+                    let r = h.expand(&values, &mut work)?;
                     let Value::Summary(_, s) = &values[&h.summary] else {
                         return Err(Error::Kind);
                     };
@@ -664,7 +713,8 @@ impl Archive {
         uses: &mut Uses,
         codec: &impl Language,
     ) -> Result<(BTreeMap<ObjectId, Loaded>, BTreeSet<ObjectId>)> {
-        let (values, finished) = self.walk(root, &|kind, b| codec.field(kind, b))?;
+        let mut work = Allowance(codec.expansion_bytes());
+        let (values, finished) = self.walk(&mut work, root, &|kind, b| codec.field(kind, b))?;
         let mut loaded = BTreeMap::<ObjectId, Loaded>::new();
         let mut meanings = BTreeMap::new();
         let mut depths = BTreeMap::new();
@@ -686,7 +736,7 @@ impl Archive {
                     meanings.insert(id, record.clone());
                 }
                 Value::Head(head) => {
-                    let region = head.expand(&values)?;
+                    let region = head.expand(&values, &mut work)?;
                     let depth = region
                         .rows
                         .iter()
@@ -720,5 +770,71 @@ impl Archive {
             }
         }
         Ok((loaded, values.into_keys().collect()))
+    }
+}
+
+fn check_cycle(visiting: &BTreeSet<ObjectId>, id: ObjectId) -> Result<()> {
+    if visiting.contains(&id) {
+        return Err(Error::Cyclic);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_unfinished_object_is_a_cycle() {
+        let mut open = BTreeSet::from([profile()]);
+        assert_eq!(check_cycle(&open, profile()), Err(Error::Cyclic));
+        open.remove(&profile());
+        assert_eq!(check_cycle(&open, profile()), Ok(()));
+    }
+    #[test]
+    fn wrong_cut_with_fresh_ids() {
+        let (mut a, r) = super::super::tests::chain(300, 8);
+        let root = a.pack(&r, Summary::default()).unwrap();
+        let (values, _) = a
+            .walk(&mut Allowance(MAX_OBJECT), root, &|k, b| {
+                AddFixture.field(k, b)
+            })
+            .unwrap();
+        let Value::Head(head) = &values[&root] else {
+            panic!()
+        };
+        let leaves = head
+            .rows
+            .pages(&values, ROWS, &mut Allowance(MAX_OBJECT))
+            .unwrap();
+        assert_eq!(leaves.ends, [31, 287, 300]);
+        let mut rows = Vec::new();
+        for leaf in leaves.leaves {
+            let Value::Rows(p) = leaf else { panic!() };
+            rows.extend_from_slice(p);
+        }
+        let mut list = vec![3];
+        for part in [&rows[..32], &rows[32..287], &rows[287..]] {
+            let id = a.put(ObjectType::AIR_ROWS, pack::rows(part)).unwrap();
+            list.extend(id.as_bytes());
+            count(&mut list, part.len());
+        }
+        let top = a.put(ObjectType::AIR_LIST, list).unwrap();
+        let mut header = a.objects[&root].1.clone();
+        let old = head.rows.top.unwrap().0;
+        let at = header
+            .windows(32)
+            .position(|v| v == old.as_bytes())
+            .unwrap();
+        header[at..at + 32].copy_from_slice(top.as_bytes());
+        let bad = a.put(ObjectType::AIR_REGION, header).unwrap();
+        assert_eq!(
+            bad.to_hex(),
+            "6f44da29f97013762823559afb9801df3bdedd8331d2da56f1935fdac2e446ee"
+        );
+        assert_eq!(
+            a.unpack(bad, &mut Uses::default(), &AddFixture)
+                .unwrap_err(),
+            Error::Canonical("cut")
+        );
     }
 }

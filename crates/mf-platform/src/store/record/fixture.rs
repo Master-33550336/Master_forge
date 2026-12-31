@@ -15,30 +15,31 @@ fn reference(l: Link, parameters: &[[u8; 32]], nodes: &[[u8; 32]]) -> Data {
     tuple(&[&kind, digest, &(port as u64).to_le_bytes()])
 }
 impl Language for AddFixture {
+    fn expansion_bytes(&self) -> usize {
+        MAX_OBJECT
+    }
     fn field(&self, kind: &str, b: &[u8]) -> Result<()> {
-        match kind {
-            "port" => {
-                fixed::<3>(b).map_err(|e| {
-                    if e == Error::Malformed("surplus") {
-                        Error::Malformed("field length")
-                    } else {
-                        e
-                    }
-                })?;
-            }
-            "type" | "channel" | "option(text(text))" | "role" => {
-                fields(b.get(4..).ok_or(SHORT)?)?;
-            }
-            "meaning" => {
-                fixed::<17>(b)?;
-            }
-            "region_boundary" => {
-                fixed::<6>(b)?;
-            }
-            "attributes" => {
-                fixed::<2>(b)?;
-            }
+        let tuple_bytes = match kind {
+            "type" | "channel" | "option(text(text))" | "role" => b.get(4..).ok_or(SHORT)?,
+            "port" | "attributes" | "meaning" | "region_boundary" => b,
             _ => return Err(Error::Kind),
+        };
+        let members = fields(tuple_bytes).map_err(|e| {
+            if e == Error::Malformed("surplus") {
+                Error::Malformed("field length")
+            } else {
+                e
+            }
+        })?;
+        let expected = match kind {
+            "port" => 3,
+            "attributes" => 2,
+            "meaning" => 17,
+            "region_boundary" => 6,
+            _ => members.len(),
+        };
+        if members.len() != expected {
+            return Err(SHORT);
         }
         Ok(())
     }
@@ -64,10 +65,15 @@ impl Language for AddFixture {
         let mut summary = Summary::default();
         for row in &region.rows {
             let meaning = &meanings[&row.meaning];
-            // The generic scalar add body admits integer overflow. Its map
-            // inherits this, while the concrete tensor chain is f32.
+            // Only the frozen fixtures. Generic scalar bodies admit integer
+            // overflow or division by zero. The roll body also checks an
+            // index. The concrete f32 add, sub and mul chains cannot stop.
             let fields = fixed::<17>(meaning)?;
-            summary.can_stop |= fields[1] == b"core.scalar" && fields[2] == b"add";
+            summary.can_stop |= matches!(
+                (fields[1], fields[2]),
+                (b"core.scalar", b"add" | b"sub" | b"mul" | b"mod")
+                    | (b"core.tensor", b"roll" | b"index")
+            );
             let m = blake3::derive_key("w1 air-se/3 meaning", meaning);
             let kids = tuple(
                 &row.children

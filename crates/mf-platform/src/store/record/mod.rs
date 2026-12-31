@@ -343,6 +343,9 @@ pub struct Archive {
 /// JOIN: the pinned AIR reader supplies semantic field checks and rebuilds
 /// P,D,R from the expanded ordered links. Storage never selects a codec by trial.
 pub trait Language {
+    /// Caller-supplied allowance for decoding shared data into occurrences.
+    /// Exhaustion is a resource refusal, never evidence against a design.
+    fn expansion_bytes(&self) -> usize;
     fn field(&self, kind: &str, bytes: &[u8]) -> Result<()>;
     fn verify(
         &self,
