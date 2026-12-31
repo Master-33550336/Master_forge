@@ -847,3 +847,103 @@ end",
         }
     }
 }
+
+#[test]
+fn inventory_projection_to_the_explicit_profile() {
+    use mf_air::se3::{self, Approvals, Codec, External, PROFILE, Pin, Program};
+    let pin = Pin::new(PROFILE, Some(*se3::schema()), Codec::Se3).unwrap();
+    let mut seen = BTreeSet::new();
+    let mut approvals = Approvals::default();
+    for op in [
+        "core.tensor/roll@1",
+        "core.tensor/matmul@1",
+        "core.tensor/reduce_max@1",
+        "core.key/fold_in@1",
+        "core.key/rng_split@1",
+    ] {
+        let m = se3::meaning(op).unwrap();
+        approvals.promises.insert(*m.digest());
+        if op.starts_with("core.key/") {
+            approvals.keys.insert(*m.digest());
+        }
+    }
+    let mut wrong = vec![];
+    let mut totals = [0; 3];
+    for text in CASES.split("\ncase ").skip(1) {
+        let case = parse(text);
+        seen.insert(case.name);
+        if !entry(case.name, 1).unwrap().reference {
+            assert_eq!(case.error, Some("Unsupported"));
+            assert!(se3::meaning(&format!("core.tensor/{}@1", case.name)).is_none());
+            totals[0] += 1;
+            continue;
+        }
+        let mut build = Build {
+            b: AirBuilder::new(),
+            case: &case,
+            scalar: false,
+            instances: 0,
+            wrong: vec![],
+        };
+        let root = if case.regions.is_empty() {
+            let y = build.single();
+            build.b.region(&[], &[y])
+        } else {
+            build.region("main", &[])
+        };
+        let mut inputs = BTreeSet::new();
+        let mut weights = BTreeSet::new();
+        for row in build.b.rows() {
+            if let Kind::Op(op) = &row.kind {
+                match op.def.name.as_str() {
+                    "input" => {
+                        inputs.insert(op.words[0]);
+                    }
+                    "weight" => {
+                        weights.insert(op.words[0]);
+                    }
+                    _ => (),
+                }
+            }
+        }
+        let bindings = inputs
+            .into_iter()
+            .map(External::Input)
+            .chain(
+                weights
+                    .into_iter()
+                    .map(|slot| External::Weight { slot, instance: 0 }),
+            )
+            .collect::<Vec<_>>();
+        let actual = Program::from_inventory(&build.b, root, &bindings)
+            .and_then(|p| p.encode(&[pin], &approvals));
+        // Legacy state samples carry no start/reset declaration. The masked
+        // reductions no longer contain their repeated axis. Value faults and
+        // workload slot bounds are checked when running the program.
+        let refused = outcome(&case).is_err()
+            || case.error == Some("Unsupported")
+            || matches!(case.name, "state_in" | "state_out");
+        match actual {
+            Ok(bytes) if !refused => {
+                let exchange = se3::read_with_approvals(&bytes, &[pin], &approvals).unwrap();
+                assert_eq!(exchange.encode(), bytes, "{}", case.label);
+                totals[1] += 1
+            }
+            Err(e) if refused => {
+                if case.error.is_none() && matches!(case.name, "state_in" | "state_out") {
+                    assert_eq!(e.name, "StateMisused", "{}", case.label);
+                }
+                totals[2] += 1
+            }
+            Ok(_) => wrong.push(format!("{} unexpectedly admitted", case.label)),
+            Err(e) => wrong.push(format!("{}: {e}", case.label)),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        names().collect::<Vec<_>>()
+    );
+    assert_eq!(totals.iter().sum::<usize>(), 430);
+    assert_eq!(totals[0], 6);
+}

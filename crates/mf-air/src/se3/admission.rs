@@ -1,0 +1,226 @@
+//! Validate meanings before checking a program. No memo table survives a refusal.
+use super::decode::{text, unsigned};
+use super::wire::{arg, field, items, some, tag};
+use super::*;
+use crate::v3_types::*;
+use std::collections::{BTreeMap, BTreeSet};
+pub(super) mod claims;
+mod numbers;
+mod operation;
+mod ports;
+mod region;
+mod rules;
+mod settings;
+mod table;
+
+use exchange::{Table, key};
+impl From<Refusal> for Error {
+    fn from(e: Refusal) -> Self {
+        Self {
+            name: e.kind,
+            reason: e.reason,
+            offset: 0,
+            source: Some(Box::new(e)),
+        }
+    }
+}
+fn count() -> Error {
+    error("PortMismatch", "count")
+}
+fn shape() -> Error {
+    error("ShapeMismatch", "shape")
+}
+fn role() -> Error {
+    error("PortMismatch", "role")
+}
+fn state() -> Error {
+    error("StateMisused", "state")
+}
+fn dangling() -> Error {
+    error("Dangling", "port")
+}
+fn element() -> Error {
+    error("Unsupported", "element type")
+}
+fn order() -> Error {
+    error("OrderMismatch", "strict")
+}
+fn unsupported() -> Error {
+    error("Unsupported", "operation")
+}
+
+#[derive(Default)]
+pub struct Approvals {
+    pub promises: BTreeSet<Digest>,
+    pub keys: BTreeSet<Digest>,
+}
+
+fn records<'a>(entries: &Table<'a>, kind: Tag) -> impl Iterator<Item = (Digest, &'a [u8])> {
+    entries
+        .range((kind, [0; 32])..=(kind, [255; 32]))
+        .map(|((_, d), b)| (*d, *b))
+}
+fn rows(region: &[u8], entries: &Table<'_>) -> Result<Vec<Digest>> {
+    let mut stack: Vec<_> = items(field(region, 7))
+        .map(|v| (key(field(v, 1)), false))
+        .collect();
+    stack.reverse();
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
+    while let Some((k, done)) = stack.pop() {
+        if done {
+            out.push(k.1);
+            continue;
+        }
+        if k.0 != Tag::Node || !seen.insert(k) {
+            continue;
+        }
+        if seen.len() as u64 > wire::limit_named("rows") {
+            return Err(limit());
+        }
+        stack.push((k, true));
+        let base = stack.len();
+        stack.extend(items(field(entries[&k], 5)).map(|v| (key(v), false)));
+        stack[base..].reverse();
+    }
+    Ok(out)
+}
+fn digest(s: &[u8]) -> Digest {
+    s.try_into().expect("checked digest")
+}
+fn op<'a>(entries: &Table<'a>, row: Digest) -> &'a [u8] {
+    let d = entries[&(Tag::Node, row)];
+    entries[&(Tag::Meaning, digest(field(d, 1)))]
+}
+
+/// Read a program under its producing lock, without granting external rights.
+pub fn read_program<'a>(bytes: &'a [u8], pins: &[Pin]) -> Result<Exchange<'a>> {
+    read_with_approvals(bytes, pins, &Approvals::default())
+}
+pub fn read_with_approvals<'a>(
+    bytes: &'a [u8],
+    pins: &[Pin],
+    rights: &Approvals,
+) -> Result<Exchange<'a>> {
+    let exchange = inspect(bytes)?;
+    Pin::new(PROFILE, Some(*schema()), Codec::Se3)?.check_lock(pins)?;
+    let checked = regions(&exchange, true)?;
+    rights.check(&exchange.entries, &checked)?;
+    let program = &checked[exchange.root()];
+    program.boundary.check_root()?;
+    if program.key_ops || program.polymorphic {
+        return Err(error("Unsupported", "open program"));
+    }
+    Ok(exchange)
+}
+
+fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, region::Summary>> {
+    let entries = &exchange.entries;
+    let mut signatures = BTreeMap::new();
+    for (d, m) in records(entries, Tag::Meaning) {
+        signatures.insert(d, claims::definition(m)?);
+    }
+    // Build the region dependency graph without expanding the calls.
+    let mut pending = BTreeMap::new();
+    let mut parents: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+    let mut ready = BTreeSet::new();
+    let mut body_roots = BTreeSet::new();
+    for (r, b) in records(entries, Tag::Region) {
+        let ids = rows(b, entries)?;
+        let mut dependencies = BTreeSet::new();
+        for &id in &ids {
+            let d = entries[&(Tag::Node, id)];
+            dependencies.extend(items(field(d, 4)).map(digest));
+            let semantics = field(op(entries, id), 13);
+            if tag(semantics) == 2 {
+                let body = digest(arg(semantics, 0));
+                dependencies.insert(body);
+                body_roots.insert(body);
+            }
+        }
+        if dependencies.is_empty() {
+            ready.insert(r);
+        }
+        pending.insert(r, (dependencies.len(), ids));
+        for dep in dependencies {
+            parents.entry(dep).or_default().push(r)
+        }
+    }
+    let mut checked = BTreeMap::new();
+    while let Some(r) = ready.pop_first() {
+        let (_, nodes) = pending.remove(&r).unwrap();
+        let summary = region::check(
+            r,
+            &nodes,
+            entries,
+            &signatures,
+            &checked,
+            program && r == *exchange.root(),
+            true,
+        )?;
+        if (r == *exchange.root() || body_roots.contains(&r)) && summary.token != summary.strict {
+            return Err(order());
+        }
+        if body_roots.contains(&r) {
+            for (id, m) in records(entries, Tag::Meaning) {
+                let meaning = field(m, 13);
+                if tag(meaning) != 2 || arg(meaning, 0) != r {
+                    continue;
+                }
+                let rule = field(m, 6);
+                let count = if tag(rule) == 3 {
+                    let emit = items(field(arg(rule, 0), 1))
+                        .last()
+                        .ok_or_else(unsupported)?;
+                    if tag(emit) != 4 {
+                        return Err(error("DefinitionInvalid", "rule"));
+                    }
+                    some(arg(emit, 0)).map(decode::expr)
+                } else {
+                    None
+                };
+                claims::body_results(
+                    &signatures[&id],
+                    summary.boundary.yields.len(),
+                    count.as_ref(),
+                )?;
+            }
+        }
+        checked.insert(r, summary);
+        for parent in parents.get(&r).into_iter().flatten() {
+            let n = &mut pending.get_mut(parent).unwrap().0;
+            *n -= 1;
+            if *n == 0 {
+                ready.insert(*parent);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(error("Cyclic", "digest"));
+    }
+    Ok(checked)
+}
+impl Approvals {
+    fn check(
+        &self,
+        entries: &Table<'_>,
+        checked: &BTreeMap<Digest, region::Summary>,
+    ) -> Result<()> {
+        for (id, m) in records(entries, Tag::Meaning) {
+            if some(field(m, 14)).is_some() && !self.promises.contains(&id) {
+                return Err(error("NotApproved", "promise"));
+            }
+            let meaning = field(m, 13);
+            let uses_keys = (tag(meaning) == 2 && checked[&digest(arg(meaning, 0))].key_ops)
+                || (tag(field(m, 6)) == 3
+                    && items(field(arg(field(m, 6), 0), 1)).any(|inst| tag(inst) == 3));
+            if uses_keys && !self.keys.contains(&id) {
+                return Err(error("NotApproved", "key"));
+            }
+        }
+        Ok(())
+    }
+}
+
+mod writer;
+pub use writer::{Input, Node, Program, Region};

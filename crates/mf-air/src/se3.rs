@@ -123,8 +123,24 @@ impl Record {
         &self.bytes
     }
 }
+
 mod exchange;
-pub use exchange::{Exchange, inspect};
+pub use exchange::{Exchange, assemble, inspect};
 
 mod boundary;
 pub use boundary::{BoundaryBytes, signature_v3, state_spec_v3};
+
+mod registry;
+pub use registry::primitive;
+
+pub use registry::meaning;
+
+mod policy;
+pub use policy::{Codec, Pin};
+
+mod admission;
+mod decode;
+pub use admission::{Approvals, Input, Node, Program, Region, read_program, read_with_approvals};
+mod inventory;
+pub use inventory::External;
+mod view;

@@ -1,0 +1,288 @@
+//! Regions are closed. Each operand must be available at this step of this
+//! walk, even when the table holds a matching record from some other region.
+use super::*;
+use exchange::Key;
+use operation::{Row, Stops};
+use ports::{Place, strict};
+
+#[derive(Default, Clone)]
+pub(super) struct Summary {
+    pub boundary: Boundary,
+    pub strict: bool,
+    pub token: bool,
+    pub stops: Stops,
+    pub key_ops: bool,
+    pub polymorphic: bool,
+    depth: usize,
+}
+
+type FromPort = (Key, u64);
+fn reference(b: &[u8]) -> FromPort {
+    (key(b), unsigned(field(b, 2)))
+}
+#[derive(Clone)]
+struct Produced {
+    ty: Type,
+    uses: usize,
+    literal: Option<i128>,
+}
+#[derive(Default, Clone)]
+struct Values(BTreeMap<FromPort, Produced>);
+impl Values {
+    fn put(&mut self, k: FromPort, p: &Port, literal: Option<i128>) {
+        self.0.insert(
+            k,
+            Produced {
+                ty: p.ty.clone(),
+                uses: 0,
+                literal,
+            },
+        );
+    }
+    fn get(&mut self, k: &FromPort, consume: bool) -> Result<Type> {
+        let p = self.0.get_mut(k).ok_or_else(dangling)?;
+        if consume {
+            p.uses += 1
+        }
+        Ok(p.ty.clone())
+    }
+    fn check(&self) -> Result<()> {
+        if self
+            .0
+            .values()
+            .any(|v| v.uses > 1 && ports::key_type(&v.ty))
+        {
+            return Err(error("KeyReused", "key"));
+        }
+        if self
+            .0
+            .values()
+            .any(|v| matches!(v.ty, Type::Token(Channel::Named(_))) && v.uses != 1)
+        {
+            return Err(error("TokenMisused", "token"));
+        }
+        Ok(())
+    }
+}
+fn data(ports: &[Port]) -> Vec<Type> {
+    ports
+        .iter()
+        .filter(|p| !strict(&p.ty))
+        .map(|p| p.ty.clone())
+        .collect()
+}
+
+pub(super) fn check(
+    r: Digest,
+    nodes: &[Digest],
+    entries: &Table<'_>,
+    sigs: &BTreeMap<Digest, Signature>,
+    checked: &BTreeMap<Digest, Summary>,
+    root: bool,
+    reading: bool,
+) -> Result<Summary> {
+    let bytes = entries[&(Tag::Region, r)];
+    let ps = items(field(bytes, 1)).map(decode::port).collect::<Vec<_>>();
+    let interface = field(bytes, 6);
+    let ys = items(field(bytes, 7))
+        .map(|y| decode::port(field(y, 0)))
+        .collect::<Vec<_>>();
+    let boundary = Boundary {
+        parameters: data(&ps),
+        yields: data(&ys),
+        scope: decode::scope(field(bytes, 2)),
+        entry: decode::constraints(field(interface, 1)),
+    };
+    let mut summary = Summary {
+        boundary,
+        depth: 1,
+        ..Default::default()
+    };
+    let b = &summary.boundary;
+    let mut values = Values::default();
+    let mut next = None;
+    let mut bad_order = false;
+    let mut numbering = numbers::Order::default();
+    for (i, p) in ps.iter().enumerate() {
+        ports::check(p, if root { Place::Input } else { Place::Row }, b)?;
+        numbering.port(p);
+        let k = (
+            (Tag::Parameter, *Record::parameter(i as u64, p)?.digest()),
+            0,
+        );
+        values.put(k, p, None);
+        if strict(&p.ty) {
+            bad_order |= i + 1 != ps.len() || next.is_some();
+            next = Some(k);
+        }
+    }
+    summary.token = next.is_some();
+    b.scope.validate(&b.entry)?;
+    ports::states(bytes, &ps, &ys)?;
+    if ys.is_empty() || items(field(interface, 0)).count() != ys.len() {
+        return Err(count());
+    }
+    let mut sources = b.scope.rows_with_entry(&b.entry)?;
+    let mut variables = BTreeSet::new();
+    for d in nodes {
+        let k = (Tag::Node, *d);
+        let node = entries[&k];
+        let m = op(entries, *d);
+        let name = text(field(m, 2));
+        let sig = &sigs[&digest(field(node, 1))];
+        let children = items(field(node, 4))
+            .map(|r| &checked[&digest(r)])
+            .collect::<Vec<_>>();
+        for child in &children {
+            summary.depth = summary.depth.max(child.depth + 1);
+            summary.key_ops |= child.key_ops;
+            summary.polymorphic |= child.polymorphic;
+        }
+        summary.key_ops |= matches!(name, "key_open" | "key_close");
+        let outputs = items(field(node, 2)).map(decode::port).collect::<Vec<_>>();
+        let settings = settings::check(
+            m,
+            sig,
+            field(node, 3),
+            &outputs,
+            &b.scope,
+            &b.entry,
+            !children.is_empty(),
+        )?;
+        let semantics = field(m, 13);
+        let body = (tag(semantics) == 2).then(|| &checked[&digest(arg(semantics, 0))]);
+        let row = Row {
+            m,
+            sig,
+            settings: &settings,
+            children,
+            body,
+        };
+        let refs = items(field(node, 5)).map(reference).collect::<Vec<_>>();
+        let args_count = refs
+            .iter()
+            .filter(|k| !values.0.get(*k).is_some_and(|x| strict(&x.ty)))
+            .count();
+        let results = data(&outputs);
+        row.counts(args_count, results.len())?;
+        let mut args = vec![];
+        let mut incoming = None;
+        for (i, id) in refs.iter().enumerate() {
+            let ty = values.get(id, name != "state_out" || i != 0)?;
+            if strict(&ty) {
+                bad_order |= i + 1 != refs.len() || incoming.is_some();
+                incoming = Some(*id)
+            } else {
+                args.push(ty)
+            }
+        }
+        for p in &outputs {
+            ports::check(p, Place::result(name), b)?;
+            numbering.port(p);
+            variables.extend(ports::precisions(&p.ty).filter_map(|p| match p.element {
+                Element::Variable(i) => Some(i),
+                _ => None,
+            }));
+        }
+        for s in settings.iter().flatten() {
+            if let Setting::Length(d) = s {
+                numbering.dim(d)
+            }
+        }
+        let literal = if name == "switch" {
+            refs.first().and_then(|x| values.0[x].literal)
+        } else {
+            None
+        };
+        let (checks, stop) = row.check(&args, &results, b, literal)?;
+        sources.admit(&args, &results, &settings, &checks)?;
+        let forced = row.forced();
+        bad_order |= row.children.iter().any(|c| c.token != (forced || c.strict));
+        let effects = field(m, 8);
+        let required = stop.any()
+            || field(effects, 2) == [0]
+            || items(field(effects, 0)).next().is_some()
+            || row.children.iter().any(|c| c.token);
+        summary.stops.merge(&stop);
+        summary.strict |= required;
+        let mut outgoing = None;
+        for (i, p) in outputs.iter().enumerate() {
+            let id = (k, i as u64);
+            let mut value = None;
+            if strict(&p.ty) {
+                bad_order |= i + 1 != outputs.len() || outgoing.is_some();
+                outgoing = Some(id);
+            } else if name == "const"
+                && let Some(Setting::Literal(bits)) = &settings[0]
+                && let Type::Tensor(
+                    Precision {
+                        element: Element::Concrete(dtype),
+                        ..
+                    },
+                    a,
+                ) = &p.ty
+                && a.is_empty()
+            {
+                value = settings::number(*dtype, bits)
+            }
+            values.put(id, p, value);
+        }
+        bad_order |= required != incoming.is_some() || required != outgoing.is_some();
+        if required {
+            bad_order |= incoming != next;
+            next = outgoing
+        }
+    }
+    sources.finish()?;
+    let mut last = None;
+    for (i, (y, p)) in items(field(bytes, 7)).zip(&ys).enumerate() {
+        ports::check(p, if root { Place::Output } else { Place::Row }, b)?;
+        let id = reference(field(y, 1));
+        let source = values.get(&id, true)?;
+        if source != p.ty {
+            return Err(
+                if matches!(source, Type::State(_)) || matches!(p.ty, Type::State(_)) {
+                    state()
+                } else {
+                    shape()
+                },
+            );
+        }
+        if strict(&p.ty) {
+            bad_order |= i + 1 != ys.len() || last.is_some();
+            last = Some(id)
+        }
+    }
+    values.check()?;
+    let mut n = 0;
+    for p in b
+        .parameters
+        .iter()
+        .chain(&b.yields)
+        .flat_map(ports::precisions)
+    {
+        if let Element::Variable(i) = p.element {
+            if i > n {
+                return Err(element());
+            }
+            if i == n {
+                n += 1
+            }
+        }
+    }
+    if variables.iter().any(|&k| k >= n) {
+        return Err(element());
+    }
+    summary.polymorphic |= n != 0;
+    if summary.depth > crate::MAX_REGION_DEPTH {
+        return Err(error("LimitExceeded", "nesting"));
+    }
+    if bad_order || last != next || summary.token != last.is_some() {
+        return Err(order());
+    }
+    if reading {
+        numbering.check(b)?;
+    }
+    drop(sources);
+    Ok(summary)
+}

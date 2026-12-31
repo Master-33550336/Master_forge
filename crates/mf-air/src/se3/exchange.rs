@@ -42,10 +42,14 @@ pub(super) fn profile(profile: &[u8], id: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-fn envelope(mut bytes: &[u8]) -> Result<()> {
-    if bytes.len() as u64 > limit_named("exchange_bytes") {
+fn size(n: u64) -> Result<()> {
+    if n > limit_named("exchange_bytes") {
         return Err(error("LimitExceeded", "exchange bytes"));
     }
+    Ok(())
+}
+fn envelope(mut bytes: &[u8]) -> Result<()> {
+    size(bytes.len() as u64)?;
     let n = count(&mut bytes)?;
     if n > (bytes.len() / 8) as u64 {
         return Err(malformed("short"));
@@ -202,9 +206,48 @@ pub fn inspect(bytes: &[u8]) -> Result<Exchange<'_>> {
     closure((Tag::Region, root), &entries)?;
     Ok(Exchange { root, entries })
 }
+/// Assemble the exact reachable set, including any registered bodies. The
+/// records are structurally checked. Use read_program for program admission.
+pub fn assemble(root: Digest, records: &[Record]) -> Result<Exchange<'_>> {
+    let supplied = records
+        .iter()
+        .map(|r| ((r.tag, *r.digest()), r))
+        .collect::<BTreeMap<_, _>>();
+    let mut entries = Table::new();
+    let mut pending = vec![(Tag::Region, root)];
+    let mut bytes = 8 + 4 * 8 + PROFILE.len() + 32 + 32 + 8;
+    while let Some(k) = pending.pop() {
+        if entries.contains_key(&k) {
+            continue;
+        }
+        let rec = supplied
+            .get(&k)
+            .copied()
+            .or_else(|| registry::body_record(&k))
+            .ok_or_else(dangling)?;
+        bytes = bytes
+            .checked_add(8 + 8 + 3 * 8 + 12 + 32 + rec.bytes().len())
+            .ok_or_else(limit)?;
+        size(bytes as u64)?;
+        entries.insert(k, rec.bytes());
+        links(k, rec.bytes(), |id| {
+            pending.push(id);
+            Ok(())
+        })?;
+    }
+    closure((Tag::Region, root), &entries)?;
+    Ok(Exchange { root, entries })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn check_exchange_length_without_allocating_the_limit() {
+        let max = limit_named("exchange_bytes");
+        assert_eq!(size(max), Ok(()));
+        assert_eq!(size(max + 1), Err(error("LimitExceeded", "exchange bytes")));
+    }
     #[test]
     fn cycle_in_an_unreachable_component_precedes_surplus() {
         let root = (Tag::Region, [0; 32]);

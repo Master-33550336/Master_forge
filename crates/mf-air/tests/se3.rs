@@ -381,3 +381,847 @@ fn typed_weight_agrees_with_hand_framing() {
     };
     assert_eq!(Record::parameter(0, &weight).unwrap(), example()[1]);
 }
+
+#[test]
+fn every_primitive_has_the_published_meaning() {
+    let mut count = 0;
+    for line in EXAMPLES.lines().filter_map(|s| s.strip_prefix("meaning ")) {
+        let mut fields = line.split_whitespace();
+        let name = fields.next().unwrap();
+        if let Some(m) = se3::primitive(name) {
+            assert_eq!(
+                m.digest().as_slice(),
+                unhex(fields.next().unwrap()),
+                "{name}"
+            );
+            assert_eq!(
+                m.bytes().len(),
+                fields.nth(1).unwrap().parse::<usize>().unwrap()
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, 31);
+    assert_eq!(se3::primitive("core.scalar/sqrt@1").unwrap(), &example()[0]);
+    assert!(se3::primitive("core.scalar/sqrt@2").is_none());
+}
+#[test]
+fn all_registered_meanings_and_closures() {
+    let mut count = 0;
+    for line in EXAMPLES.lines().filter_map(|s| s.strip_prefix("meaning ")) {
+        let mut f = line.split_whitespace();
+        let name = f.next().unwrap();
+        let m = se3::meaning(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(
+            m.bytes().len(),
+            line.split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            "{name}"
+        );
+        assert_eq!(m.digest().as_slice(), unhex(f.next().unwrap()), "{name}");
+        count += 1;
+    }
+    assert_eq!(count, 58);
+}
+
+#[test]
+fn profile_selection_is_explicit_and_writes_stay_off() {
+    use se3::{Codec, PROFILE, Pin, schema};
+    let current = Pin::new(PROFILE, Some(*schema()), Codec::Se3).unwrap();
+    let old = Pin::new("air-se/2", None, Codec::Boundary1).unwrap();
+    assert!(current.authorize_write().is_err());
+    assert!(old.authorize_write().is_ok());
+    assert!(Pin::new("air-se/2", None, Codec::Se3).is_err());
+    assert!(Pin::new("air-se/2", Some(*schema()), Codec::Boundary1).is_err());
+    assert!(Pin::new(PROFILE, Some(*schema()), Codec::Boundary1).is_err());
+    assert!(Pin::new(PROFILE, None, Codec::Se3).is_err());
+    assert!(Pin::new(PROFILE, Some([0; 32]), Codec::Se3).is_err());
+    assert!(Pin::new("air-se/4", Some(*schema()), Codec::Se3).is_err());
+    for choices in [&[][..], &[old, current], &[current, current], &[old]] {
+        assert!(current.check_lock(choices).is_err())
+    }
+    assert!(current.check_lock(&[current]).is_ok());
+    assert!(old.check_lock(&[current]).is_err());
+}
+
+#[test]
+fn strict_reader_distinguishes_admission_from_structure() {
+    let records = example();
+    let [m, p, d, r] = records.as_slice() else {
+        unreachable!()
+    };
+    let plain = exchange(
+        se3::PROFILE.as_bytes(),
+        se3::schema(),
+        r.digest(),
+        &[m, p, d, r],
+    );
+    let pin = se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap();
+    let old = se3::Pin::new("air-se/2", None, se3::Codec::Boundary1).unwrap();
+    assert!(se3::read_program(&plain, &[old]).is_err());
+    assert!(se3::read_program(&plain, &[pin, pin]).is_err());
+    let w = port(&s(0, &[&e(1)]), &s(3, &[&n(7), &n(2)]));
+    let y = port(&s(0, &[&e(1)]), &e(0));
+    let zero = n(0);
+    let scope = t(&[&zero, &zero]);
+    let interface = t(&[&t(&[&e(0)]), &zero]);
+    let yields = t(&[&t(&[&y, &t(&[&e(2), d.digest(), &n(1)])])]);
+    let invalid = Record::encode(
+        Tag::Region,
+        &[&t(&[&w]), &scope, &zero, &zero, &zero, &interface, &yields],
+    )
+    .unwrap();
+    let bad = exchange(
+        se3::PROFILE.as_bytes(),
+        se3::schema(),
+        invalid.digest(),
+        &[m, p, d, &invalid],
+    );
+    assert!(se3::inspect(&bad).is_ok());
+    for _ in 0..2 {
+        let e = se3::read_program(&bad, &[pin]).unwrap_err();
+        assert_eq!((e.name, e.reason), ("Dangling", "port"));
+        assert_eq!(
+            se3::read_program(&plain, &[pin]).unwrap().root(),
+            r.digest()
+        );
+    }
+}
+
+#[test]
+fn constructor_sweep() {
+    // Text and payload bits can change to another valid spelling. In that
+    // case the changed value must re-encode to those exact new bytes.
+    let mut count = 0;
+    let mut lines = EXAMPLES.lines();
+    while let Some(l) = lines.next() {
+        let Some(name) = l.strip_prefix("value ") else {
+            continue;
+        };
+        let _notation = lines.next().unwrap();
+        let mut data = unhex(lines.next().unwrap().strip_prefix("  bytes ").unwrap());
+        let check = |b: &[u8]| {
+            if let Ok(v) = Value::read(name, b) {
+                assert_eq!(v.encode(), b, "{name}");
+            }
+        };
+        for i in 0..data.len() {
+            data[i] ^= 1;
+            check(&data);
+            data[i] ^= 1;
+        }
+        if name != "text(text)" {
+            data.push(0);
+            assert!(Value::read(name, &data).is_err(), "{name}");
+            data.pop();
+            data.pop();
+            assert!(Value::read(name, &data).is_err(), "{name}");
+        } else {
+            data.push(0xff);
+            assert!(Value::read(name, &data).is_err());
+            data.truncate(1);
+            assert!(Value::read(name, &data).is_err());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 227);
+}
+
+#[test]
+fn reconstruct_only_the_reachable_records() {
+    let records = example();
+    let expected = exchange(
+        se3::PROFILE.as_bytes(),
+        se3::schema(),
+        records[3].digest(),
+        &records.iter().collect::<Vec<_>>(),
+    );
+    let mut candidates = records.clone();
+    candidates.rotate_left(2);
+    candidates.push(se3::primitive("core.scalar/add@1").unwrap().clone());
+    let actual = se3::assemble(*records[3].digest(), &candidates).unwrap();
+    assert_eq!(actual.encode(), expected);
+    assert_eq!(
+        se3::assemble(*records[3].digest(), &records[2..])
+            .unwrap_err()
+            .name,
+        "Dangling"
+    );
+}
+
+fn scalar(dtype: mf_air::DType) -> mf_air::v3_types::Port {
+    use mf_air::v3_types::*;
+    Port {
+        ty: Type::Tensor(
+            Precision {
+                element: Element::Concrete(dtype),
+                floor: None,
+                unit: None,
+            },
+            vec![],
+        ),
+        role: Role::Value,
+        name: None,
+    }
+}
+fn one_weight() -> se3::Program {
+    use mf_air::v3_types::*;
+    use se3::{Input, Node, Program, Region};
+    let y = scalar(DType::F32);
+    let mut w = y.clone();
+    w.role = Role::Parameter {
+        slot: 7,
+        instance: 2,
+    };
+    Program {
+        regions: vec![Region {
+            parameters: vec![w],
+            rows: vec![Node {
+                operation: "core.scalar/sqrt@1".into(),
+                results: vec![y.clone()],
+                inputs: vec![Input::Parameter(0)],
+                ..Default::default()
+            }],
+            yields: vec![(y, Input::Result(0, 0))],
+            interface: Interface {
+                observations: vec![Observation::Completion],
+                entry: vec![],
+            },
+            ..Default::default()
+        }],
+    }
+}
+#[test]
+fn writer_and_independent_example_agree() {
+    let pin = se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap();
+    let expected = example();
+    let mut design = one_weight();
+    let root = |d: &se3::Program| {
+        let bytes = d.encode(&[pin], &se3::Approvals::default())?;
+        Ok::<_, se3::Error>(*se3::read_program(&bytes, &[pin])?.root())
+    };
+    assert_eq!(root(&design).unwrap(), *expected[3].digest());
+    let dead = design.regions[0].rows[0].clone();
+    design.regions[0].rows.push(dead);
+    assert_eq!(root(&design).unwrap(), *expected[3].digest());
+    design.regions[0].rows[1].inputs[0] = se3::Input::Result(0, 1);
+    assert_eq!(root(&design).unwrap_err().reason, "port");
+    design.regions[0].rows[1].inputs[0] = se3::Input::Result(0, 0);
+    design.regions[0].rows[1].attributes.instance = Some(0);
+    assert_eq!(root(&design).unwrap_err().name, "SettingInvalid");
+    design.regions[0].rows[1].attributes.instance = None;
+    design.regions[0].rows[1].operation = "core.tensor/sqrt@1".into();
+    assert_eq!(root(&design).unwrap(), *expected[3].digest());
+    design.regions[0].yields[0].1 = se3::Input::Result(1, 0);
+    assert_ne!(root(&design).unwrap(), *expected[3].digest());
+}
+
+#[test]
+fn migration_keeps_weight_instances_and_requires_the_external_order() {
+    use mf_air::{AirBuilder, Dim, Op, Role, Type};
+    use se3::{External, Program};
+    let pin = se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap();
+    let mut b = AirBuilder::new();
+    let mut w = Op::builtin("weight", Type::f32([Dim::Lit(2)]), 7);
+    w.role = Role::Parameter {
+        slot: 7,
+        instance: 2,
+    };
+    let x = b.op(w.clone(), &[]);
+    w.role = Role::Parameter {
+        slot: 7,
+        instance: 3,
+    };
+    let y = b.op(w, &[]);
+    let root = b.region(&[], &[x, y, x]);
+    assert!(b.ordered(root).is_err());
+    let slots = [
+        External::Weight {
+            slot: 7,
+            instance: 2,
+        },
+        External::Weight {
+            slot: 7,
+            instance: 3,
+        },
+    ];
+    assert_eq!(
+        Program::from_inventory(&b, root, &slots[..1])
+            .unwrap_err()
+            .reason,
+        "role"
+    );
+    let program = Program::from_inventory(&b, root, &slots).unwrap();
+    assert_eq!(program.regions.last().unwrap().parameters.len(), 2);
+    let bytes = program.encode(&[pin], &Default::default()).unwrap();
+    assert_eq!(se3::read_program(&bytes, &[pin]).unwrap().encode(), bytes);
+    assert!(b.ordered(root).is_err());
+}
+
+fn binary(name: &str, dtype: mf_air::DType) -> se3::Program {
+    use mf_air::v3_types::*;
+    let port = scalar(dtype);
+    let region = se3::Region {
+        parameters: vec![port.clone(), port.clone()],
+        rows: vec![se3::Node {
+            operation: name.to_owned(),
+            inputs: vec![se3::Input::Parameter(0), se3::Input::Parameter(1)],
+            results: vec![port.clone()],
+            ..Default::default()
+        }],
+        interface: Interface {
+            observations: vec![Observation::Completion],
+            entry: vec![],
+        },
+        yields: vec![(port, se3::Input::Result(0, 0))],
+        ..Default::default()
+    };
+    se3::Program {
+        regions: vec![region],
+    }
+}
+fn pin() -> se3::Pin {
+    se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap()
+}
+#[test]
+fn only_a_view_may_reorder_a_commuting_pair() {
+    for dialect in ["scalar", "tensor"] {
+        for (name, same) in [("add", true), ("mul", true), ("sub", false)] {
+            let mut design = binary(&format!("core.{dialect}/{name}@1"), mf_air::DType::F32);
+            let digests = |d: &se3::Program| {
+                let bytes = d.encode(&[pin()], &Default::default()).unwrap();
+                let result = se3::read_program(&bytes, &[pin()]).unwrap();
+                (*result.root(), result.view().unwrap())
+            };
+            let (d1, v1) = digests(&design);
+            design.regions[0].rows[0].inputs.reverse();
+            let (d2, v2) = digests(&design);
+            assert_ne!(d1, d2);
+            assert_eq!(v1 == v2, same);
+        }
+    }
+}
+fn checked(d: &se3::Program) -> Result<Vec<u8>, se3::Error> {
+    d.encode(&[pin()], &Default::default())
+}
+fn refuse(d: &se3::Program, name: &str, reason: &str) {
+    for _ in 0..2 {
+        let e = checked(d).unwrap_err();
+        assert_eq!((e.name, e.reason), (name, reason));
+    }
+}
+#[test]
+fn first_refusal_in_a_row() {
+    use mf_air::v3_types::*;
+    let mut d = binary("core.scalar/add@1", DType::F32);
+    d.regions[0].rows[0].inputs.clear();
+    d.regions[0].rows[0].attributes.settings.push(None);
+    refuse(&d, "PortMismatch", "count");
+    d.regions[0].rows[0].attributes.settings.clear();
+    d.regions[0].rows[0].attributes.instance = Some(42);
+    refuse(&d, "SettingInvalid", "type");
+    d.regions[0].rows[0].operation = "bad".into();
+    refuse(&d, "Unsupported", "operation");
+    let mut d = binary("core.scalar/add@1", DType::F32);
+    d.regions[0].rows[0].results[0].name = Some("internal".into());
+    d.regions[0].rows[0].inputs[1] = se3::Input::Parameter(4);
+    refuse(&d, "Dangling", "port");
+    d.regions[0].rows[0].inputs[1] = se3::Input::Parameter(1);
+    refuse(&d, "PortMismatch", "role");
+    d.regions[0].rows[0].results[0] = scalar(DType::F64);
+    refuse(&d, "Unsupported", "element type");
+    let mut d = binary("core.tensor/add@1", DType::F32);
+    if let Type::Tensor(p, _) = &mut d.regions[0].parameters[1].ty {
+        p.unit = Some("m".into())
+    }
+    refuse(&d, "UnitMismatch", "unit");
+    d.regions[0].parameters[1].role = Role::Decay;
+    refuse(&d, "FloorMismatch", "floor");
+    d.regions[0].parameters[1].role = Role::Input;
+    if let Type::Tensor(p, _) = &mut d.regions[0].parameters[1].ty {
+        p.unit = None
+    }
+    let bytes = checked(&d).unwrap();
+    assert_eq!(se3::read_program(&bytes, &[pin()]).unwrap().encode(), bytes);
+}
+
+fn vector(d: mf_air::DType, dimensions: &[mf_air::v3_types::Dim]) -> mf_air::v3_types::Port {
+    use mf_air::v3_types::*;
+    let mut p = scalar(d);
+    let Type::Tensor(_, a) = &mut p.ty else {
+        unreachable!()
+    };
+    a.extend(dimensions.iter().map(|x| Axis {
+        dim: x.clone(),
+        role: AxisRole::None,
+    }));
+    p
+}
+fn identity(p: mf_air::v3_types::Port) -> se3::Region {
+    use mf_air::v3_types::*;
+    se3::Region {
+        parameters: vec![p.clone()],
+        yields: vec![(p, se3::Input::Parameter(0))],
+        interface: Interface {
+            observations: vec![Observation::Completion],
+            entry: vec![],
+        },
+        ..Default::default()
+    }
+}
+#[test]
+fn lengths_are_positional_and_canonical() {
+    use mf_air::v3_types::*;
+    let design = |a: &[Dim], n| {
+        let mut r = identity(vector(DType::F32, a));
+        r.scope.lengths = vec![Length::Open(None); n];
+        se3::Program { regions: vec![r] }
+    };
+    let first = design(&[Dim::Length(0), Dim::Length(1)], 2);
+    let second = design(&[Dim::Length(1), Dim::Length(0)], 2);
+    assert_eq!(checked(&first).unwrap(), checked(&second).unwrap());
+    refuse(&design(&[Dim::Length(1)], 1), "Dangling", "port");
+    refuse(
+        &design(&[Dim::Length(0)], 2),
+        "ShapeMismatch",
+        "unbound length",
+    );
+    refuse(&design(&[Dim::Literal(-1)], 0), "ShapeMismatch", "shape");
+    refuse(
+        &design(&[Dim::Quotient(Box::new(Dim::Length(0)), 0)], 1),
+        "ShapeMismatch",
+        "shape",
+    );
+    for at in 0..=4 {
+        let mut dims = vec![Dim::Literal(65536); 4];
+        dims.insert(at, Dim::Literal(0));
+        refuse(&design(&dims, 0), "ProductTooLarge", "i64");
+    }
+    let mut r = first.clone();
+    r.regions[0].scope.lengths[0] = Length::Open(Some(Range {
+        low: Dim::Literal(3),
+        high: Some(Dim::Literal(2)),
+    }));
+    refuse(&r, "ShapeMismatch", "empty range");
+    let mut r = first;
+    r.regions[0]
+        .scope
+        .constraints
+        .push(Constraint::Equal(Dim::Length(0), Dim::Length(1)));
+    r.regions[0]
+        .scope
+        .constraints
+        .push(Constraint::Equal(Dim::Length(1), Dim::Length(0)));
+    refuse(&r, "Duplicate", "entry");
+}
+
+#[test]
+fn one_source_is_not_two_uses_of_a_key_or_a_token() {
+    use mf_air::v3_types::*;
+    for (ty, name, reason) in [
+        (Type::Key("threefry2x32".into(), 1), "KeyReused", "key"),
+        (
+            Type::Token(Channel::Named("events".into())),
+            "TokenMisused",
+            "token",
+        ),
+        (
+            Type::State(Box::new(Type::Key("threefry2x32".into(), 1))),
+            "KeyReused",
+            "key",
+        ),
+    ] {
+        let mut r = identity(Port {
+            ty,
+            role: Role::Value,
+            name: None,
+        });
+        r.yields.push(r.yields[0].clone());
+        r.interface.observations.push(Observation::Completion);
+        refuse(&se3::Program { regions: vec![r] }, name, reason);
+    }
+    let mut r = identity(scalar(DType::U64));
+    r.parameters.push(Port {
+        ty: Type::Token(Channel::Named("events".into())),
+        role: Role::Value,
+        name: None,
+    });
+    refuse(&se3::Program { regions: vec![r] }, "TokenMisused", "token");
+    let mut r = identity(scalar(DType::U64));
+    r.parameters.push(Port {
+        ty: Type::Token(Channel::Strict),
+        role: Role::Value,
+        name: None,
+    });
+    refuse(
+        &se3::Program { regions: vec![r] },
+        "OrderMismatch",
+        "strict",
+    );
+}
+
+#[test]
+fn order_of_mandatory_rows_even_with_unused_results() {
+    use mf_air::v3_types::*;
+    let mut d = binary("core.tensor/add@1", DType::I64);
+    d.regions[0].yields[0].1 = se3::Input::Parameter(0);
+    let one = checked(&d).unwrap();
+    let row = d.regions[0].rows[0].clone();
+    d.regions[0].rows.push(row);
+    let two = checked(&d).unwrap();
+    assert_ne!(one, two);
+    d.regions[0].rows.clear();
+    assert_ne!(one, checked(&d).unwrap());
+    let mut d = binary("core.tensor/add@1", DType::F32);
+    d.regions[0].yields[0].1 = se3::Input::Parameter(0);
+    let one = checked(&d).unwrap();
+    d.regions[0].rows.clear();
+    assert_eq!(one, checked(&d).unwrap());
+}
+
+#[test]
+fn a_counted_key_split_has_separate_rights() {
+    use mf_air::v3_types::*;
+    let key = Port {
+        ty: Type::Key("threefry2x32".into(), 1),
+        role: Role::Value,
+        name: None,
+    };
+    let mut r = identity(key.clone());
+    let name = "core.key/rng_split@1";
+    let num = |n: u64| Some(Setting::Number(DType::U64, n.to_le_bytes().to_vec()));
+    r.rows.push(se3::Node {
+        operation: name.into(),
+        inputs: vec![se3::Input::Parameter(0)],
+        results: vec![key.clone(), key],
+        attributes: Attributes {
+            settings: vec![num(2)],
+            instance: None,
+        },
+        ..Default::default()
+    });
+    r.yields[0].1 = se3::Input::Result(0, 1);
+    let mut d = se3::Program { regions: vec![r] };
+    refuse(&d, "NotApproved", "promise");
+    let mut rights = se3::Approvals::default();
+    let m = *se3::meaning(name).unwrap().digest();
+    rights.promises.insert(m);
+    let e = d.encode(&[pin()], &rights).unwrap_err();
+    assert_eq!((e.name, e.reason), ("NotApproved", "key"));
+    rights.keys.insert(m);
+    let bytes = d.encode(&[pin()], &rights).unwrap();
+    assert_eq!(
+        se3::read_program(&bytes, &[pin()]).unwrap_err().name,
+        "NotApproved"
+    );
+    assert_eq!(
+        se3::read_with_approvals(&bytes, &[pin()], &rights)
+            .unwrap()
+            .encode(),
+        bytes
+    );
+    for n in [0, 1, 3, 65537, 1 << 32] {
+        d.regions[0].rows[0].attributes.settings = vec![num(n)];
+        refuse(&d, "PortMismatch", "count")
+    }
+    d.regions[0].rows[0].attributes.settings = vec![num((1 << 32) + 1)];
+    refuse(&d, "SettingInvalid", "type")
+}
+
+#[test]
+fn state_keys_and_literal_resets() {
+    use mf_air::v3_types::*;
+    let make = |t, delay| {
+        let mut r = identity(Port {
+            ty: Type::State(Box::new(t)),
+            role: Role::State {
+                law: StateLaw::Recurrent,
+                delay,
+            },
+            name: None,
+        });
+        r.states.push(StateLink {
+            parameter: 0,
+            yield_index: 0,
+        });
+        r.starts.push(Start::Given);
+        r.resets.push(Reset::Never);
+        se3::Program { regions: vec![r] }
+    };
+    let key = Type::Key("threefry2x32".into(), 1);
+    let mut d = make(key.clone(), 1);
+    checked(&d).unwrap();
+    d.regions[0].resets[0] = Reset::Start;
+    refuse(&d, "StateMisused", "state");
+    refuse(&make(key, 2), "StateMisused", "state");
+    let mut d = make(scalar(DType::U32).ty, 1);
+    d.regions[0].starts[0] = Start::Literal(vec![0; 4]);
+    refuse(&d, "NotCanonical", "spelling");
+    d.regions[0].starts[0] = Start::Literal(vec![1; 3]);
+    refuse(&d, "StateMisused", "state");
+    d.regions[0].starts[0] = Start::Zeros;
+    d.regions[0].resets[0] = Reset::Zeros;
+    refuse(&d, "NotCanonical", "spelling");
+    d.regions[0].resets[0] = Reset::Start;
+    checked(&d).unwrap();
+    d.regions[0].states.clear();
+    refuse(&d, "StateMisused", "state");
+}
+#[test]
+fn constants_bind_all_bits_and_rank_zero_is_one_element() {
+    use mf_air::v3_types::*;
+    let mut d = one_weight();
+    d.regions[0].parameters.clear();
+    let port = scalar(DType::F64);
+    let row = &mut d.regions[0].rows[0];
+    row.operation = "core.tensor/const@1".into();
+    row.inputs.clear();
+    row.results[0] = port.clone();
+    d.regions[0].yields[0].0 = port;
+    let bits = |n: u64| vec![Some(Setting::Literal(n.to_le_bytes().to_vec()))];
+    let mut seen = std::collections::BTreeSet::new();
+    for n in [0, 1 << 63, 0x7ff8000000000001, 0x7ff8000000000002] {
+        d.regions[0].rows[0].attributes.settings = bits(n);
+        let b = checked(&d).unwrap();
+        assert!(seen.insert(*se3::read_program(&b, &[pin()]).unwrap().root()));
+    }
+    for n in [0, 4, 7, 9, 16] {
+        d.regions[0].rows[0].attributes.settings = vec![Some(Setting::Literal(vec![0; n]))];
+        refuse(&d, "SettingInvalid", "type")
+    }
+    d.regions[0].rows[0].attributes.settings = vec![Some(Setting::Common(Common::Zero))];
+    refuse(&d, "SettingInvalid", "type");
+    d.regions[0].rows[0].attributes.settings = vec![Some(Setting::Literal(vec![]))];
+    let port = vector(DType::F64, &[Dim::Literal(0)]);
+    d.regions[0].rows[0].results[0] = port.clone();
+    d.regions[0].yields[0].0 = port;
+    checked(&d).unwrap();
+}
+#[test]
+fn switch_binds_the_literal_and_forces_every_arm() {
+    use mf_air::v3_types::*;
+    let mut d = one_weight();
+    let index = scalar(DType::I32);
+    let value = scalar(DType::F32);
+    let root = &mut d.regions[0];
+    let c = |n: i32| vec![Some(Setting::Literal(n.to_le_bytes().to_vec()))];
+    root.rows[0] = se3::Node {
+        operation: "core.tensor/const@1".into(),
+        attributes: Attributes {
+            settings: c(1),
+            instance: None,
+        },
+        results: vec![index],
+        ..Default::default()
+    };
+    root.rows.push(se3::Node {
+        operation: "core.ctrl/switch@1".into(),
+        inputs: vec![se3::Input::Result(0, 0), se3::Input::Parameter(0)],
+        children: vec![0, 0],
+        results: vec![value.clone()],
+        ..Default::default()
+    });
+    root.yields[0].1 = se3::Input::Result(1, 0);
+    d.regions.insert(0, identity(value));
+    checked(&d).unwrap();
+    for n in [-1, 2, i32::MAX] {
+        d.regions[1].rows[0].attributes.settings = c(n);
+        refuse(&d, "SwitchIndexOutside", "index");
+    }
+    d.regions[1].rows[0].attributes.settings = c(0);
+    checked(&d).unwrap();
+    d.regions[0].parameters[0].role = Role::Input;
+    refuse(&d, "PortMismatch", "role");
+}
+#[test]
+fn nested_calls_and_identical_retries() {
+    use mf_air::v3_types::*;
+    let mut d = se3::Program {
+        regions: vec![identity(scalar(DType::I32))],
+    };
+    for i in 1..=64 {
+        let mut region = identity(scalar(DType::I32));
+        region.rows.push(se3::Node {
+            operation: "core.ctrl/call@1".into(),
+            inputs: vec![se3::Input::Parameter(0)],
+            results: vec![scalar(DType::I32)],
+            children: vec![i - 1],
+            ..Default::default()
+        });
+        region.yields[0].1 = se3::Input::Result(0, 0);
+        d.regions.push(region)
+    }
+    refuse(&d, "LimitExceeded", "nesting");
+    d.regions.pop();
+    let original = checked(&d).unwrap();
+    d.regions[0].parameters[0].name = Some("internal".into());
+    refuse(&d, "PortMismatch", "role");
+    d.regions[0].parameters[0].name = None;
+    assert_eq!(checked(&d).unwrap(), original);
+    assert_eq!(
+        se3::read_program(&original, &[pin()]).unwrap().encode(),
+        original
+    )
+}
+
+#[test]
+fn control_checks_a_zero_trip_body_and_a_missing_slice() {
+    use mf_air::v3_types::*;
+    let body = identity(scalar(DType::I64));
+    let mut root = identity(vector(DType::I64, &[Dim::Literal(0)]));
+    let map = |n: u64| se3::Node {
+        operation: "core.ctrl/map@1".into(),
+        children: vec![0],
+        inputs: vec![se3::Input::Parameter(0)],
+        attributes: Attributes {
+            settings: vec![
+                Some(Setting::Number(DType::U64, n.to_le_bytes().to_vec())),
+                Some(Setting::Number(DType::U8, vec![0])),
+            ],
+            instance: None,
+        },
+        results: vec![vector(DType::I64, &[Dim::Literal(0)])],
+    };
+    root.rows.push(map(1));
+    root.yields[0].1 = se3::Input::Result(0, 0);
+    let mut d = se3::Program {
+        regions: vec![body, root],
+    };
+    checked(&d).unwrap();
+    d.regions[1].rows[0] = map(0);
+    refuse(&d, "SettingInvalid", "type");
+    d.regions[1].rows[0] = map(1);
+    d.regions[0] = identity(scalar(DType::U32));
+    refuse(&d, "ShapeMismatch", "shape");
+    d.regions[1].rows[0].attributes.settings[1] = Some(Setting::Number(DType::U8, vec![1]));
+    refuse(&d, "AxisMissing", "axis")
+}
+#[test]
+fn every_table_refusal_names_the_failed_step() {
+    use mf_air::v3_types::*;
+    let unary = |op: &str, shape: &[i64], settings| {
+        let input = vector(DType::F32, &[Dim::Literal(2), Dim::Literal(3)]);
+        let output = vector(
+            DType::F32,
+            &shape.iter().copied().map(Dim::Literal).collect::<Vec<_>>(),
+        );
+        let mut r = identity(input);
+        r.rows.push(se3::Node {
+            operation: format!("core.tensor/{op}@1"),
+            results: vec![output.clone()],
+            inputs: vec![se3::Input::Parameter(0)],
+            attributes: Attributes {
+                settings,
+                instance: None,
+            },
+            ..Default::default()
+        });
+        r.yields[0] = (output, se3::Input::Result(0, 0));
+        se3::Program { regions: vec![r] }
+    };
+    refuse(&unary("reshape", &[5], vec![]), "ElementCount", "elements");
+    checked(&unary("reshape", &[6], vec![])).unwrap();
+    let permutation = |v: &[u8]| {
+        vec![Some(Setting::Numbers(
+            DType::U8,
+            v.iter().map(|x| vec![*x]).collect(),
+        ))]
+    };
+    refuse(
+        &unary("transpose", &[3, 2], permutation(&[0, 0])),
+        "NotPermutation",
+        "axes",
+    );
+    refuse(
+        &unary("transpose", &[3, 2], permutation(&[0, 2])),
+        "NotPermutation",
+        "axes",
+    );
+    checked(&unary("transpose", &[3, 2], permutation(&[1, 0]))).unwrap();
+    let axes = |v: Vec<u8>| vec![Some(Setting::Axes(v))];
+    refuse(
+        &unary("reduce_max", &[3], axes(vec![0, 0])),
+        "AxisRepeated",
+        "axes",
+    );
+    refuse(
+        &unary("reduce_max", &[3], axes(vec![2])),
+        "AxisMissing",
+        "axis",
+    );
+    refuse(
+        &unary("reduce_max", &[3], axes(vec![0])),
+        "NotApproved",
+        "promise",
+    );
+    refuse(
+        &unary(
+            "broadcast",
+            &[2, 3],
+            vec![Some(Setting::Axes(vec![1])), Some(Setting::Axes(vec![1]))],
+        ),
+        "SettingInvalid",
+        "type",
+    )
+}
+
+#[test]
+fn schema_and_role_order_are_checked_in_each_port() {
+    use mf_air::v3_types::*;
+    let i = Dim::Length(5);
+    let div = Dim::Quotient(Box::new(Dim::Length(0)), 0);
+    let large = Dim::Scale(
+        1 << 32,
+        Box::new(Dim::Scale(1 << 32, Box::new(Dim::Length(0)))),
+    );
+    let open = Dim::Product(Box::new(Dim::Length(0)), Box::new(Dim::Length(1)));
+    let mut p = vector(DType::I32, std::slice::from_ref(&i));
+    if let Type::Tensor(t, _) = &mut p.ty {
+        t.floor = Some(DType::F32)
+    }
+    p.role = Role::Output;
+    let program = |p| {
+        let mut r = identity(p);
+        r.scope.lengths = vec![Length::Open(None); 3];
+        se3::Program { regions: vec![r] }
+    };
+    let mut tuple = p.clone();
+    tuple.ty = Type::Tuple(vec![p.ty.clone()]);
+    refuse(&program(tuple), "Unsupported", "operation");
+    refuse(&program(p.clone()), "PortMismatch", "role");
+    p.role = Role::Value;
+    refuse(&program(p.clone()), "Dangling", "port");
+    if let Type::Tensor(_, a) = &mut p.ty {
+        a[0].dim = div.clone()
+    }
+    refuse(&program(p), "FloorMismatch", "floor");
+    refuse(
+        &program(vector(DType::F32, &[div, large.clone()])),
+        "ShapeMismatch",
+        "shape",
+    );
+    refuse(
+        &program(vector(DType::F32, &[open, large])),
+        "ProductTooLarge",
+        "i64",
+    );
+}
+
+#[test]
+fn a_registered_body_is_not_a_program_with_open_element_types() {
+    use mf_air::v3_types::*;
+    let mut p = scalar(DType::F32);
+    if let Type::Tensor(precision, _) = &mut p.ty {
+        precision.element = Element::Variable(0);
+    }
+    refuse(
+        &se3::Program {
+            regions: vec![identity(p)],
+        },
+        "Unsupported",
+        "open program",
+    );
+}
