@@ -47,3 +47,20 @@ class Records(unittest.TestCase):
             x = exchange(region)
             self.assertEqual(len(x[3]), 44)
             self.assertEqual(digest(encode('exchange', x)).hex(), plain)
+
+
+class Storage(unittest.TestCase):
+    def test_record(self):
+        from storage import Store, chain
+        from records import worked
+        for graph, expected in [
+            (worked(True), '331ad498ebd38ee1c9386b5d92d9361731b75f49fe323e436ff793a55cd4e5ef'),
+            (worked(False), 'd6048577e087be40d4dc7ac762010a8ab109311f55b625b90743108355c0f646'),
+            (chain(300, 7), '6a6b003896f5577490a7fdbe0c34a92c0d61b1f940719a66182bfbe544f89ee2')]:
+            self.assertEqual(Store().region(graph).hex(), expected)
+
+    def test_cuts(self):
+        from storage import cuts
+        self.assertEqual(cuts([1]*15 + [16, 0, 16] + [1]*239), [17, 257])
+        self.assertEqual(cuts([1]*15 + [16] + [1]*238 + [16, 1, 1]), [255, 257])
+        self.assertEqual(cuts([0]*35), [16, 32, 35])
