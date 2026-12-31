@@ -80,6 +80,21 @@ fn replaced_objects() {
 }
 
 #[test]
+fn empty_tree_consumes_one_byte_even_with_the_high_bit_set() {
+    let (mut a, r) = chain(16, 0);
+    let root = a.pack(&r, Summary::default()).unwrap();
+    let mut bytes = a.objects[&root].1.clone();
+    // The summary ID immediately follows the empty gap tree.
+    let at = bytes.len() - 33;
+    assert_eq!(bytes[at], 0);
+    for marker in [1, 127, 128, 255] {
+        bytes[at] = marker;
+        let bad = a.put(ObjectType::AIR_REGION, bytes.clone()).unwrap();
+        assert_eq!(read(&a, bad), TREE, "marker {marker}");
+    }
+}
+
+#[test]
 fn two_faults_in_walk_order() {
     let (mut a, r) = chain(16, 0);
     let root = a.pack(&r, Summary::default()).unwrap();
