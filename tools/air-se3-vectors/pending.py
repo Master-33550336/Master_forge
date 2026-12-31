@@ -2,6 +2,7 @@
 from functools import cache
 import tomllib
 
+from fixture_index import index_cases
 from schema_data import AIR, STORE
 
 # Primary section for counting. Include the applicable ordering rule as well.
@@ -94,8 +95,7 @@ def section(row,expected):
 
 
 def separate(files,seed):
-    rows = {r['id']:r for r in files['refusals']}
-    assert len(rows)==len(files['refusals'])
+    rows = index_cases(files['refusals'])
     storage = {r['id'] for r in rows.values() if 'also' in r and 'objects' in r}
     storage.update(c for k in list(storage) for c in rows[k]['controls'])
     kept = []

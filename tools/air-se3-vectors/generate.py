@@ -475,7 +475,7 @@ def lines(rows):
                     for row in rows)
 
 
-def build():
+def build_outputs():
     from audit_doubles import audit
     from pending import separate
     from layout import layouts
@@ -498,13 +498,21 @@ def build():
     scenarios(files,objects)
     files['objects'] = [dict(id=h,kind=k,hex=b) for h,(k,b) in sorted(objects.items())]
     separate(files,SEED)
-    audit(files)
     pairs(files,gs)
     semantic_pairs(files,gs)
     run = generated(files)
+    # Replay the exact JSON Lines bytes used for both the manifest and disk.
+    outputs = {name+'.jsonl':lines(rows) for name,rows in files.items()}
+    audit({name:[json.loads(line) for line in outputs[name+'.jsonl'].splitlines()]
+           for name in ('refusals','J-pending')})
     manifest = dict(language=SCHEMA,storage=hexed(freeze(STORE)),generated=run,
-        files={name+'.jsonl':dict(count=len(rows),sha256=sha256(lines(rows)).hexdigest())
+        files={name+'.jsonl':dict(count=len(rows),sha256=sha256(outputs[name+'.jsonl']).hexdigest())
                for name,rows in sorted(files.items())})
+    return files,manifest,outputs
+
+
+def build():
+    files,manifest,_ = build_outputs()
     return files,manifest
 
 
@@ -514,8 +522,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         raise SystemExit('Run without -O to check both encodings.')
-    files, manifest = build()
-    outputs = {name+'.jsonl':lines(rows) for name,rows in files.items()}
+    _,manifest,outputs = build_outputs()
     outputs['manifest.json'] = (json.dumps(manifest,indent=2,sort_keys=True)+'\n').encode()
     for name,data in outputs.items():
         dest = OUT/name

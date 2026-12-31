@@ -58,15 +58,17 @@ short answer separates these two parts.
 
 ## Refusal replay
 
-Of the 180 refusal rows, 36 have two faults. Run each ID in `controls` on
-its own, then run the double. A control must have one fault. The double
+Of the 180 refusal rows, 36 have two faults. Each double gives `controls`
+as a list of two distinct string IDs in fault order. Run each ID on its
+own, then run the double. A control must have one fault. The double
 must have both in order, with the first answer and then `also`. Check
 the failing fields too, even when the two answers have the same name.
 For example, an invalid role and a forbidden name can give the same error.
 
-The generator runs `audit_doubles.py`'s replay before writing. It selects
-answers directly from the frozen TOML tables, independently of the generator's
-condition lookup. It checks every double, its controls and every staged row.
+Before writing, the generator runs the replay in `audit_doubles.py` on the
+serialized JSON Lines. The replay selects answers directly from the frozen
+TOML tables, independently of the generator's condition lookup. It checks
+every double, its controls and every staged row.
 It reconstructs the supported exchange and State records with the second
 writer. Other plain singles are inputs for reader tests, outside this replay.
 

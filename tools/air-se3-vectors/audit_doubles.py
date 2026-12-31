@@ -8,6 +8,7 @@ from struct import error as StructError
 from typing import NamedTuple
 
 from audit_air import exchange_trace, state_region
+from fixture_index import case_id, check_case, index_cases
 from supported import locations
 from verify import R, split, tag
 from schema_data import SPEC, digest
@@ -109,6 +110,7 @@ def layout_checks(row):
 
 def trace(row):
     # No fallback for pending records, partial stages or unsupported headers.
+    check_case(row)
     stage = row.get('stage')
     meta = {'id','name','reason','schema'}
     if row['schema']=='air':
@@ -156,9 +158,8 @@ def validate(row):
 def audit(files):
     if not __debug__:
         raise RuntimeError("Run the fixture validator without -O")
-    rows = {r['id']:r for r in files['refusals']}
-    assert len(rows)==len(files['refusals'])
-    pending = {r['id'] for r in files.get('J-pending',[])}
+    rows = index_cases(files['refusals'])
+    pending = {case_id(r) for r in files.get('J-pending',[])}
     if pending.intersection(rows):
         raise ValueError('A pending case cannot count as evidence')
     controls = {c for row in rows.values() for c in row.get('controls',[])}
@@ -174,7 +175,6 @@ def audit(files):
     for row in rows.values():
         try:
             if 'also' not in row:
-                assert 'controls' not in row
                 if row['id'] not in controls:
                     # Only ordinary byte and object singles lie outside this replay.
                     plain = ('type' in row and 'hex' in row) or 'objects' in row

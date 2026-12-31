@@ -907,3 +907,56 @@ else:
             r['input']['slices'][0] = r['input']['operands'][start] = [2**62,2]
             with self.assertRaises(ValueError):
                 validate(r)
+
+    def test_control_ids_before_lookup(self):
+        import json
+        from audit_doubles import audit,validate
+        from generate import lines,SEED
+        from pending import separate
+        cases = {r['id']:r for r in self.all_cases}
+        for key in ('writer-spelling-before-duplicate','layout-record-size',
+                    'precedence-scope-0','summary-before-root'):
+            row = cases[key]
+            a,b = row['controls']
+            singles = [cases[a],cases[b]]
+            data = lines([*singles,row])
+            decoded = list(map(json.loads,data.splitlines()))
+            self.assertEqual(decoded[-1]['controls'],[a,b])
+            if row in self.files['refusals']:
+                self.assertEqual(audit(dict(refusals=decoded)),1)
+            for bad in ({a:0,b:0},(a,b),[a,a],[a],[a,b,b],[a,3],[a,[]],None):
+                with self.subTest(key=key,bad=bad):
+                    changed = row|dict(controls=bad)
+                    with self.assertRaisesRegex(ValueError,'controls'):
+                        separate({'refusals':[*singles,changed],'J-pending':[]},SEED)
+                    if row in self.files['refusals']:
+                        with self.assertRaisesRegex(ValueError,'controls'):
+                            audit(dict(refusals=[*singles,changed]))
+                        with self.assertRaisesRegex(ValueError,'controls'):
+                            validate(changed)
+
+    def test_replay_reference_types(self):
+        from audit_doubles import audit
+        rows = {r['id']:r for r in self.files['refusals']}
+        double = rows['writer-spelling-before-duplicate']
+        a,b = [rows[key] for key in double['controls']]
+        for change in (dict(phase=2.0),dict(id=13),dict(id=[]),dict(controls=[])):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                audit(dict(refusals=[a,b,double|change]))
+        for change in (dict(phase=2.0),dict(controls=[]),dict(id=b['id'])):
+            with self.subTest(single=change),self.assertRaises(ValueError):
+                audit(dict(refusals=[a|change,b,double]))
+        with self.assertRaises(ValueError):
+            audit({'refusals':[a,b,double],'J-pending':[dict(id=[])]})
+
+    def test_generator_checks_serialized_controls(self):
+        import generate
+        from unittest.mock import patch
+        original = generate.lines
+        def swapped(rows):
+            data = original(rows)
+            return data.replace(b'["writer-spelling","writer-duplicate"]',
+                                b'["writer-duplicate","writer-spelling"]')
+        with patch.object(generate,'lines',swapped):
+            with self.assertRaisesRegex(ValueError,'writer-spelling-before-duplicate'):
+                generate.build()
