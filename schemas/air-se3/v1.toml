@@ -918,7 +918,7 @@ when = "Element variables, unit classes or lengths do not follow the order of fi
 phase = 4
 name = "DefinitionInvalid"
 reason = "rule"
-when = "A table is not typed, not complete or reads a slot that does not exist."
+when = "A table is untyped or incomplete, has a reference to a slot that does not exist, or a view that may read outside its operand."
 [[refusal]]
 phase = 4
 name = "DefinitionInvalid"
@@ -967,6 +967,37 @@ phase = 4
 name = "NotCanonical"
 reason = "spelling"
 when = "In a signature a conditioned constraint without a premise where equal can stand."
+
+[[refusal]]
+phase = 4
+name = "Unsupported"
+reason = "operation"
+when = "A type that may not stand at a signature port."
+[[refusal]]
+phase = 4
+name = "PortMismatch"
+reason = "role"
+when = "A signature port has a role other than value or has a name."
+[[refusal]]
+phase = 4
+name = "Dangling"
+reason = "port"
+when = "A length number in a signature does not exist."
+[[refusal]]
+phase = 4
+name = "UnitMismatch"
+reason = "unit"
+when = "A signature port has a unit where none is allowed."
+[[refusal]]
+phase = 4
+name = "FloorMismatch"
+reason = "floor"
+when = "A signature port has a floor where none is allowed or a floor that is not a float format."
+[[refusal]]
+phase = 4
+name = "PortMismatch"
+reason = "count"
+when = "A result count in a definition is zero, exceeds the limit or disagrees with the rule."
 [[refusal]]
 phase = 5
 name = "Unsupported"
