@@ -283,6 +283,13 @@ fn every_changed_exchange_byte_is_seen() {
 }
 #[test]
 fn bounds_before_allocation() {
+    // There is room for only one length word. Check that before the
+    // declared arity of the tuple or the width of its first field.
+    let short = [n(2), n(0)].concat();
+    for name in ["list(u64, axes)", "port"] {
+        let err = Value::read(name, &short).unwrap_err();
+        assert_eq!((err.name, err.reason), ("Malformed", "short"));
+    }
     for (name, depth, base, tag) in [
         ("type", 64, s(1, &[b"threefry2x32", &1u32.to_le_bytes()]), 6),
         ("expr", 64, s(0, &[&n(1)]), 24),
