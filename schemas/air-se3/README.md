@@ -724,22 +724,91 @@ A fault is part of the meaning. A stop by a budget, a missing device, a broken c
 
 Check all three limits before expanding a rule at one use. At the first excess refuse with `LimitExceeded`, reason `count or length` (phase 2). Stop without a claim. This refusal is not a fault and gives no value. Check before adding or multiplying counts so that overflow cannot make a count pass.
 
-Start fresh for each use. Count the signature repeat and the emit count once each when present, then the ordered rule through its last invocation, then the separate reduction expression if present. Stop at the first decided failure. Follow section 5.7 for open values. Count only reached parts, left to right. For an undecided choice with a symbolic condition count both arms in order. Count an invocation once, leaving out the work inside the body. Decoding, matching the signature, proving a definition at registration, the surrounding graph and tensor data are outside the count.
+The counters start at zero for one use of a `match`, `elementwise` or `table` rule. Count the initial values first. Check the signature repeat and the emit count once each when present, then the rule in order through its last invocation, then a separate reduction if present. Stop at the first decided failure. Decoding, matching the signature, registration proofs, the surrounding graph, tensor data and work inside an invoked body are outside this count. A primitive or an external worker has no expansion by these rules.
 
-**Visits.** Count one for each entry into an expression, including a leaf, each table instruction, each result compared by `gives`, each argument in each round, each invocation and the reduction marker. For `match` and `elementwise` count one visit to the form and one invocation. Count repeated children every time, even if an implementation shares them. In `each` and `keep` visit the body anew for each entry.
+Each row gives the visits for that form alone, the **extra** operations beyond one operation per visit, and the live bytes it adds. Add the costs of the reached children separately, left to right, every time, even for shared expressions. A skipped part costs nothing. Take the greatest simultaneous byte total. Implementation storage, pointers, alignment and further headers do not count.
 
-**Operations.** Count one per visit. Add the following charges. Other scalar work is included in the visit.
+**Values.** Write `B(x)` for the bytes of x. A scalar number, Boolean, reference to an open expression or marker for a part with no value costs 8. A constructed digit costs 16 for the pair, even when a component is open. A materialized list costs 8 for its length plus the sum of `B(item)` for **each** immediate item, recursively. This also applies to a read. A list can contain both open references and materialized lists. Size each item separately. Write `N(x)` for the number of immediate entries in a materialized list, zero for any other value, including an open list represented by a reference. Known lists count all their entries even when some entries are open.
 
-- One per immediate item of a list read by `shape`, `declared`, `setting` or `local`, produced by `list` or `range`, or consumed by `each`, `keep`, `product` or `permutation`.
-- For `stride` count each item of the whole source for the product check and each item after the index again. For `find` count items through the first hit or undecided comparison inclusive, else the whole list.
-- For list equality, each comparison by `gives` and each unordered pair of operand and result shapes in `elementwise`, count each pair of entries when the lengths agree and zero entries otherwise. For `elementwise` also count every axis of every operand and result for flattening.
-- For each view count each source axis, each group and each digit once.
+Keep one shape list for every operand and every declared result, including repeated ports, and one value for each setting slot throughout. Use the empty shape for a Key or other port without axes. Fill defaults first. A present optional setting costs its value alone.
 
-**Live bytes.** Take the largest sum held at once. Charge eight bytes for each scalar, Boolean, reference to an open value, expression frame and list length. A digit takes sixteen bytes. A list owns its items recursively, even on a read. Count no host overhead or further headers.
+| Initial value | Visits | Extra operations | Live bytes | What is held |
+|---|---:|---:|---|---|
+| port shape | 0 | 0 | 8 + 8 per axis | rank and lengths |
+| absent optional `none` | 0 | 0 | 8 | absence marker |
+| setting `number` | 0 | 0 | 8 | number or Boolean |
+| setting `numbers` | 0 | 0 | 8 + 8 per item | list |
+| setting `axes` | 0 | 0 | 8 + 8 per item | list |
+| setting `length` | 0 | 0 | 8 | length or reference |
+| setting `literal` | 0 | 0 | 8 | handle only, regardless of the payload |
+| setting `common` | 0 | 0 | 8 | handle only |
 
-- Keep every operand shape, declared result shape and setting throughout. Count one shape per port, an empty list for each Key.
-- Keep an expression frame and all direct child results until the parent result is built, then replace them by that result. A loop entry holds one word while its body runs.
-- Release the repeat count after checking it. Keep the emit count, each `let` value and the opened shape `[2]` to the end of the table. Release `need` and `gives` values after checking. Keep the round index when counted and all arguments through the invocation, then release them. Reduction starts again with just the original shapes and settings.
+**Expressions.** Charge the visit and an 8-byte frame on entry. Keep the frame and the results of all direct children reached so far, including every loop body result. Charge the extra operations and the result bytes in the table when the expression returns, while the frame and those children are still live. Then replace them by the result alone. A failure that unwinds a frame keeps its visits and completed child charges but adds no result or return charges for that frame. Section 5.7 governs symbolic values. When the result is an open reference or a marker for no value, charge 8 for that result.
+
+For `pairs(a,b)` count the immediate pairs of two materialized lists of equal length, zero otherwise. Count the whole outer length even on an early difference. This operation charge never descends into nested items or digit components. Equality itself still compares the values under section 5.7.
+
+For a loop over a materialized list, evaluate the body once per entry, including zero times for an empty list. For a list with unknown length, evaluate the body once with a symbolic entry and charge zero input items. A source with no value has no body visit. Hold 8 bytes for the entry only while evaluating its body, whatever the item type. A read of that entry is a separate `local`. A symbolic loop result costs one reference. For `keep` this includes a filter with undecided membership.
+
+| Expression | Visits | Extra operations | Result bytes | Children reached |
+|---|---:|---|---|---|
+| expr `int` | 1 | 0 | 8 | none |
+| expr `local` | 1 | N(result) | B(result) | none |
+| expr `setting` | 1 | N(result) | B(result) | none |
+| expr `declared` | 1 | N(result) | B(result) | none |
+| expr `shape` | 1 | N(result) | B(result) | none |
+| expr `list` | 1 | N(result) | B(result) | all items in order |
+| expr `range` | 1 | N(result) | B(result) | end |
+| expr `each` | 1 | N(source) | B(result) | source, then body by the loop rule |
+| expr `keep` | 1 | N(source) | B(result) | source, then test by the loop rule |
+| expr `at` | 1 | 0 | B(result) | list, index |
+| expr `count` | 1 | 0 | 8 | list |
+| expr `product` | 1 | N(list) | 8 | list |
+| expr `stride` | 1 | N(list) plus the number strictly after the index when both list and index are known | 8 | list, index |
+| expr `find` | 1 | immediate entries through the first equal or undecided comparison inclusive, else N(list) | 8 | list, value |
+| expr `permutation` | 1 | N(list) | 8 | list |
+| expr `add` | 1 | 0 | 8 | left, right |
+| expr `sub` | 1 | 0 | 8 | left, right |
+| expr `mul` | 1 | 0 | 8 | left, right |
+| expr `mod` | 1 | 0 | 8 | left, right |
+| expr `power` | 1 | 0 | 8 | base, exponent |
+| expr `equal` | 1 | pairs(left,right) | 8 | left, right |
+| expr `less` | 1 | 0 | 8 | left, right |
+| expr `and` | 1 | 0 | 8 | left, then right unless left is false |
+| expr `or` | 1 | 0 | 8 | left, then right unless left is true |
+| expr `not` | 1 | 0 | 8 | condition |
+| expr `choose` | 1 | 0 | B(result) | test, then the chosen arm if decided, both arms in order for a symbolic test, neither for a test with no value |
+| expr `bits` | 1 | 0 | 8 | field, start, count |
+| expr `digit` | 1 | 0 | 16 | extent, step |
+
+**Rule and instructions.** These rows have no expression frame of their own. Retaining an expression result does not make a further copy. A count expression has its own expression charges. A missing count costs nothing. Only a counted emit has a round index.
+
+| Form | Visits | Extra operations | Live bytes | Order and lifetime |
+|---|---:|---|---|---|
+| signature `repeat` | 0 | 0 | 0 | check and release the count result |
+| emit count | 0 | 0 | 0 | check and keep the count result to table end |
+| rule `match` | 1 | 0 | 0 | invoke once |
+| rule `elementwise` | 1 | pairs for each unordered pair among all operand and result shapes, then one per axis of each shape for flattening | 0 | in port order compare each shape to later shapes in order, then invoke once |
+| rule `table` | 0 | 0 | 0 | instructions in order |
+| instruction `let` | 1 | 0 | 0 | evaluate and retain the result to table end |
+| instruction `need` | 1 | 0 | 0 | evaluate and release the test after checking it |
+| instruction `gives` | 1 | 0 | 0 | evaluate once, retain through all result comparisons, then release |
+| result comparison | 1 per result | pairs(given,declared result) | 0 | compare in result order |
+| instruction `open` | 1 | 0 | 16 | retain the new shape `[2]` to table end |
+| instruction `emit` | 1 | 0 | 8 per active counted round | one round when uncounted, else one per result, in order |
+| argument `view` | 1 per round | for a materialized group list, one per source axis plus N(groups) plus the sum of N(group) over its groups, else zero | 0 | evaluate groups and retain through invocation |
+| argument `scalar` | 1 per round | 0 | 0 | evaluate, check conversion and retain through invocation |
+| invocation | 1 per round | 0 | 0 | after all arguments in order, then release arguments and round index |
+| numerics `elementwise` | 0 | 0 | 0 | no expression |
+| numerics `reduction` | 1 | 0 | 0 | evaluate the length once with just the original shapes and settings, then release |
+| numerics `recurrence` | 0 | 0 | 0 | no expression |
+| numerics `softmax_like` | 0 | 0 | 0 | no expression |
+| numerics `opaque` | 0 | 0 | 0 | no expression |
+
+**Counting examples.** These isolate the counters without registering a definition or running a body.
+
+- No operands or settings, one result of shape `[1]`. Bind `each(range(int(128)), range(int(128)))` by `let`, then bind `each(range(int(256)), equal(local(0), local(0)))` by another `let`. End with `gives declared` and `emit none []`. Each equality adds 128 immediate pairs. The totals are 116495 operations, 1037 visits and 400456 peak live bytes.
+- For `match` with 510 operands of 256 unit axes each, one result of shape `[1]` and no settings, the initial shapes take `8 × (510 × 257 + 2)` = 1048576 bytes. The use takes two visits and two operations. Adding one absent optional setting, one literal handle or one common handle brings the initial size to 1048584 bytes. Each case stops before the first visit.
+- For the expression alone with no ports and one open length setting, `each(range(mod(setting(0), int(2))), local(0))` evaluates its body once. The totals are 6 visits, 6 operations and 56 peak live bytes.
 
 These examples test one counter at a time. The counters have no field in the record. The byte comparison includes one byte over even though whole values use multiples of eight.
 
