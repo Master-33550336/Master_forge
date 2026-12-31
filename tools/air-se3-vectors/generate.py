@@ -201,13 +201,25 @@ def limits(files):
             files['elements'].append(dict(element=typ, bits=word,
                 **value('setting',['number',[[typ],data]]),
                 longer=raw('setting',['number',[[typ],data+'00']]).hex(),answer=R.setting))
+    # §13.4. Each site checks the numeric boundary independently.
+    rule_checks = {
+        'rule_items':[('encoded',R.count_limit),('definition',R.definition_limit),
+                      ('row step 5',R.rule_limit),('row step 11',R.rule_limit)],
+        'rule_operations':[('row step 11',R.rule_limit)],
+        'rule_visits':[('row step 11',R.rule_limit)],
+        'rule_live_bytes':[('row step 11',R.rule_limit)],
+    }
     for schema, spec in [('air',SPEC),('storage',STORAGE)]:
         for name, cap in spec['limit'].items():
             for i in [cap-1,cap,cap+1]:
                 ok = i>=cap if name=='minimum_delay' else i<=cap
                 assert n(i)==varint(i) and raw('u64',i)==u64(i)
-                files['limits'].append(dict(schema=schema, limit=name, value=i,
-                    hex=(n(i) if schema=='storage' else u64(i)).hex(), within_limit=ok))
+                row = dict(schema=schema, limit=name, value=i,
+                           hex=(n(i) if schema=='storage' else u64(i)).hex(), within_limit=ok)
+                if schema=='air' and not ok and name in rule_checks:
+                    row['refusals'] = [dict(site=site,phase=r.phase,name=r.name,reason=r.reason)
+                                       for site,r in rule_checks[name]]
+                files['limits'].append(row)
     storage_counts(files)
     depths(files)
     for data,answer in [('ff'*9+'02',R.number),('ff'*10+'00',R.number),('80',R.object_short)]:

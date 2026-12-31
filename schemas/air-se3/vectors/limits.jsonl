@@ -63,7 +63,16 @@
 {"hex":"0101000000000000","limit":"instructions","schema":"air","value":257,"within_limit":false}
 {"hex":"ff00000000000000","limit":"rule_items","schema":"air","value":255,"within_limit":true}
 {"hex":"0001000000000000","limit":"rule_items","schema":"air","value":256,"within_limit":true}
-{"hex":"0101000000000000","limit":"rule_items","schema":"air","value":257,"within_limit":false}
+{"hex":"0101000000000000","limit":"rule_items","refusals":[{"name":"LimitExceeded","phase":2,"reason":"count or length","site":"encoded"},{"name":"LimitExceeded","phase":4,"reason":"count or length","site":"definition"},{"name":"LimitExceeded","phase":5,"reason":"count or length","site":"row step 5"},{"name":"LimitExceeded","phase":5,"reason":"count or length","site":"row step 11"}],"schema":"air","value":257,"within_limit":false}
+{"hex":"ffff3f0000000000","limit":"rule_operations","schema":"air","value":4194303,"within_limit":true}
+{"hex":"0000400000000000","limit":"rule_operations","schema":"air","value":4194304,"within_limit":true}
+{"hex":"0100400000000000","limit":"rule_operations","refusals":[{"name":"LimitExceeded","phase":5,"reason":"count or length","site":"row step 11"}],"schema":"air","value":4194305,"within_limit":false}
+{"hex":"ffff1f0000000000","limit":"rule_visits","schema":"air","value":2097151,"within_limit":true}
+{"hex":"0000200000000000","limit":"rule_visits","schema":"air","value":2097152,"within_limit":true}
+{"hex":"0100200000000000","limit":"rule_visits","refusals":[{"name":"LimitExceeded","phase":5,"reason":"count or length","site":"row step 11"}],"schema":"air","value":2097153,"within_limit":false}
+{"hex":"ffff0f0000000000","limit":"rule_live_bytes","schema":"air","value":1048575,"within_limit":true}
+{"hex":"0000100000000000","limit":"rule_live_bytes","schema":"air","value":1048576,"within_limit":true}
+{"hex":"0100100000000000","limit":"rule_live_bytes","refusals":[{"name":"LimitExceeded","phase":5,"reason":"count or length","site":"row step 11"}],"schema":"air","value":1048577,"within_limit":false}
 {"hex":"0f00000000000000","limit":"faults","schema":"air","value":15,"within_limit":true}
 {"hex":"1000000000000000","limit":"faults","schema":"air","value":16,"within_limit":true}
 {"hex":"1100000000000000","limit":"faults","schema":"air","value":17,"within_limit":false}

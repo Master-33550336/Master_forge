@@ -122,6 +122,14 @@ of results at a use.
 A storage reader can reach a language refusal during reconstruction. Its `schema`
 identifies the expected answer. For scenarios, `phases` gives the phase per answer field.
 
+For rule limits, each entry in `refusals` on a limit row is a separate
+check of the same number at the given site. For `rule_items`, distinguish
+an encoded count from a generated list or shape. Row step 5 covers lists
+made to determine arity. Step 11 covers the rule and any reduction.
+The three expansion counters apply at step 11 after constraints. Their
+`hex` values are isolated u64 test inputs. No counter is stored in a record.
+Test the byte limit even one byte over, as in section 13.4.
+
 Storage counts test the named upper bound alone. The parameter head and the sum
 across leaves use the port limit. Parameter leaves use the row cut limit. A dictionary
 can have no more entries than uses, including all result ports on a page. The size

@@ -7,7 +7,7 @@ from verify import pack
 
 class Bytes(unittest.TestCase):
     def test_freeze(self):
-        self.assertEqual(freeze(AIR).hex(), '32e475604103d0810688b0b5e6676d12b42a76704a6a49bc64176761d2a55882')
+        self.assertEqual(freeze(AIR).hex(), '06eaccd91df51368d686d7b8237f98bf9043cffff1c01d31e36f05699d826c3e')
         self.assertEqual(freeze(STORE).hex(), 'e7e9615cc339f0fb2b9b5b5cc27498fddd6e4e30234b5f1b1e11ca221760989b')
         self.assertEqual(digest(b'').hex(), 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262')
 
@@ -35,12 +35,12 @@ class Records(unittest.TestCase):
     def test_worked(self):
         from records import worked, exchange
         for first, ordered, view, plain in [
-            (True, 'e85946b1fe58f44b885115b69a6ed73a45a5da75a8b924ed826787ee2c406e5d',
-             '9c6b2236ffc345d4d3f4de35909221b5e407a989c1c3f9bcc74e5be5cda16e76',
-             '45d62ae29d730911d4d92c36477e3a645b970ecfad4a9bd57ef1b4cd00d52958'),
-            (False, '36063f1e17cf09359cd293c9ab972a8b69bc204f07b228f8d8cee048d0cd89ab',
-             '49ef7ef05571376211b5a67ffa0cd8ccc9ba83fdb1f5d36ba80dc5b0b10ff835',
-             '56f039e89dc5ea14b34d5c08313c8e715540b1df2d25a0f18b8f5cd304d369c4')]:
+            (True, '64518afe0d339abb01576d57ad9a937cb29afb965ccdde33cc90d7b00d7b9cdb',
+             '767042f66e3e3f0d97e2ee29881809f60ee3eb07f73866346a77abbc38e7f0ae',
+             '33ebd14197a92587a9e213347d4098712f28b05d2f96eb43d837b2560d2cf0b8'),
+            (False, 'bb833d2709de658d611174438117d6cf711993e4a5328558db44e6ab7a6ca9a4',
+             '749724ae391da2df13f7a3937663531b176d1d63ed019e3db1956f504c77497f',
+             'f8aacf8b1cc7ac6096753845651b19620b24e770189c5e76f305a0ef829d86f2')]:
             region = worked(first)
             self.assertEqual(region.root, '0x' + ordered)
             self.assertEqual(region.view, '0x' + view)
@@ -54,9 +54,9 @@ class Storage(unittest.TestCase):
         from storage import Store, chain
         from records import worked
         for graph, expected in [
-            (worked(True), 'b23c825c1322c74a32971473b4058e69c9ee3a6f826199737c5ec472ec0d52ca'),
-            (worked(False), '317ad8400e01e405ce6637a879910c1962f4b354d0057b2b1ae4a8cfea25c5f1'),
-            (chain(300, 7), '59fde7ac93517f9d2ffcbd1fc04aaf8570a41773388d98219a153e7a8b6cc437')]:
+            (worked(True), '720dce40fee734bf21db5b4b11dcc28061ae77425faeb454b383032b47ec57ae'),
+            (worked(False), '6ab94d12d150db904b09ee3d7583186937a93694f2233dc99dd941435ad56f08'),
+            (chain(300, 7), 'fe9b8f5bf03d6656033262b9154031e877761b416c805dabc8195c411f18f76c')]:
             self.assertEqual(Store().region(graph).hex(), expected)
 
     def test_cuts(self):
@@ -99,12 +99,36 @@ class Corpus(unittest.TestCase):
             refused = {(v['name'],v['reason'],v.get('phase')) for v in source['refusal']}
             got = {(v['name'],v['reason'],v.get('phase')) for v in self.all_cases
                    if v['schema']==schema and 'also' not in v}
-            self.assertTrue(refused <= got, refused - got)
+            # The generated-value limits have no field on the wire (§13.4).
+            guards = {(check['name'],check['reason'],check['phase'])
+                      for r in files['limits'] if r['schema']==schema
+                      for check in r.get('refusals',[])}
+            self.assertEqual(refused-got, {('LimitExceeded','count or length',p)
+                                          for p in (4,5)} if schema=='air' else set())
+            self.assertEqual(refused,got|guards)
             kept = {(v['name'],v['reason'],v.get('phase')) for v in files['refusals']
                     if v['schema']==schema and 'also' not in v}
             self.assertEqual(len(kept),63 if schema=='air' else 13)
         self.assertGreaterEqual(manifest['generated']['count'], 10000)
         self.assertEqual(len(files['generated']), 100)
+
+    def test_rule_limits(self):
+        # §13.4, including the one-byte excess even though slots cost eight.
+        limits = {(r['limit'],r['value']):r for r in self.files['limits'] if r['schema']=='air'}
+        for name,cap in [('rule_items',256),('rule_operations',4194304),
+                         ('rule_visits',2097152),('rule_live_bytes',1048576)]:
+            for value in (cap-1,cap,cap+1):
+                row = limits[name,value]
+                self.assertEqual(bytes.fromhex(row['hex']),pack('u64',value))
+                self.assertEqual(row['within_limit'],value<=cap)
+                if value<=cap:
+                    self.assertNotIn('refusals',row)
+                    continue
+                sites = [('encoded',2),('definition',4),('row step 5',5),('row step 11',5)]
+                if name!='rule_items':
+                    sites = [('row step 11',5)]
+                self.assertEqual(row['refusals'],[dict(site=site,phase=phase,
+                    name='LimitExceeded',reason='count or length') for site,phase in sites])
 
     def test_weights(self):
         from weights import weights
@@ -193,6 +217,13 @@ class Corpus(unittest.TestCase):
             key = json.dumps(inputs,sort_keys=True)
             answer = (row.get('phase'),row['name'],row['reason'])
             self.assertEqual(seen.setdefault(key,answer),answer,row['id'])
+
+    def test_chain_cuts(self):
+        # Storage §8 includes the operation ID in the row window.
+        # These neighbouring chains straddle the shared-row threshold.
+        graphs = {g['id']:g for g in self.files['graphs']}
+        for fan,ends in [(6,[24,280,300]),(7,[256,300]),(8,[256,300])]:
+            self.assertEqual(graphs[f'chain-300-{fan}']['ends']['air-rows'],ends)
 
     def test_leaf_ends(self):
         from verify import split_object
