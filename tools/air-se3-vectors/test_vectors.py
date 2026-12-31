@@ -67,10 +67,14 @@ class Storage(unittest.TestCase):
 
 
 class Corpus(unittest.TestCase):
-    def test_coverage(self):
+    @classmethod
+    def setUpClass(cls):
         from generate import build
+        cls.files,cls.manifest = build()
+
+    def test_coverage(self):
         from wire import SPEC, STORAGE
-        files, manifest = build()
+        files, manifest = self.files, self.manifest
         for schema, source in [('air',SPEC),('storage',STORAGE)]:
             refused = {(v['name'],v['reason'],v.get('phase')) for v in source['refusal']}
             got = {(v['name'],v['reason'],v.get('phase')) for v in files['refusals']
@@ -107,3 +111,52 @@ class Corpus(unittest.TestCase):
             path.unlink()
             with self.assertRaises(ValueError):
                 check(dest)
+
+    def test_table_meanings(self):
+        from weights import table_op
+        from records import REGISTERED
+        for name in ('reshape','transpose','reduce_max'):
+            self.assertEqual(table_op(name).m, REGISTERED[f'core.tensor/{name}@1'])
+
+    def test_storage_fields(self):
+        from wire import STORAGE
+        files = self.files
+        got = {case['kind'] for case in files['stored-fields']}
+        self.assertEqual(got,set(STORAGE['object']['types']))
+        for case in files['stored-fields']:
+            parts = case['parts']
+            self.assertEqual(''.join(parts),case['hex'])
+            for changed in case['mutations'].values():
+                self.assertNotEqual(case['hex'],changed)
+
+    def test_pairs_and_reachability(self):
+        from records import exchange
+        from generate import graphs
+        files = self.files
+        cases = {v['id'] for v in files['pairs']}
+        self.assertTrue({'signed-zero','NaN-payload','source-selector','threshold-equality',
+                         'fault-order','second-child','fresh-range','role-floor','untied-slot',
+                         'formal-input-index','mandatory-failing-occurrence','state-reset'} <= cases)
+        self.assertEqual(len({v['digest'] for v in files['roles']}),9)
+        self.assertEqual(len({v['family'] for v in files['scenarios'] if v['family'].startswith('G2-')}),12)
+        g = dict(graphs())['sdk-weight-unread-parameter']
+        keys = {entry[1] for entry in exchange(g)[3]}
+        self.assertNotIn(g.params[2].ref[1],keys)
+        self.assertIn(g.params[1].ref[1],keys)
+
+    def test_refusal_stages(self):
+        from verify import table_check
+        for item in self.files['graphs']+self.files['bodies']:
+            if 'exchange' in item:
+                self.assertEqual(table_check(bytes.fromhex(item['exchange'])),None,item['id'])
+        for item in self.files['refusals']:
+            if item.get('type')=='exchange':
+                expected = item['name']+'/'+item['reason'] if item['phase']<=3 else None
+                self.assertEqual(table_check(bytes.fromhex(item['hex'])),expected,item['id'])
+
+    def test_fixture_ids(self):
+        for name,records in self.files.items():
+            ids = [row['id'] for row in records if 'id' in row]
+            self.assertEqual(len(set(ids)),len(ids),name)
+        self.assertEqual({row['refused_use'] for row in self.files['refusals'] if 'refused_use' in row},
+                         {'map_without_slices','condition_unit'})

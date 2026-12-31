@@ -6,10 +6,10 @@ from itertools import permutations
 import json
 from random import Random
 
-from records import (DTYPES, KEY, LOG, ORDER, REGISTERED, SCHEMA, Region, builtin,
-                     exchange, identity, length, number, port, same, tensor, worked)
-from storage import Store, add, chain, cuts, many, t
-from verify import pack, varint
+from records import (DTYPES, KEY, ORDER, STRICT, REGISTERED, SCHEMA, Region, builtin,
+                     exchange, identity, length, number, port, tensor, worked)
+from storage import Store, add, chain, cuts
+from verify import pack, stored_fields, varint
 from wire import (AIR, STORE, SPEC, STORAGE, TYPES, digest, encode, fields, frame,
                   freeze, hexed, n, sample, sequence, u64, unhex, variants)
 
@@ -68,7 +68,10 @@ def constructors(files):
                     row = dict(id=path+'.'+str(k), type=kind, count=k, prefix=u64(k).hex(),
                                answer='LimitExceeded/count or length' if k>cap else 'within count limit')
                     if k <= cap:
-                        row['item'] = raw(elem, sample(elem)).hex()
+                        if kind.startswith('set('):
+                            row['entries'] = 'divisible(length(0), i+1) in unsigned byte order for 0 <= i < count'
+                        else:
+                            row['item'] = raw(elem, sample(elem)).hex()
                     files['counts'].append(row)
 
 
@@ -138,7 +141,8 @@ def limits(files):
         for word in [0,1<<(width-1),nan+1,nan+2,(1<<(width-1))|nan|3]:
             data = hexed(word.to_bytes(width//8,'little'))
             files['elements'].append(dict(element=typ, bits=word,
-                **value('setting',['number',[[typ],data]])))
+                **value('setting',['number',[[typ],data]]),
+                longer=raw('setting',['number',[[typ],data+'00']]).hex(),answer='SettingInvalid/type'))
     for schema, spec in [('air',SPEC),('storage',STORAGE)]:
         for name, cap in spec['limit'].items():
             for i in [cap-1,cap,cap+1]:
@@ -146,6 +150,16 @@ def limits(files):
                 assert n(i)==varint(i) and raw('u64',i)==u64(i)
                 files['limits'].append(dict(schema=schema, limit=name, value=i,
                     hex=(n(i) if schema=='storage' else u64(i)).hex(), within_limit=ok))
+    # The storage grammar has no field-specific numeric cap on every many.
+    # Use the named caps and leave object byte budgets as a separate check.
+    for path,cap in [('air-parameters.entries',65536),('air-list.entries',64),
+                     ('air-rows.rows',256),('air-gaps.gaps',256),
+                     ('manifest.parents',16),('manifest.attachments',65536)]:
+        for k in (0,1,cap,cap+1):
+            files['counts'].append(dict(id=path+'.'+str(k),type='storage',count=k,
+                prefix=None if path=='air-gaps.gaps' else n(k).hex(),within_upper_bound=k<=cap))
+    for data,answer in [('ff'*9+'02','number'),('ff'*10+'00','number'),('80','short')]:
+        files['widths'].append(dict(type='n',invalid=data,answer='Malformed/'+answer))
     for a in DTYPES[:4]+DTYPES[13:]:
         for b in DTYPES[:4]+DTYPES[13:]:
             def covers(x,y):
@@ -234,6 +248,20 @@ def graphs():
         candidates = [spelling(v) for v in permutations(range(size))]
         g.scope[1] = min(candidates,key=lambda cs: raw('scope',[g.scope[0],cs]))
         yield 'ties-'+str(size),g.finish(g.params)
+    # The unobserved integer addition still contributes its strict token.
+    quantity = port(tensor('i32'))
+    for count in (1,2):
+        g = Region([quantity],strict=True,stop=True)
+        for _ in range(count):
+            g.row('add',g.params*2,[quantity],strict=True)
+        yield 'mandatory-'+str(count),g.finish(g.params)
+    # Conditioned products allow the open expression but keep the shape check.
+    d,h,w = map(length,range(3))
+    prod = ['product',h,w]
+    g = Region([port(tensor('f32',dim)) for dim in [d,h,w,prod]],3,True,True)
+    g.scope[1] = [['conditioned',d,prod,[]]]
+    yield 'residual-product',g.finish(g.row(add(),[g.params[0],g.params[3]],
+                                           [port(tensor('f32',d))],strict=True))
     for k, fan in [(16,0),(300,0),(300,6),(300,7),(300,8)]:
         yield f'chain-{k}-{fan}',chain(k,fan)
 
@@ -244,7 +272,12 @@ def positives(files):
     for name,g in gs.items():
         store = Store()
         key = store.region(g)
-        data = dict(id=name, root=g.root, view=g.view, stored=key.hex(), rows=len(g.rows),
+        use = 'program'
+        if name in ('again','twice'):
+            use = 'switch child'
+        if name.startswith(('only-in-','ties-')):
+            use = 'region before program checks'
+        data = dict(id=name, use=use, root=g.root, view=g.view, stored=key.hex(), rows=len(g.rows),
                     objects=sorted(store.objects), ends=store.ends)
         if len(g.rows)<=16:
             x = exchange(g)
@@ -260,11 +293,12 @@ def positives(files):
             objects.update(store.objects)
     assert gs['again'].root==gs['twice'].root
     assert gs['operand-order-0'].view==gs['operand-order-1'].view
-    for name in ('instance-None','nested-key-state','sdk-weight-unread-parameter'):
+    for name in ('residual-product','instance-None','nested-key-state','sdk-weight-unread-parameter'):
         g = gs[name]
         state = name=='nested-key-state'
         v = ['air-se/3', SCHEMA, ['state' if state else 'signature'],
-             g.scope, [] if state else g.value[1], g.exits]
+             g.scope, [] if state else [p for p in g.value[1] if p!=STRICT],
+             [p for p in g.exits if p!=STRICT]]
         files['boundary'].append(dict(id=name, **value('boundary_signature',v)))
     for p in SPEC['primitive']:
         op = builtin(p['name']+'@'+str(p['version']))
@@ -334,14 +368,15 @@ def pairs(files,gs):
             files['pairs'].append(dict(id=label(typ,case)+'.'+field,domain=domain,
                 inputs=xs,digests=hashes,answer='digest must differ',
                 mode='identity' if typ in routes else 'plain byte checksum'))
-    for a,b,eq in [('again','twice',True),('instance-None','instance-0',False),
+    for a,b,eq in [('mandatory-1','mandatory-2',False),('again','twice',True),('instance-None','instance-0',False),
                    ('operand-order-0','operand-order-1',False),('emit-first','emit-last',False),
                    ('result-0','result-3',False),('setting-0','setting-3',False)]:
         assert (gs[a].root==gs[b].root)==eq
-        files['pairs'].append(dict(id=a+'-vs-'+b,graphs=[a,b],domain='region',
+        files['pairs'].append(dict(id='mandatory-failing-occurrence' if a=='mandatory-1' else a+'-vs-'+b,
+            graphs=[a,b],domain='region',
             digests=[gs[a].root,gs[b].root],answer='must be equal' if eq else 'digest must differ'))
     for field in ['display name','length label','comment','layout','evidence','contract','value range',
-                  'runtime weights','first state','packing','derivative','cost','lowering','learning']:
+                  'runtime weights','first state','packing','derivative','cost','lowering','learning','unused total pure row','local alpha-renaming']:
         g = gs['sdk-weight-unread-parameter']
         files['pairs'].append(dict(id='external-'+field,graph='sdk-weight-unread-parameter',
             external={field:['A','B']},domain='region',digests=[g.root,g.root],answer='must be equal'))
@@ -372,7 +407,7 @@ def build():
     from layout import layouts
     from refusals import language,stored
     from weights import weights
-    from scenarios import scenarios
+    from scenarios import scenarios,semantic_pairs
     files = defaultdict(list)
     constructors(files)
     limits(files)
@@ -382,12 +417,14 @@ def build():
         files['meanings'].append(dict(id=name,**value('meaning',op.value)))
         files['bodies'].append(dict(id=name,root=op.body.root,
                                exchange=raw('exchange',exchange(op.body)).hex()))
+    stored_fields(files,objects)
     layouts(files)
     language(files,gs)
     stored(files,gs,objects)
     files['objects'] = [dict(id=h,kind=k,hex=b) for h,(k,b) in sorted(objects.items())]
     scenarios(files)
     pairs(files,gs)
+    semantic_pairs(files,gs)
     run = generated(files)
     manifest = dict(language=SCHEMA,storage=hexed(freeze(STORE)),generated=run,
         files={name+'.jsonl':dict(count=len(rows),sha256=sha256(lines(rows)).hexdigest())

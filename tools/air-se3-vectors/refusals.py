@@ -1,8 +1,7 @@
 """Controlled denials. Build invalid records before hashing them."""
 from copy import deepcopy
 
-
-from records import (KEY, LOG, SCHEMA, Operation, Region, definition, exchange, identity,
+from records import (KEY, LOG, SCHEMA, Operation, Region, definition, exchange, identity, roll,
                      length, number, port, same, signature, tensor)
 from storage import Store
 from wire import SPEC, STORAGE, encode, frame, hexed, u64
@@ -53,8 +52,8 @@ def language(files, graphs):
     surplus_table = sorted([good[3][0],surplus],key=lambda r:r[1])+[good[3][1]]
     fail('unread-P',3,'Surplus/entry',type='exchange',hex=encode('exchange',good[:3]+[surplus_table]).hex())
     fail('cycle',3,'Cyclic/digest',stage='after digest validation',edges=[['M','R'],['R','D'],['D','M']])
-    wire('count','list(u8, axes)',u64(257)+frame([b'x']*257)[8:],'LimitExceeded/count or length')
-    wire('short','list(u8, axes)',u64(1),'Malformed/short')
+    wire('over-limit-list','list(u8, axes)',u64(257)+frame([b'x']*257)[8:],'LimitExceeded/count or length')
+    wire('short-list','list(u8, axes)',u64(1),'Malformed/short')
     wire('wrong-fields','pair',frame([b'x']),'Malformed/field count')
     wire('wrong-width','pair',frame([b'xx',b'x']),'Malformed/field length')
     wire('unknown-role','axis_role',bytes(12),'Malformed/tag')
@@ -187,20 +186,51 @@ def language(files, graphs):
             y = g.row('map',g.params,[port(tensor('f32',3))],[number('u64',0),number('u8',0)],[child])
             ans, use = 'SettingInvalid/type','map_without_slices'
         reject_graph(k,g.finish(y),ans,refused_use=use)
-    # Post-admission fixtures use source notation where writing cannot succeed.
-    for key,answer,fixture in [
-        ('axis-repeat','AxisRepeated/axes','reduce_max[0 0](f32[2,2]) -> f32[2]'),
-        ('port','Dangling/port','a = positions() : i64[2], yield a.1'),
-        ('axis-missing','AxisMissing/axis','roll[2,1](f32[2]) -> f32[2]'),
-        ('elements','ElementCount/elements','reshape(f32[2,3]) -> f32[7]'),
-        ('permutation','NotPermutation/axes','transpose[0 2](f32[2,3]) -> f32[2,3]'),
-        ('outside','SwitchIndexOutside/index','switch(const i32 2, x) with two identity arms'),
-        ('two-fresh','ShapeMismatch/multiple length sources','call(prefix,k) -> i32[M], call(prefix,j) -> i32[M], M fresh'),
-        ('nesting','LimitExceeded/nesting','64 nested calls of one scalar identity leaf (65 levels)'),
-        ('scan-zero','SettingInvalid/type','scan[1,0,0,false]{identity}(i32[]) -> i32[]'),
-        ('bad-uses','StateMisused/state','state_read(state key), yield the original State, reset start, delay 1'),
-    ]:
-        fail(key,5,answer,submitted=fixture)
+    from weights import table_op
+    matrix = port(tensor('f32',2,3))
+    for name,op,actual,out,answer in [
+        ('axis-repeat',table_op('reduce_max'),[['axes',[0,0]]],port(tensor('f32',3)),'AxisRepeated/axes'),
+        ('axis-missing',roll(),[number('u8',2),number('i32',1)],matrix,'AxisMissing/axis'),
+        ('elements',table_op('reshape'),[],port(tensor('f32',7)),'ElementCount/elements'),
+        ('permutation',table_op('transpose'),[['numbers',['u8'],['0x00','0x02']]],matrix,'NotPermutation/axes')]:
+        g = Region([matrix])
+        reject_graph(name,g.finish(g.row(op,g.params,[out],actual)),answer)
+    g = Region([fp])
+    g.params[0].ref[-1] = 1
+    reject_graph('bad-result-port',g.finish(g.row('sub',g.params*2,[fp])),'Dangling/port')
+    c = Region([fp],strict=True)
+    c.finish(c.params)
+    g = Region([fp],strict=True,stop=True)
+    index, = g.row('const',[],[port(tensor('i32'))],[['literal','0x02000000']])
+    y = g.row('switch',[index,*g.params],[fp],children=[c,c],strict=True)
+    reject_graph('outside',g.finish(y),'SwitchIndexOutside/index')
+    g = Region([fp])
+    c = Region([fp])
+    c.finish(c.params)
+    y = g.row('scan',g.params,[fp],[number('u64',1),number('u64',0),number('u8',0),
+                                   number('bool',0)],[c])
+    reject_graph('scan-zero',g.finish(y),'SettingInvalid/type')
+    child = Region([port(tensor('f32',-1))])
+    child.finish(child.params)
+    parent = Region([])
+    reject_graph('bad-child-and-parent',parent.finish(parent.row('call',[],[fp],children=[child])),
+                 'ShapeMismatch/shape',5,'PortMismatch/count')
+    fail('two-fresh',5,'ShapeMismatch/multiple length sources',
+         submitted='call(prefix,k) -> i32[M], call(prefix,j) -> i32[M], M fresh')
+    for key,delay,reset in [('key-reset',1,'start'),('key-delay',2,'never')]:
+        p = port(['state',KEY],['state',['recurrent'],delay])
+        g = Region([p])
+        reject_graph(key,g.finish(g.params,[p],[[0,0]],[['given']],[[reset]]),'StateMisused/state')
+    st = port(['state',['tuple',[['tuple',[['state',tensor('i32')]]]]]],['state',['recurrent'],1])
+    g = Region([st])
+    reject_graph('state-inside-tuple',g.finish(g.params,[st],[[0,0]],[['given']],[['never']]),
+                 'Unsupported/operation')
+    leaf = Region([fp])
+    leaf.finish(leaf.params)
+    for _ in range(64):
+        g = Region([fp])
+        leaf = g.finish(g.row('call',g.params,[fp],children=[leaf]))
+    reject_graph('nesting',leaf,'LimitExceeded/nesting')
     for row in SPEC['inventory']['map']:
         if 'refused' in row:
             op = row.split(':')[0]
@@ -209,7 +239,7 @@ def language(files, graphs):
 
 
 def order_cases(files,fail):
-    # The entries are simultaneous defects at the same site, in check order.
+    # Adjacent checks at each site. The stage names the test harness entry point.
     orders = {
         'envelope':[(1,'ProfileUnknown/profile','profile air-se/2'),
                     (1,'ProfileUnknown/schema','schema all zero'),(2,'Malformed/short','no root field bytes')],

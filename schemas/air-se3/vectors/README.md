@@ -1,0 +1,65 @@
+# Independent air-se/3 test vectors
+
+These fixtures exercise the language and packing 05. They grant no rights and enable no writes.
+Use the rules in the parent README and in the air-storage README. The corpus manifest is a test
+index. Typed design manifests are objects in the corpus.
+
+## Replay
+
+Run from the repository root.
+
+```sh
+python3 tools/air-se3-vectors/check.py
+python3 -m unittest discover -s tools/air-se3-vectors
+python3 tools/air-se3-vectors/generate.py
+```
+
+The first command needs only Python 3.9 or newer. It checks the exact set of JSON Lines files,
+counts and SHA-256 digests. The last two need Python 3.11 or newer on a Unix host with a C
+compiler and the locked BLAKE3 crate already in the local Cargo cache. They fetch nothing.
+Use `generate.py --write` only to rebuild the fixtures after reviewing a change.
+
+Python gives us exact integers, binary packing, TOML and JSON with no package install. The writer
+constructs length-prefixed fields bottom up. A separate writer parses the field descriptions again,
+reserves space and writes lengths back with struct. Both must agree. Hashing uses the portable C
+source of the workspace's locked BLAKE3 via ctypes. Neither writer calls the product.
+
+The tests compare the schema digests, primitive and weight meanings, both worked roots, views,
+exchanges and stored IDs with the published examples. They also check table reachability, read back
+stored field boundaries and check that the manifest rejects altered data. Admission and execution
+answers are expectations for an independent reader. Running these commands alone cannot establish
+that a reader implements them.
+
+## Reading a row
+
+Each line is one JSON object. Keep integers exact. A tuple is an array in field order. A sum
+or enum starts with its case name in that array. Options are null or the present value. Within
+typed inputs, byte strings and digests use `0x`. The fields `hex`, `exchange`, object IDs and
+checksums use bare hex. The words `name` and `reason` are separate in refusals. A slash in a
+short answer separates these two parts.
+
+| Files | How to use them |
+|---|---|
+| constructors, generated | Compare the typed value with its exact bytes. A constructor can be well formed outside any admitted program. |
+| widths, elements, floors, roles | Compare endpoints, longer spellings, signed zeros, NaN payloads, all float floor pairs and the nine shared-length axis role pairs. |
+| counts, limits | Exercise the stated count or numeric bound in isolation. For a language list repeat the length-prefixed item after the count. Sets give a sorted recipe instead. A count above the cap needs no allocation. Other limits and admission rules still apply. |
+| structure, stored-fields | Delete, add, repeat or swap fields. A swap can produce a different legal value. A nullary case has no field to delete or repeat. A single field has no neighbour to swap. The sole guard tag has an unknown-tag test. |
+| meanings, bodies, opaque | Rebuild all primitives and five weight definitions, including their body exchanges. Opaque worker code is synthetic and unregistered. Its dependency order is checked separately. |
+| graphs | Compare ordered root, view and storage ID. Use the stated context. The two strict passthrough children need their switch context. Long chains have a construction recipe in place of a large exchange. |
+| objects, revisions | Look up objects by ID. Load only the indicated closure for each case. Follow a revision's manifest through its record and attachments. Never treat the whole pool as one proof list. |
+| boundary | Compare signature and State bytes without adding a hash or strict port. |
+| cuts, layouts | Compute one-based inclusive page ends from deciding bytes. Load the packed bytes and compare logical bytes and both digests. |
+| refusals | Check the first error. `also` identifies a later fault. Use the bytes or the named stored object when supplied. Otherwise submit the specified design or inject both defects at the named check. Cycles start at the graph check after digest validation. The oversized envelope uses zero padding up to the indicated length. |
+| pairs | Compare the stated digest domain, even when a mutation makes the preimage inadmissible. For a type outside the identity domains the plain checksum tests only its bytes. External metadata is supplied separately on the same graph. |
+| scenarios | Run each specified admission, retry, control, length or fault case. Each reader sequence shares one reader. G2-1 through G2-12 use fixture operations where version 1 has no fresh producer. |
+
+For stored refusals use the given objects list, then apply any ID-to-bytes replacement without
+rehashing. Other changes already have new ancestor IDs. The entry point is the stated stored
+record or manifest. For chain(R,S), row zero adds x to x on f32[4]. Later row i adds its
+predecessor to x, substituting row zero for x when i is a multiple of three through 3S.
+Only the last row is yielded.
+
+The generated set uses Python Random with the seed and count in the manifest. Shuffle the
+constructor list in place at the start of each pass. The generator records the first 100 values
+in full. Hash the concatenation, in generation order, of language tuples of two byte fields
+containing the UTF-8 type name and the encoded value. This digest uses plain BLAKE3.

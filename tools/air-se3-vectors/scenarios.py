@@ -108,7 +108,7 @@ def scenarios(files):
         ('reduce_sum([],start=9)',9),('index([1],1)','IndexOutside'),
         ('opaque worker reports its fault','OpaqueFault'),('event A, guard fails, event B','only A commits'),
         ('split count 0','refuse'),('split count 65537','LimitExceeded'),
-        ('private child with strict token, no stopping row','can_stop 0, strict 1'),
+        ('cond passthrough child forced strict by its sibling','can_stop 0, strict 1'),
         ('one row add(E,E) and unused sqrt(E), E floats','DefinitionInvalid/binders'),
         ('identity and unused sqrt(E), E floats','accept'),
         ('identity and unused sqrt(E), E includes i32','DefinitionInvalid/binders'),
@@ -175,3 +175,51 @@ def opaque(files):
             hex=encode('meaning',item).hex(),digest=identity('meaning',item),
             dependencies='accept' if error=='none' else 'DefinitionInvalid/dependencies',
             registered=False))
+
+
+def semantic_pairs(files,gs):
+    """Single-field changes at the hash boundary, including fixture-only meanings."""
+    def compare(name,typ,base,path,first,second):
+        inputs = []
+        for replacement in (first,second):
+            record = deepcopy(base)
+            dest = record
+            for key in path[:-1]:
+                dest = dest[key]
+            dest[path[-1]] = replacement
+            inputs.append(record)
+        hashes = [identity(typ,x) for x in inputs]
+        assert hashes[0]!=hashes[1]
+        files['pairs'].append(dict(id=name,domain=typ,inputs=inputs,path=path,digests=hashes,
+                                   mode='identity',answer='digest must differ'))
+
+    p = port(tensor('f32'))
+    const = [SCHEMA,builtin('const').m,[p],[[['literal','0x00000000']],None],[],[]]
+    compare('signed-zero','node',const,[3,0,0,1],'0x00000000','0x00000080')
+    compare('NaN-payload','node',const,[3,0,0,1],'0x0100c07f','0x0200c07f')
+    compare('formal-input-index','parameter',[SCHEMA,0,p],[1],0,1)
+    compare('role-floor','parameter',[SCHEMA,0,p],[2,0,1,1],['f16'],['bf16'])
+    compare('untied-slot','parameter',[SCHEMA,0,port(p[0],['parameter',0,0])],[2,1,1],0,1)
+    compare('state-reset','region',gs['state-zeros'].value,[5,0],['start'],['never'])
+    cond = next(r for r in gs['emit-first'].rows if r.op.value[2]=='cond')
+    compare('second-child','node',cond.value,[4,1],cond.value[4][1],cond.value[4][0])
+    compare('fault-order','meaning',builtin('cast').value,[12,1],
+            [['NotExact'],['IntegerOverflow']],[['IntegerOverflow'],['NotExact']])
+    compare('source-selector','meaning',same().value,[4,4,0,0],['operand',0,[0]],['result',0,[0]])
+    from records import roll
+    compare('source-maximum','meaning',roll().value,[4,3,1,3],8388607,8388606)
+    fresh = ['fresh',['builtin','prefix',[0,1],[['literal',0],length(0)],
+                      ['within_range'],['ShapeMismatch'],0]]
+    sig = signature([port(tensor('i32',length(0))),port(tensor('i64'))],
+                    [port(tensor('i32',length(1)))],lengths=[[['operand',0,[0]]],[fresh]])
+    fixture = deepcopy(same().value)
+    fixture[2],fixture[4] = 'prefix',sig
+    fixture[6] = fixture[13] = ['builtin','mf.test/prefix@1']
+    fixture[16] = []
+    compare('fresh-range','meaning',fixture,[4,4,1,0,1,3,0],['literal',0],['literal',1])
+    compare('fresh-site','meaning',fixture,[4,4,1,0,1,6],0,1)
+    compare('threshold-equality','meaning',same().value,[4,5],
+            [['equal',length(0),['literal',3]]],[['equal',length(0),['literal',4]]])
+    extent = deepcopy(builtin('extent').value)
+    compare('default','meaning',extent,[5,0],['default',['length',['literal',4]]],
+            ['default',['length',['literal',0]]])

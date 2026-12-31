@@ -8,7 +8,7 @@ from wire import hexed
 
 TEXT = (AIR/'definitions-v1.txt').read_text()
 REGIONS = {s.split('(')[0]:s.strip().splitlines()
-           for s in TEXT[TEXT.index('region digits('):].split('region ') if s}
+           for s in TEXT[TEXT.index('region copy('):].split('region ') if s}
 
 
 class Scope:
@@ -122,3 +122,24 @@ def weights():
         record = list(op.value)
         record[10] = [numerics]
         yield name,Operation(record,g)
+
+
+@cache
+def table_op(name):
+    """Table operations used by the negative axis and element-count cases."""
+    args = {'reduce_max':[['axes']], 'reshape':[], 'transpose':[['numbers',['u8']]]}[name]
+    shape = port(tensor(0,'*'))
+    domain = DTYPES[:4] if name=='reduce_max' else DTYPES[:13]
+    from records import signature
+    sig = signature([shape],[shape],domain,0,settings=args)
+    text = TEXT.split('definition core.tensor/'+name+'@1\n')[1].split('\n\n')[0]
+    instructions = []
+    for line in text.split('rule table\n')[1].split('flow derived')[0].splitlines():
+        op, arg = line.split(' ',1)
+        if op=='emit':
+            instructions.append(['emit',None,expression(arg.removeprefix('none '))])
+        else:
+            instructions.append([op,*map(expression,arg.split(' else '))])
+    return definition('core.tensor/'+name,body(text.split('body ')[1]),sig,
+                      ['table',[1,instructions]],[['required'] for _ in args],
+                      [True]*4 if name=='reduce_max' else None)

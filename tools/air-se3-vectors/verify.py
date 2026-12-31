@@ -52,3 +52,227 @@ def pack(typ, value):
 def varint(i):
     groups = [i >> shift & 127 for shift in range(0, max(1, i.bit_length()), 7)]
     return bytes([v + 128 for v in groups[:-1]] + groups[-1:])
+
+
+def split_object(kind, data):
+    """Read field boundaries independently of the store builder."""
+    pos = 0
+    parts = []
+
+    def skip(size):
+        nonlocal pos
+        pos += size
+        assert pos <= len(data)
+
+    def integer():
+        at = pos
+        while data[pos] & 128:
+            skip(1)
+        skip(1)
+        i = sum((byte&127) << (7*j) for j,byte in enumerate(data[at:pos]))
+        assert varint(i) == data[at:pos]
+        return i
+
+    def block():
+        skip(integer())
+
+    def end():
+        parts.append(pos)
+
+    def option():
+        if integer():
+            skip(32)
+
+    if kind == 'air-region':
+        skip(7)
+        end()
+        skip(32)
+        end()
+        block()
+        end()
+        for i in range(3):
+            count = integer()
+            end()
+            height = integer()
+            if count:
+                skip(32)
+                assert height <= 8 and integer()==count
+            else:
+                assert not height
+            end()
+            if i==0:
+                skip(32)
+                end()
+        skip(32)
+        end()
+    elif kind=='air-parameters':
+        for _ in range(integer()):
+            block()
+        end()
+        for _ in range(integer()):
+            integer()
+            block()
+            block()
+        end()
+    elif kind=='air-list':
+        integer()
+        end()
+        while pos<len(data):
+            skip(32)
+            integer()
+            end()
+    elif kind=='air-rows':
+        skip(32*integer())
+        end()
+        for _ in range(integer()):
+            block()
+        end()
+        for _ in range(2):
+            skip(32*integer())
+            end()
+        count = integer()
+        end()
+        for _ in range(count):
+            integer()
+            for _ in range(integer()):
+                integer()
+            block()
+            if integer():
+                integer()
+            integer()
+            integer()
+        end()
+    elif kind=='air-meaning':
+        block()
+        end()
+        integer()
+        end()
+        for _ in range(integer()):
+            integer()
+            skip(32)
+        end()
+    elif kind=='air-gaps':
+        while pos<len(data):
+            integer()
+            end()
+    elif kind=='manifest':
+        skip(7)
+        end()
+        skip(32*integer())
+        end()
+        integer()
+        end()
+        for _ in range(4):
+            skip(32)
+            end()
+        option()
+        end()
+        for _ in range(integer()):
+            integer()
+            skip(32)
+        end()
+    elif kind=='blob' and data.startswith(b'\rmf-air-aux/03'):
+        block()
+        end()
+        skip(32)
+        end()
+        integer()
+        end()
+        block()
+        end()
+    else:
+        # Plain blobs include the profile, source, lock and attachment values.
+        return [data]
+    assert pos==len(data)
+    return [data[a:b] for a,b in zip([0]+parts,parts)]
+
+
+def stored_fields(files, objects):
+    from wire import digest
+    by_kind = {}
+    for key,(kind,encoded) in objects.items():
+        data = bytes.fromhex(encoded)
+        tag = ('mf-object/1 '+kind).encode()
+        assert digest(struct.pack('<Q',len(tag))+tag+struct.pack('<Q',len(data))+data).hex()==key
+        parts = split_object(kind,data)
+        if kind=='blob' and len(parts)==1:
+            continue
+        if kind not in by_kind or len(data)<len(by_kind[kind][0]):
+            by_kind[kind] = data,parts
+    # A single gap has no neighbour to swap. Exercise the stream separately.
+    by_kind['air-gaps'] = b'\x01\x80\x01',[varint(1),varint(128)]
+    for kind,(data,parts) in sorted(by_kind.items()):
+        mutations = {'missing':data[:-len(parts[-1])], 'extra':data+b'\0',
+                     'repeated':data+parts[-1], 'swapped':parts[1]+parts[0]+b''.join(parts[2:])}
+        files['stored-fields'].append(dict(kind=kind,hex=data.hex(),parts=[p.hex() for p in parts],
+            mutations={k:v.hex() for k,v in mutations.items()},answer='object ID must differ'))
+
+
+def table_check(data):
+    """Check the envelope, digest edges and reachability of our exchange fixtures."""
+    from wire import digest, freeze, AIR
+
+    def split(b):
+        count, = struct.unpack_from('<Q', b)
+        pos = 8
+        values = []
+        for _ in range(count):
+            size, = struct.unpack_from('<Q', b, pos)
+            pos += 8
+            values.append(b[pos:pos+size])
+            pos += size
+        assert pos == len(b)
+        return values
+
+    def tag(b):
+        return struct.unpack_from('<I',b)[0]
+
+    def reference(b):
+        kind,h,_ = split(b)
+        return tag(kind),h
+
+    profile,schema,root,table = split(data)
+    if profile != b'air-se/3':
+        return 'ProfileUnknown/profile'
+    if schema != freeze(AIR):
+        return 'ProfileUnknown/schema'
+    entries = [split(entry) for entry in split(table)]
+    keys = [(tag(k),h) for k,h,_ in entries]
+    if len(set(keys))!=len(keys):
+        return 'Duplicate/entry'
+    if keys!=sorted(keys):
+        return 'NotCanonical/order'
+    edges = {}
+    for k,h,b in entries:
+        kind = tag(k)
+        context = 'w1 air-se/3 '+['meaning','parameter','node','region'][kind]
+        if digest(b,context)!=h:
+            return 'DigestMismatch/entry'
+        record = split(b)
+        links = []
+        if kind==0:
+            if tag(record[13])==2:
+                links.append((3,split(record[13][4:])[0]))
+            for dep in split(record[-1]):
+                dep_kind,target = split(dep)
+                if tag(dep_kind)<2:
+                    links.append(([0,3][tag(dep_kind)],target))
+        elif kind==2:
+            links.append((0,record[1]))
+            links.extend((3,h) for h in split(record[4]))
+            links.extend(map(reference,split(record[5])))
+        elif kind==3:
+            links.extend(reference(split(y)[1]) for y in split(record[7]))
+        edges[kind,h] = links
+    if (3,root) not in edges or any(e not in edges for refs in edges.values() for e in refs):
+        return 'Dangling/digest'
+    reached = set()
+    stack = [(3,root)]
+    while stack:
+        key = stack.pop()
+        if key not in reached:
+            reached.add(key)
+            stack.extend(edges[key])
+    if len(reached)!=len(edges):
+        return 'Surplus/entry'
+    return None

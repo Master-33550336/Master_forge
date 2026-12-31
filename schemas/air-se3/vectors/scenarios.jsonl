@@ -1,0 +1,400 @@
+{"expected":[0,1,2],"family":"G2-1","source":["operand",0,[1]],"test":"positions from x axis 1","x":[2,3],"y":[3]}
+{"expected":[],"family":"G2-1","source":["operand",0,[1]],"test":"positions from x axis 1","x":[2,0],"y":[0]}
+{"expected":"ShapeMismatch/shape","family":"G2-1","source":["operand",0,[1]],"test":"positions from x axis 1","x":[2,3],"y":[4]}
+{"expected":"checked equality, bit 1","family":"G2-1","source":["operand",0,[1]],"test":"positions from x axis 1","x":[2,"N"],"y":["M"]}
+{"actual":"default","expected":4,"family":"G2-2","source":["setting",0],"test":"extent, default 4 unless required"}
+{"actual":0,"expected":0,"family":"G2-2","source":["setting",0],"test":"extent, default 4 unless required"}
+{"actual":"absent required","expected":"SettingInvalid/type","family":"G2-2","source":["setting",0],"test":"extent, default 4 unless required"}
+{"declared":0,"expected":[],"family":"G2-3","source":["result",0,[0]],"test":"positions from result"}
+{"declared":2,"expected":[0,1],"family":"G2-3","source":["result",0,[0]],"test":"positions from result"}
+{"declared":3,"expected":[0,1,2],"family":"G2-3","source":["result",0,[0]],"test":"positions from result"}
+{"declared":"circular","expected":"ShapeMismatch/unbound length","family":"G2-3","source":["result",0,[0]],"test":"positions from result"}
+{"bit":1,"expected":"ShapeMismatch at producer before allocation","family":"G2-4","k":-1,"live":true,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":"ShapeMismatch at producer before allocation","family":"G2-4","k":-1,"live":false,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":[],"family":"G2-4","k":0,"live":true,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":[],"family":"G2-4","k":0,"live":false,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":[8,5],"family":"G2-4","k":2,"live":true,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":[8,5],"family":"G2-4","k":2,"live":false,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":[8,5,3],"family":"G2-4","k":3,"live":true,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":[8,5,3],"family":"G2-4","k":3,"live":false,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":"ShapeMismatch at producer before allocation","family":"G2-4","k":4,"live":true,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"bit":1,"expected":"ShapeMismatch at producer before allocation","family":"G2-4","k":4,"live":false,"range":[0,3],"test":"prefix","x":[8,5,3]}
+{"expected":"distinct binders, runtime input changes no M, D or R","family":"G2-4","test":"prefix twice with k=2"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"unused","test":"positions(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"untaken arm","test":"positions(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"child","test":"positions(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"unused","test":"extent(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"untaken arm","test":"extent(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"child","test":"extent(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"unused","test":"prefix without range"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"untaken arm","test":"prefix without range"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"child","test":"prefix without range"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"unused","test":"prefix without guard"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"untaken arm","test":"prefix without guard"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"child","test":"prefix without guard"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"unused","test":"source depends on later result"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"untaken arm","test":"source depends on later result"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-5","site":"child","test":"source depends on later result"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-6","operand":3,"setting":3,"test":"operand and setting both provide N"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-6","operand":3,"setting":4,"test":"operand and setting both provide N"}
+{"expected":"accept","family":"G2-6","operand":3,"setting":3,"test":"only operand provides N, equality to setting"}
+{"expected":"same identity","family":"G2-7","reload":"preserve equality references and guard sites","test":"rename"}
+{"expected":"different identity","family":"G2-7","reload":"preserve equality references and guard sites","test":"role"}
+{"expected":"different identity","family":"G2-7","reload":"preserve equality references and guard sites","test":"binding kind"}
+{"expected":"different identity","family":"G2-7","reload":"preserve equality references and guard sites","test":"selector"}
+{"expected":"different identity","family":"G2-7","reload":"preserve equality references and guard sites","test":"fresh range"}
+{"expected":"refuse","family":"G2-7","test":"projection differs"}
+{"committed":["A"],"expected":"ShapeMismatch","family":"G2-8","key":false,"order":["event A","guard","event B"],"replay":["A"],"test":"competing faults"}
+{"committed":["A"],"expected":"IntegerOverflow","family":"G2-8","key":false,"order":["event A","overflow","guard","event B"],"replay":["A"],"test":"competing faults"}
+{"committed":["A"],"expected":"ShapeMismatch","family":"G2-8","key":false,"order":["event A","guard","overflow","event B"],"replay":["A"],"test":"competing faults"}
+{"committed":["A"],"expected":"ShapeMismatch","family":"G2-8","key":true,"order":["event A","guard","event B"],"replay":["A"],"test":"competing faults"}
+{"committed":["A"],"expected":"IntegerOverflow","family":"G2-8","key":true,"order":["event A","overflow","guard","event B"],"replay":["A"],"test":"competing faults"}
+{"committed":["A"],"expected":"ShapeMismatch","family":"G2-8","key":true,"order":["event A","guard","overflow","event B"],"replay":["A"],"test":"competing faults"}
+{"expected":"no guard","family":"G2-8","test":"untaken arm"}
+{"expected":"KeyReused/key","family":"G2-8","test":"consume threaded Key again"}
+{"expected":6,"family":"G2-9","sources":[],"test":"square f32[2,3]"}
+{"expected":[2,3,4],"family":"G2-9","sources":[],"strides":[12,4,1],"test":"roll f32[2,3,4] axis 1"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-9","form":2,"test":"unused positions(K)"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-9","form":3,"test":"unused positions(K)"}
+{"expected":"fault at lane 1","family":"G2-10","ks":[2,-1,1],"limit":3,"test":"unused prefix in map"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","place":"lane","test":"export prefix length"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","place":"scan round","test":"export prefix length"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-10","place":"both cond arms","test":"export prefix length"}
+{"expected":[8,5],"family":"G2-10","k":2,"test":"call prefix","x":[8,5,3]}
+{"expected":"guard retained or definition refused","family":"G2-10","test":"only unused reader"}
+{"expected":"ShapeMismatch/unbound length","family":"G2-11","mode":"program","test":"positions M with input f32[N]"}
+{"declared":3,"expected":[0,1,2],"family":"G2-11","mode":"child","test":"positions M with input f32[N]"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":true,"order":["N",2,3],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":false,"order":["N",2,3],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":true,"order":["N",3,2],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":false,"order":["N",3,2],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":true,"order":[2,"N",3],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":false,"order":[2,"N",3],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":true,"order":[2,3,"N"],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":false,"order":[2,3,"N"],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":true,"order":[3,"N",2],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":false,"order":[3,"N",2],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":true,"order":[3,2,"N"],"test":"one length in three results"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","live":false,"order":[3,2,"N"],"test":"one length in three results"}
+{"admission":"accept","declared":["M","M"],"expected":[[0,1,2],[0,1,2]],"family":"G2-12","k":3,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":["M","M"],"expected":[[0,1],[0,1]],"family":"G2-12","k":2,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":[3,3],"expected":[[0,1,2],[0,1,2]],"family":"G2-12","k":3,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":[3,3],"expected":"ShapeMismatch at call","family":"G2-12","k":2,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":["M",3],"expected":[[0,1,2],[0,1,2]],"family":"G2-12","k":3,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":["M",3],"expected":"ShapeMismatch at call","family":"G2-12","k":2,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":[3,"M"],"expected":[[0,1,2],[0,1,2]],"family":"G2-12","k":3,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":[3,"M"],"expected":"ShapeMismatch at call","family":"G2-12","k":2,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":["M","Q"],"expected":[[0,1,2],[0,1,2]],"family":"G2-12","k":3,"sources":1,"test":"return one fresh positions vector twice"}
+{"admission":"accept","declared":["M","Q"],"expected":[[0,1],[0,1]],"family":"G2-12","k":2,"sources":1,"test":"return one fresh positions vector twice"}
+{"expected":"ShapeMismatch/shape","family":"G2-12","test":"one fresh vector with lengths 2 and 3"}
+{"expected":"ShapeMismatch/multiple length sources","family":"G2-12","test":"two independent fresh producers for M"}
+{"expected":"ShapeMismatch/empty range","family":"G2-12","high":2,"k":null,"low":3,"test":"fresh range"}
+{"expected":"accept","family":"G2-12","high":2,"k":2,"low":2,"test":"fresh range"}
+{"expected":"ShapeMismatch at producer","family":"G2-12","high":2,"k":1,"low":2,"test":"fresh range"}
+{"expected":"ShapeMismatch/empty range","family":"G2-12","high":"N=1","k":null,"low":2,"test":"fresh range"}
+{"expected":["refuse","refuse","accept","refuse"],"family":"reader","invalid":"repeat result i32, f64","mode":"direct","requests":["invalid","invalid","valid","second-invalid"],"test":"shared cast child in one reader","valid":"repeat result i32, i32"}
+{"expected":["refuse","accept","refuse","refuse"],"family":"reader","invalid":"repeat result i32, f64","mode":"direct","requests":["second-invalid","valid","invalid","invalid"],"test":"shared cast child in one reader","valid":"repeat result i32, i32"}
+{"expected":["accept","refuse","refuse"],"family":"reader","invalid":"repeat result i32, f64","mode":"direct","requests":["valid","second-invalid","invalid"],"test":"shared cast child in one reader","valid":"repeat result i32, i32"}
+{"expected":["refuse","refuse","accept","refuse"],"family":"reader","invalid":"repeat result i32, f64","mode":"stored","requests":["invalid","invalid","valid","second-invalid"],"test":"shared cast child in one reader","valid":"repeat result i32, i32"}
+{"expected":["refuse","accept","refuse","refuse"],"family":"reader","invalid":"repeat result i32, f64","mode":"stored","requests":["second-invalid","valid","invalid","invalid"],"test":"shared cast child in one reader","valid":"repeat result i32, i32"}
+{"expected":["accept","refuse","refuse"],"family":"reader","invalid":"repeat result i32, f64","mode":"stored","requests":["valid","second-invalid","invalid"],"test":"shared cast child in one reader","valid":"repeat result i32, i32"}
+{"N":[0,1],"expected":["ShapeMismatch/empty range","ShapeMismatch/empty range"],"family":"reader","test":"same stored root with untaken child range 2..N"}
+{"N":[0,3,1],"expected":["ShapeMismatch/empty range","accept","ShapeMismatch/empty range"],"family":"reader","test":"same stored root with untaken child range 2..N"}
+{"N":[1,0],"expected":["ShapeMismatch/empty range","ShapeMismatch/empty range"],"family":"reader","test":"same stored root with untaken child range 2..N"}
+{"N":[1,3,0],"expected":["ShapeMismatch/empty range","accept","ShapeMismatch/empty range"],"family":"reader","test":"same stored root with untaken child range 2..N"}
+{"expected":"Cyclic/digest","family":"reader","test":"genuine self call"}
+{"dtype":"i32","expected":"SwitchIndexOutside","family":"switch","index":-1,"literal":"SwitchIndexOutside/index","prefix":["event A"],"test":"two branches","visited":[]}
+{"dtype":"i32","expected":0,"family":"switch","index":0,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[0]}
+{"dtype":"i32","expected":1,"family":"switch","index":1,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[1]}
+{"dtype":"i32","expected":"SwitchIndexOutside","family":"switch","index":2,"literal":"SwitchIndexOutside/index","prefix":["event A"],"test":"two branches","visited":[]}
+{"dtype":"i64","expected":"SwitchIndexOutside","family":"switch","index":-1,"literal":"SwitchIndexOutside/index","prefix":["event A"],"test":"two branches","visited":[]}
+{"dtype":"i64","expected":0,"family":"switch","index":0,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[0]}
+{"dtype":"i64","expected":1,"family":"switch","index":1,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[1]}
+{"dtype":"i64","expected":"SwitchIndexOutside","family":"switch","index":2,"literal":"SwitchIndexOutside/index","prefix":["event A"],"test":"two branches","visited":[]}
+{"dtype":"u32","expected":0,"family":"switch","index":0,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[0]}
+{"dtype":"u32","expected":1,"family":"switch","index":1,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[1]}
+{"dtype":"u32","expected":"SwitchIndexOutside","family":"switch","index":2,"literal":"SwitchIndexOutside/index","prefix":["event A"],"test":"two branches","visited":[]}
+{"dtype":"u64","expected":0,"family":"switch","index":0,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[0]}
+{"dtype":"u64","expected":1,"family":"switch","index":1,"literal":"accept","prefix":["event A"],"test":"two branches","visited":[1]}
+{"dtype":"u64","expected":"SwitchIndexOutside","family":"switch","index":2,"literal":"SwitchIndexOutside/index","prefix":["event A"],"test":"two branches","visited":[]}
+{"expected":"NotExact","family":"cast","operand":1.5,"target":"u64","test":"cast@1"}
+{"expected":0,"family":"cast","operand":-0.5,"target":"u64","test":"cast@2"}
+{"expected":"NotExact","family":"cast","operand":-0.6,"target":"u64","test":"cast@2"}
+{"expected":18446744073709549568,"family":"cast","operand":18446744073709549568,"target":"u64","test":"cast@2"}
+{"expected":"NotExact","family":"cast","operand":18446744073709551616,"target":"u64","test":"cast@2"}
+{"bit":1,"expected":"IntegerOverflow before body","family":"scalar","operand":[0,1,2,3],"shift":1,"test":"negated roll shift to u32"}
+{"bit":0,"expected":[3,0,1,2],"family":"scalar","operand":[0,1,2,3],"shift":-1,"test":"negated roll shift to u32"}
+{"expected":"bit 1, empty result, no fault","family":"rules","test":"map[1,0] zero lanes, child checked integer add"}
+{"expected":"visits 2,1,0 and output in input order","family":"rules","test":"scan reverse axis 1, shape [2,3], identity lane"}
+{"expected":"LoopBoundExceeded before third body","family":"rules","test":"while maximum 2, test true"}
+{"expected":-3,"family":"rules","test":"quot(-7,3)"}
+{"expected":2,"family":"rules","test":"mod(-7,3)"}
+{"expected":"DivisorNotPositive","family":"rules","test":"mod(1,0)"}
+{"expected":1,"family":"rules","test":"where(NaN,1,2)"}
+{"expected":"+0","family":"rules","test":"reduce_max([-0,+0])"}
+{"expected":"EmptyAxis","family":"rules","test":"reduce_max([])"}
+{"expected":9,"family":"rules","test":"reduce_sum([],start=9)"}
+{"expected":"IndexOutside","family":"rules","test":"index([1],1)"}
+{"expected":"OpaqueFault","family":"rules","test":"opaque worker reports its fault"}
+{"expected":"only A commits","family":"rules","test":"event A, guard fails, event B"}
+{"expected":"refuse","family":"rules","test":"split count 0"}
+{"expected":"LimitExceeded","family":"rules","test":"split count 65537"}
+{"expected":"can_stop 0, strict 1","family":"rules","test":"cond passthrough child forced strict by its sibling"}
+{"expected":"DefinitionInvalid/binders","family":"rules","test":"one row add(E,E) and unused sqrt(E), E floats"}
+{"expected":"accept","family":"rules","test":"identity and unused sqrt(E), E floats"}
+{"expected":"DefinitionInvalid/binders","family":"rules","test":"identity and unused sqrt(E), E includes i32"}
+{"expected":"Unsupported/open program","family":"rules","test":"unobserved private operation in untaken program arm"}
+{"expected":"ShapeMismatch before first row","family":"rules","test":"input dimension N and entry divisible(N,2), N=3"}
+{"expected":"no check at root","family":"rules","test":"assume divisible(N,2) at program root, N=3"}
+{"expected":"ShapeMismatch/shape","family":"rules","test":"length-only open product without conditioned equality"}
+{"expected":"accept, checked equality remains","family":"rules","test":"D vs H*W with conditioned(D,H*W,[])"}
+{"expected":"ShapeMismatch/shape","family":"rules","test":"shapes [N,2] and [M,3] for where"}
+{"expected":"DefinitionInvalid/rule","family":"rules","test":"negative exponent or negative bit index"}
+{"expected":"DefinitionInvalid/rule","family":"rules","test":"stride([2],1)"}
+{"expected":[0,1],"family":"rules","test":"emit two rounds, local r shadows outer 9"}
+{"expected":"refuse","family":"rules","test":"one body called with repeat lengths 1 and 2"}
+{"expected":"ProfileUnknown/profile","family":"rules","test":"old profile opened by new reader"}
+{"expected":"retain bytes or original read-only","family":"rules","test":"optional unknown metadata"}
+{"expected":"refuse","family":"rules","test":"file scale 0 or nonfinite"}
+{"expected":"refuse","family":"rules","test":"nonfinite decoded weight"}
+{"expected":"IndexOutside","family":"rules","test":"codebook index outside K"}
+{"expected":"NotExact","family":"rules","test":"group difference inexact in F"}
+{"expected":"SettingInvalid","family":"rules","test":"digits with twos and base 3"}
+{"expected":"accept","family":"rules","test":"unused object in store"}
+{"expected":"refuse","family":"rules","test":"unused object in proof list"}
+{"expected":"off","family":"rules","test":"learning write"}
+{"bits":["number",[["u64"],"0xffffffffffffff7f"]],"expected":"within setting bounds","family":"weight-setting","test":"digits.base"}
+{"bits":["number",[["u64"],"0x0000000000000080"]],"expected":"SettingInvalid/type","family":"weight-setting","test":"digits.base"}
+{"bits":["number",[["u64"],"0xffffffffffffff7f"]],"expected":"within setting bounds","family":"weight-setting","test":"group_dequantize.group"}
+{"bits":["number",[["u64"],"0x0000000000000080"]],"expected":"SettingInvalid/type","family":"weight-setting","test":"group_dequantize.group"}
+{"choice":["f64","f64"],"expected":0,"family":"binders","first_use":["In","Out"],"promises":[1,0,1,1],"test":"convert [Out,In] declaration","transposed":"NotApproved/promise","wrong_numbering":"DefinitionInvalid/binders"}
+{"choice":["f64","i32"],"expected":1,"family":"binders","first_use":["In","Out"],"promises":[1,0,1,1],"test":"convert [Out,In] declaration","transposed":"NotApproved/promise","wrong_numbering":"DefinitionInvalid/binders"}
+{"choice":["i32","f64"],"expected":0,"family":"binders","first_use":["In","Out"],"promises":[1,0,1,1],"test":"convert [Out,In] declaration","transposed":"NotApproved/promise","wrong_numbering":"DefinitionInvalid/binders"}
+{"choice":["i32","i32"],"expected":0,"family":"binders","first_use":["In","Out"],"promises":[1,0,1,1],"test":"convert [Out,In] declaration","transposed":"NotApproved/promise","wrong_numbering":"DefinitionInvalid/binders"}
+{"dtype":"f64","expected":"accept","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"f64","expected":"accept","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"f64","expected":"accept","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"f64","expected":"accept","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"f32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"f32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"f32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"f32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"bf16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"bf16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"bf16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"bf16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"f16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"f16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"f16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"f16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"i64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"i64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"i64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"i64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"i32","expected":"accept","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"i32","expected":"accept","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"i32","expected":"accept","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"i32","expected":"accept","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"i16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"i16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"i16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"i16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"i8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"i8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"i8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"i8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"u64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"u64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"u64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"u64","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"u32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"u32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"u32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"u32","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"u16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"u16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"u16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"u16","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"u8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"u8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"u8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"u8","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"dtype":"bool","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"direct","test":"domain f64 and i32"}
+{"dtype":"bool","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"used","test":"domain f64 and i32"}
+{"dtype":"bool","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"unused","test":"domain f64 and i32"}
+{"dtype":"bool","expected":"Unsupported/element type","family":"binders","lengths":[0,1,3],"site":"shared child","test":"domain f64 and i32"}
+{"expected":[],"family":"rotate_left","operands":["f64","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f64","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f32","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bf16","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["f16","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i64","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i32","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i16","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["i8","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u64","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":["u32"],"family":"rotate_left","operands":["u32","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u32","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u16","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["u8","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","f64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","f32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","bf16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","f16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","i64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","i32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","i16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","i8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","u64"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","u32"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","u16"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","u8"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"expected":[],"family":"rotate_left","operands":["bool","bool"],"test":"unused result","try_results":["f64","f32","bf16","f16","i64","i32","i16","i8","u64","u32","u16","u8","bool"]}
+{"condition":"exists and allowed","expected":"value","family":"side","test":"revision address"}
+{"condition":"never present","expected":"absent","family":"side","test":"revision address"}
+{"condition":"edited away","expected":"detached","family":"side","test":"revision address"}
+{"condition":"unknown kind","expected":"unsupported","family":"side","test":"revision address"}
+{"condition":"no right","expected":"refused","family":"side","test":"revision address"}
+{"expected":"refused, name both sites","family":"side","test":"two matching sites"}
