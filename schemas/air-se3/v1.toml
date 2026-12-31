@@ -68,6 +68,9 @@ constraint_only_lengths = 6
 sources_per_length = 2
 instructions = 256
 rule_items = 256
+rule_operations = 4194304
+rule_visits = 2097152
+rule_live_bytes = 1048576
 faults = 16
 commuting_pairs = 256
 promises = 28561
@@ -838,7 +841,7 @@ when = "The schema digest is not the one this reader was built for."
 phase = 2
 name = "LimitExceeded"
 reason = "count or length"
-when = "A count, a length or a depth is over its limit."
+when = "An encoded value exceeds text, rule_text, literal_bytes, preimage_bytes, axes, ports, results, children, channels, settings, setting_items, elements, domain, lengths, constraints, sources_per_length, instructions, rule_items, faults, commuting_pairs, promises, dependencies, states, exchange_rows, type_depth, length_depth or expression_depth, or a submitted region exceeds rows."
 [[refusal]]
 phase = 2
 name = "Malformed"
@@ -995,9 +998,14 @@ reason = "floor"
 when = "A signature port has a floor where none is allowed or a floor that is not a float format."
 [[refusal]]
 phase = 4
+name = "LimitExceeded"
+reason = "count or length"
+when = "A metadata list or shape generated while checking a definition exceeds rule_items, including in a repeat or emit count."
+[[refusal]]
+phase = 4
 name = "PortMismatch"
 reason = "count"
-when = "A result count in a definition is zero, exceeds the limit or disagrees with the rule."
+when = "A repeat or emit count in a definition is zero, exceeds results or disagrees with the rule."
 [[refusal]]
 phase = 5
 name = "Unsupported"
@@ -1007,7 +1015,7 @@ when = "An operation or a form this profile does not hold."
 phase = 5
 name = "PortMismatch"
 reason = "count"
-when = "Another number of operands, results, children or settings than the signature gives."
+when = "Another number of operands, results, children or settings than the signature gives, or a repeat or emit count outside 1 through results."
 [[refusal]]
 phase = 5
 name = "PortMismatch"
@@ -1017,7 +1025,7 @@ when = "A role where it may not stand, or a port with a name inside a program."
 phase = 5
 name = "SettingInvalid"
 reason = "type"
-when = "A setting of another type, outside its range, absent where it is required, or an instance where none is allowed."
+when = "A setting of another type, outside its range (including a count above split), absent where it is required, or an instance where none is allowed."
 [[refusal]]
 phase = 5
 name = "AxisRepeated"
@@ -1092,7 +1100,7 @@ when = "A product of lengths leaves i64, also beside a length 0."
 phase = 5
 name = "StateMisused"
 reason = "state"
-when = "A State used as a plain value or as a constant of map, scan or while, a state link that does not fit, or a State holding a Key with a delay other than 1 or a reset other than never."
+when = "A State used as a plain value or as a constant of map, scan or while, a delay below minimum_delay, a state link that does not fit, or a State holding a Key with a delay other than 1 or a reset other than never."
 [[refusal]]
 phase = 5
 name = "KeyReused"
@@ -1119,6 +1127,11 @@ phase = 5
 name = "NotCanonical"
 reason = "spelling"
 when = "In a scope or in entry a conditioned constraint without a premise where equal can stand."
+[[refusal]]
+phase = 5
+name = "LimitExceeded"
+reason = "count or length"
+when = "A generated metadata list or shape exceeds rule_items at row step 5 (repeat or emit count) or 11 (rule or reduction), or an expansion at step 11 exceeds rule_operations, rule_visits or rule_live_bytes."
 [[refusal]]
 phase = 5
 name = "LimitExceeded"
