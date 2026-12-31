@@ -101,7 +101,11 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
         }
         if kind == CallKind::Run {
             call.seed = Some(9);
-            call.repeats = Some(if broken == "zero" { 0 } else { 2 });
+            call.repeats = Some(match broken {
+                "zero" => 0,
+                "single" => 1,
+                _ => 2,
+            });
             let val = |name: &str, x: f32| Value {
                 name: Some(name.into()),
                 element: Some(ElementType::F32 as i32),
@@ -119,6 +123,9 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
                     0.5,
                 ),
             ];
+            if broken == "nonfinite" {
+                call.inputs[1] = val("input.0", f32::INFINITY);
+            }
             if matches!(broken, "tuple" | "nested") {
                 call.inputs = vec![val("input.0", 0.75)];
                 if broken == "tuple" {
@@ -267,5 +274,82 @@ fn the_worker_runs_64_nested_regions() {
         matches!(replies.as_slice(), [Message::Final(f)]
             if f.outcome() == Outcome::Refused && f.reason().contains("more than 64 levels deep")),
         "{replies:?}"
+    );
+}
+
+#[test]
+fn only_the_last_run_is_reported_once_even_after_unload() {
+    use CallKind::*;
+    let messages = run(
+        &[Report, Load, Run, Run, Unload, Report, Report],
+        "nonfinite",
+    );
+    let [
+        Message::Heartbeat(before),
+        Message::Capture(_),
+        Message::Capture(_),
+        Message::Capture(a),
+        Message::Capture(b),
+        Message::Heartbeat(after),
+        Message::Heartbeat(again),
+        Message::Final(last),
+    ] = messages.as_slice()
+    else {
+        panic!("{messages:?}")
+    };
+    assert_eq!(last.outcome(), Outcome::Complete);
+    assert!(before.report.is_none() && again.report.is_none());
+    for beat in [before, after, again] {
+        assert!(
+            matches!(&beat.used[..], [charge] if charge.meter() == Meter::WallNanoseconds && charge.amount.is_some())
+        );
+    }
+    let r = after.report.as_ref().unwrap();
+    assert_eq!(
+        (a.case(), b.case(), r.case, r.repeats),
+        (1, 1, Some(1), Some(2))
+    );
+    assert_eq!((a.nonfinite(), b.nonfinite()), (2, 2));
+    assert_eq!(r.nonfinite, Some(a.nonfinite() + b.nonfinite()));
+    let (median, p95) = (r.median_half_ns.unwrap(), r.p95_ns.unwrap());
+    // For two repeats the median in half nanoseconds is the sum of their times.
+    assert!(p95 <= median && median <= r.wall_ns.unwrap());
+    assert!(r.wall_ns() <= after.used[0].amount());
+    assert_eq!((r.peak_rss, r.peak_footprint), (None, None));
+    assert_eq!(r.device(), "cpu");
+    assert_eq!(
+        r.backend_version(),
+        concat!("mf-reference ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn a_single_repeat_and_a_refused_load() {
+    use CallKind::*;
+    let messages = run(&[Load, Run, Report], "single");
+    let [
+        Message::Capture(c),
+        Message::Heartbeat(h),
+        Message::Final(f),
+    ] = messages.as_slice()
+    else {
+        panic!("{messages:?}")
+    };
+    assert_eq!(f.outcome(), Outcome::Complete);
+    let r = h.report.as_ref().unwrap();
+    assert_eq!(
+        (r.case, r.repeats, r.nonfinite),
+        (Some(0), Some(1), Some(0))
+    );
+    assert_eq!(r.case, c.case);
+    assert_eq!(r.median_half_ns, Some(2 * r.p95_ns.unwrap()));
+    assert_eq!(r.wall_ns, r.p95_ns);
+
+    // A refused load terminates the stream even with an unreported run.
+    let messages = run(&[Load, Run, Load], "reload");
+    assert!(
+        matches!(messages.as_slice(), [Message::Capture(_), Message::Capture(_), Message::Final(f)]
+        if f.outcome() == Outcome::Refused && f.reason() == "AlreadyLoaded"),
+        "{messages:?}"
     );
 }
