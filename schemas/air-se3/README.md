@@ -720,6 +720,35 @@ A fault is part of the meaning. A stop by a budget, a missing device, a broken c
 
 `[limit]` holds the largest allowed value. The largest value passes, one more is refused with `LimitExceeded`. `text`, `rule_text` and `literal_bytes` count bytes. `type_depth`, `length_depth` and `expression_depth` count nested values of `type`, `dim` or `constraint`, and `expr` or `expr_type`. A value without one of its kind inside has depth 1. A reader checks a count before it allocates. It works without recursion of the machine, so that the depth of a hostile record cannot break it. A user or a request may set lower limits. They are no part of the format, and their refusal says so.
 
+#### One rule expansion
+
+Check all three limits before expanding a rule at one use. At the first excess refuse with `LimitExceeded`, reason `count or length` (phase 2). Stop without a claim. This refusal is not a fault and gives no value. Check before adding or multiplying counts so that overflow cannot make a count pass.
+
+Start fresh for each use. Count the signature repeat and the emit count once each when present, then the ordered rule through its last invocation, then the separate reduction expression if present. Stop at the first decided failure. Follow section 5.7 for open values. Count only reached parts, left to right. For an undecided choice with a symbolic condition count both arms in order. Count an invocation once, leaving out the work inside the body. Decoding, matching the signature, proving a definition at registration, the surrounding graph and tensor data are outside the count.
+
+**Visits.** Count one for each entry into an expression, including a leaf, each table instruction, each result compared by `gives`, each argument in each round, each invocation and the reduction marker. For `match` and `elementwise` count one visit to the form and one invocation. Count repeated children every time, even if an implementation shares them. In `each` and `keep` visit the body anew for each entry.
+
+**Operations.** Count one per visit. Add the following charges. Other scalar work is included in the visit.
+
+- One per immediate item of a list read by `shape`, `declared`, `setting` or `local`, produced by `list` or `range`, or consumed by `each`, `keep`, `product` or `permutation`.
+- For `stride` count each item of the whole source for the product check and each item after the index again. For `find` count items through the first hit or undecided comparison inclusive, else the whole list.
+- For list equality, each comparison by `gives` and each unordered pair of operand and result shapes in `elementwise`, count each pair of entries when the lengths agree and zero entries otherwise. For `elementwise` also count every axis of every operand and result for flattening.
+- For each view count each source axis, each group and each digit once.
+
+**Live bytes.** Take the largest sum held at once. Charge eight bytes for each scalar, Boolean, reference to an open value, expression frame and list length. A digit takes sixteen bytes. A list owns its items recursively, even on a read. Count no host overhead or further headers.
+
+- Keep every operand shape, declared result shape and setting throughout. Count one shape per port, an empty list for each Key.
+- Keep an expression frame and all direct child results until the parent result is built, then replace them by that result. A loop entry holds one word while its body runs.
+- Release the repeat count after checking it. Keep the emit count, each `let` value and the opened shape `[2]` to the end of the table. Release `need` and `gives` values after checking. Keep the round index when counted and all arguments through the invocation, then release them. Reduction starts again with just the original shapes and settings.
+
+These examples test one counter at a time. The counters have no field in the record. The byte comparison includes one byte over even though whole values use multiples of eight.
+
+| Counter | Passes | Refused with `LimitExceeded`, reason `count or length` |
+|---|---:|---:|
+| `rule_operations` | 4194304 | 4194305 |
+| `rule_visits` | 2097152 | 2097153 |
+| `rule_live_bytes` | 1048576 | 1048577 |
+
 ### 13.5 Private test operations
 
 `mf.test/emit@1`, `mf.test/same@1` and the fault `WriteRefused` stand only in the worked record of `examples-v1.txt`. No published profile holds them. They are no registration of the inventory operation `emit`.
