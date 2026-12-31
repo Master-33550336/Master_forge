@@ -714,4 +714,69 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn unchosen_boolean_settings_need_no_expansion() {
+        let mut settings = vec![None; 256];
+        let branches = (1..256)
+            .map(|i| {
+                Expr::Choose(
+                    Box::new(Expr::Or(
+                        Box::new(Expr::Setting(0)),
+                        Box::new(Expr::Setting(i)),
+                    )),
+                    Box::new(Expr::Int(1)),
+                    Box::new(Expr::Int(0)),
+                )
+            })
+            .collect();
+        let choice = Expr::Product(Box::new(Expr::List(ExprType::Int, branches)));
+        settings[0] = Some(Setting::Number(DType::Bool, vec![1]));
+        assert_eq!(arity(&choice, &settings), Ok(1));
+        settings[0] = Some(Setting::Number(DType::Bool, vec![0]));
+        assert_eq!(arity(&choice, &settings), Err(invalid()));
+    }
+
+    #[test]
+    fn the_last_round_of_a_key_split_keeps_its_actual_number() {
+        let key = Type::Key("threefry2x32".into(), 1);
+        let m = meaning("core.key/rng_split@1").unwrap().bytes();
+        let t = arg(field(m, 6), 0);
+        let outputs = vec![key.clone(); 513];
+        let settings = [Some(Setting::Number(
+            DType::U64,
+            513u64.to_le_bytes().to_vec(),
+        ))];
+        assert_eq!(
+            check(t, std::slice::from_ref(&key), &outputs, &settings),
+            Ok(false)
+        );
+        use boundary::sum;
+        let mut instructions = items(field(t, 1)).collect::<Vec<_>>();
+        let emit = instructions.pop().unwrap();
+        let args = arg(emit, 1);
+        let scalar = field(args, 1);
+        let round = arg(scalar, 1);
+        let number = |i: i64| sum(0, &[&i.to_le_bytes()]);
+        let bad = sum(18, &[&number(1), &number(0)]);
+        for hit in [256, 271, 512, 513] {
+            let guard = sum(20, &[round, &number(hit)]);
+            let chosen = sum(25, &[&guard, &bad, round]);
+            let number_arg = sum(1, &[arg(scalar, 0), &chosen]);
+            let changed = sum(4, &[arg(emit, 0), &tuple(&[field(args, 0), &number_arg])]);
+            let mut rows = instructions.clone();
+            rows.push(&changed);
+            let program = tuple(&[field(t, 0), &tuple(&rows)]);
+            Value::read("table", &program).unwrap();
+            let expected = if hit == 513 {
+                Ok(false)
+            } else {
+                Err(invalid())
+            };
+            assert_eq!(
+                check(&program, std::slice::from_ref(&key), &outputs, &settings),
+                expected
+            );
+        }
+    }
 }

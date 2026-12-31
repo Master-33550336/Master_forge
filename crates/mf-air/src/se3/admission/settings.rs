@@ -162,4 +162,16 @@ mod tests {
             None
         ));
     }
+
+    #[test]
+    fn the_reader_requires_the_complete_setting_list() {
+        let m = meaning("core.scalar/sqrt@1").unwrap().bytes();
+        let sig = decode::signature(field(m, 4));
+        let unexpected = tuple(&[&tuple(&[&boundary::unit(0)]), &boundary::unit(0)]);
+        Value::read("attributes", &unexpected).unwrap();
+        assert_eq!(
+            check(m, &sig, &unexpected, &[], &Scope::default(), &[], false),
+            Err(count())
+        );
+    }
 }

@@ -148,7 +148,15 @@ impl Environment<'_> {
     }
 }
 
-pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
+pub(super) fn check(m: &[u8], sig: &Signature, registered: &[u8]) -> Result<()> {
+    let signature_known = field(registered, 4) == field(m, 4);
+    let table_known = signature_known && field(registered, 6) == field(m, 6);
+    let count_value = |e: &Expr, proven: bool| {
+        if !proven && !matches!(e, Expr::Int(_)) {
+            return Err(invalid());
+        }
+        table::known_count(e, sig)
+    };
     let defaults = items(field(m, 5)).map(tag).collect();
     let mut env = Environment {
         signature: sig,
@@ -159,7 +167,7 @@ pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
     };
     let repeat = if let [ResultRule::Repeat(_, e)] = sig.results.as_slice() {
         env.expect(e, Int)?;
-        table::known_count(e, sig)?
+        count_value(e, signature_known)?
     } else {
         Some(sig.results.len())
     };
@@ -237,7 +245,7 @@ pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
                         outputs: false,
                     };
                     counts.expect(&times, Int)?;
-                    let rounds = table::known_count(&times, sig)?;
+                    let rounds = count_value(&times, table_known)?;
                     if matches!((rounds, repeat), (Some(a),Some(b)) if a != b) {
                         return Err(count());
                     }
@@ -265,7 +273,7 @@ pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
             _ => return Err(invalid()),
         }
     }
-    if !emitted {
+    if !emitted || !table_known {
         return Err(invalid());
     }
     Ok(())

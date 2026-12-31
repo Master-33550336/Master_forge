@@ -227,16 +227,10 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
         return Err(error("ShapeMismatch", "multiple length sources"));
     }
     boundary.scope.validate(&[])?;
-    rules::check(m, &sig)?;
-    // The proof for a table is bound to its instructions and signature.
-    // An unregistered replacement has no proof of its views or accesses.
-    let registered = meaning(&name);
-    if form == 3
-        && !registered
-            .is_some_and(|r| field(r.bytes(), 6) == rule && field(r.bytes(), 4) == field(m, 4))
-    {
-        return Err(invalid("rule"));
-    }
+    // Only built-in rules have a registration proof. Do not run a caller's
+    // expressions, even to work out how many results a rule would emit.
+    let registered = meaning(&name).ok_or_else(unsupported)?.bytes();
+    rules::check(m, &sig, registered)?;
     let mut deps = vec![];
     let mut add = |kind, digest: &[u8]| {
         let value = tuple(&[&boundary::unit(kind), digest]);
@@ -290,7 +284,7 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
         }
         previous = Some(p);
     }
-    if !registered.is_some_and(|registered| registered.bytes() == m) {
+    if registered != m {
         return Err(if form == 3 {
             invalid("rule")
         } else {
@@ -599,5 +593,97 @@ mod mutations {
         let instructions = field_changed(instructions, i, &emit);
         let changed = field_changed(m, 6, &sum(3, &[&field_changed(t, 1, &instructions)]));
         refusal(&changed, "DefinitionInvalid", "rule");
+    }
+    #[test]
+    fn signature_constraints_are_checked_before_the_table_rule() {
+        let m = meaning("core.tensor/matmul@1").unwrap().bytes();
+        let sig = field(m, 4);
+        let length = |n: u64| sum(0, &[&n.to_le_bytes()]);
+        let literal = |n: i64| sum(1, &[&n.to_le_bytes()]);
+        let scale = |d: &[u8]| sum(3, &[&(1i64 << 32).to_le_bytes(), d]);
+        let empty = tuple(&[&literal(3), &sum(1, &[&literal(2)])]);
+        for (constraint, name, reason) in [
+            (
+                sum(2, &[&length(0), &empty]),
+                "ShapeMismatch",
+                "empty range",
+            ),
+            (
+                sum(1, &[&length(0), &0i64.to_le_bytes()]),
+                "ShapeMismatch",
+                "shape",
+            ),
+            (
+                sum(0, &[&length(0), &scale(&scale(&length(1)))]),
+                "ProductTooLarge",
+                "i64",
+            ),
+            (
+                sum(3, &[&length(0), &length(1), &tuple(&[])]),
+                "NotCanonical",
+                "spelling",
+            ),
+        ] {
+            let changed = field_changed(sig, 5, &tuple(&[&constraint]));
+            refusal(&field_changed(m, 4, &changed), name, reason);
+        }
+    }
+
+    #[test]
+    fn the_registry_is_closed_to_new_names_and_versions() {
+        for name in [
+            "core.tensor/matmul@1",
+            "core.tensor/square@1",
+            "core.tensor/reshape@1",
+        ] {
+            let m = meaning(name).unwrap().bytes();
+            refusal(&field_changed(m, 1, b"example"), "Unsupported", "operation");
+            refusal(
+                &field_changed(m, 3, &2u32.to_le_bytes()),
+                "Unsupported",
+                "operation",
+            );
+        }
+    }
+
+    #[test]
+    fn unregistered_count_expressions_are_never_run() {
+        let m = meaning("core.key/rng_split@1").unwrap().bytes();
+        let signature = field(m, 4);
+        let port = arg(field(field(signature, 2), 0), 0);
+        let zero = sum(0, &[&0i64.to_le_bytes()]);
+        // A computed zero would fail the count check if the evaluator ran.
+        let computed = sum(15, &[&zero, &zero]);
+        let repeated = sum(2, &[port, &computed]);
+        let changed = field_changed(m, 4, &field_changed(signature, 2, &tuple(&[&repeated])));
+        refusal(&changed, "DefinitionInvalid", "rule");
+        refusal(
+            &field_changed(&changed, 1, b"example"),
+            "Unsupported",
+            "operation",
+        );
+        let t = arg(field(m, 6), 0);
+        let rows = field(t, 1);
+        let emit = field(rows, 3);
+        for n in [0i64, 65537] {
+            let bad = sum(0, &[&n.to_le_bytes()]);
+            let repeated = sum(2, &[port, &bad]);
+            let changed = field_changed(signature, 2, &tuple(&[&repeated]));
+            refusal(&field_changed(m, 4, &changed), "PortMismatch", "count");
+            let other = sum(4, &[&sum(1, &[&bad]), arg(emit, 1)]);
+            let changed = field_changed(t, 1, &field_changed(rows, 3, &other));
+            refusal(
+                &field_changed(m, 6, &sum(3, &[&changed])),
+                "PortMismatch",
+                "count",
+            );
+        }
+        let other = sum(4, &[&sum(1, &[&computed]), arg(emit, 1)]);
+        let changed = field_changed(t, 1, &field_changed(rows, 3, &other));
+        refusal(
+            &field_changed(m, 6, &sum(3, &[&changed])),
+            "DefinitionInvalid",
+            "rule",
+        );
     }
 }
