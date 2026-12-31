@@ -9,7 +9,7 @@ use std::{
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
-use fixture::AddFixture;
+pub(super) use fixture::AddFixture;
 mod layout;
 mod pack;
 mod publish;
@@ -21,7 +21,7 @@ pub use uses::{Inverse, Use, Uses};
 #[cfg(test)]
 mod refusals;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 type Result<T> = std::result::Result<T, Error>;
 type Data = Vec<u8>;

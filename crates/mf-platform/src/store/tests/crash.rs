@@ -30,6 +30,17 @@ pub(super) fn child(root: &Path, action: &str) {
     let mut store = Store::open(root, Grant::fixed(DOMAIN), config()).unwrap();
     match action {
         "open" => (),
+        "record" => {
+            let first = store.snapshot().unwrap().head(PROJECT).unwrap();
+            let parent = store
+                .snapshot()
+                .unwrap()
+                .revision(PROJECT, first.revision.unwrap())
+                .unwrap()
+                .0
+                .id();
+            submit(&mut store, first, Some(parent));
+        }
         "stream" => {
             drop(store);
             let cfg = Config::new(
@@ -627,4 +638,215 @@ fn typed_air_cannot_enter_as_raw_bytes() {
         assert!(store.put(spec, &b"abc"[..], spec.length).is_err());
         assert!(!store.files.path(spec.expected).exists());
     }
+}
+
+fn candidate(generation: u64, parent: Option<ObjectId>) -> (record::Archive, record::Manifest) {
+    let (mut archive, region) = record::tests::chain(300, 6 + generation as usize);
+    let id = archive.pack(&region, record::Summary::default()).unwrap();
+    let root = archive
+        .unpack(id, &mut record::Uses::default(), &record::AddFixture)
+        .unwrap()
+        .root;
+    let lock = archive.put(ObjectType::BLOB, b"registry".to_vec()).unwrap();
+    let source = archive
+        .put(ObjectType::BLOB, vec![generation as u8; 65537])
+        .unwrap();
+    let provenance = archive.put(ObjectType::BLOB, b"example".to_vec()).unwrap();
+    (
+        archive,
+        record::Manifest {
+            parents: parent.into_iter().collect(),
+            generation,
+            record: id,
+            root,
+            lock,
+            source: Some(source),
+            attachments: vec![(1, provenance)],
+        },
+    )
+}
+fn submit(store: &mut Store, prior: Head, parent: Option<ObjectId>) -> Head {
+    let (a, m) = candidate(prior.generation, parent);
+    store
+        .publish_record(
+            record::Publication {
+                project: PROJECT,
+                expected: prior,
+                request: RequestId::from_raw(71 + u128::from(prior.generation)),
+                license: "fixture",
+                manifest: &m,
+            },
+            &a,
+            &record::AddFixture,
+        )
+        .unwrap()
+}
+fn check_record(store: &mut Store, generation: u64) {
+    let head = store.snapshot().unwrap().head(PROJECT).unwrap();
+    assert_eq!(head.generation, generation);
+    let mut parent = None;
+    for n in 0..generation {
+        let id = RevisionId::from_raw(n + 1);
+        let mut uses = record::Uses::default();
+        let revision = store
+            .load_record(PROJECT, id, &mut uses, &record::AddFixture)
+            .unwrap();
+        let (a, m) = candidate(n, parent);
+        assert_eq!(revision.manifest, m);
+        let expected = a.unpack(m.record, &mut uses, &record::AddFixture).unwrap();
+        let root = &revision.regions[&m.record];
+        assert_eq!(root.region, expected.region);
+        assert_eq!(*root.uses, *expected.uses);
+        assert_eq!(revision.regions.len(), 3);
+        for region in revision.regions.values() {
+            assert!(region.uses.validate(&region.region));
+        }
+        parent = Some(ObjectType::MANIFEST.id_of(&m.encode().unwrap()));
+        let (body, old) = store.snapshot().unwrap().revision(PROJECT, id).unwrap();
+        assert_eq!(Some(body.id()), parent);
+        assert!(old.is_none());
+    }
+    assert_eq!(count(&store.db, "receipt"), generation as i64);
+    assert_eq!(count(&store.db, "outbox"), generation as i64);
+}
+
+#[test]
+fn record_reader_process() {
+    require_local_store!();
+    if let Ok(g) = std::env::var("MF_RECORD_TEST_GENERATION") {
+        let dir = std::env::current_dir().unwrap();
+        assert_eq!(
+            dir.parent().unwrap(),
+            fs::canonicalize(std::env::temp_dir()).unwrap()
+        );
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("store-")
+        );
+        let mut store = Store::open(&dir, Grant::fixed(DOMAIN), config()).unwrap();
+        check_record(&mut store, g.parse().unwrap());
+    }
+}
+
+#[test]
+fn record_across_writer_cuts() {
+    require_local_store!();
+    let mut points = sides(&["begin", "commit"]);
+    points.extend(sides(
+        &REVISION
+            .iter()
+            .copied()
+            .filter(|n| *n != "execution_index")
+            .collect::<Vec<_>>(),
+    ));
+    points.extend(
+        [
+            "before stage",
+            "after stage",
+            "partial stream",
+            "after write",
+            "after sync",
+            "before rename",
+            "after rename",
+            "after directory sync",
+            "after guard",
+            "before reply",
+        ]
+        .map(String::from),
+    );
+    for point in &points {
+        let root = Fixture::new();
+        let mut store = seeded(&root);
+        let first = submit(&mut store, Head::EMPTY, None);
+        let parent = store
+            .snapshot()
+            .unwrap()
+            .revision(PROJECT, first.revision.unwrap())
+            .unwrap()
+            .0
+            .id();
+        drop(store);
+        kill_at(&root.0, "record", point);
+        let after = matches!(point.as_str(), "after commit" | "before reply");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::tests::crash::record_reader_process"])
+            .current_dir(&root.0)
+            .env("MF_RECORD_TEST_GENERATION", if after { "2" } else { "1" })
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{point}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut store = open(&root);
+        // Reordered and repeated deliveries return their original heads.
+        assert_eq!(submit(&mut store, first, Some(parent)).generation, 2);
+        assert_eq!(submit(&mut store, Head::EMPTY, None), first);
+        check_record(&mut store, 2);
+    }
+}
+
+#[test]
+fn record_scope_and_generation() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let head = submit(&mut store, Head::EMPTY, None);
+    let id = head.revision.unwrap();
+    let other = ProjectId::from_raw(12);
+    store.create_project(other).unwrap();
+    assert!(
+        store
+            .load_record(other, id, &mut record::Uses::default(), &record::AddFixture)
+            .is_err()
+    );
+    let parent = store
+        .snapshot()
+        .unwrap()
+        .revision(PROJECT, id)
+        .unwrap()
+        .0
+        .id();
+    let (a, mut m) = candidate(1, Some(parent));
+    let publish = |s: &mut Store, project, expected, m: &record::Manifest| {
+        s.publish_record(
+            record::Publication {
+                project,
+                expected,
+                request: RequestId::from_raw(72),
+                license: "fixture",
+                manifest: m,
+            },
+            &a,
+            &record::AddFixture,
+        )
+    };
+    assert!(publish(&mut store, other, Head::EMPTY, &m).is_err());
+    m.generation = 2;
+    assert!(publish(&mut store, PROJECT, head, &m).is_err());
+    m.generation = 1;
+    let correct = m.root;
+    m.root = SemDigest::from_bytes([0; 32]);
+    assert!(publish(&mut store, PROJECT, head, &m).is_err());
+    m.root = correct;
+    m.source = Some(ObjectType::BLOB.id_of(b"absent"));
+    assert!(publish(&mut store, PROJECT, head, &m).is_err());
+    check_record(&mut store, 1);
+    let old = candidate(0, None).1;
+    fs::write(store.files.path(old.record), b"damaged").unwrap();
+    assert!(
+        store
+            .load_record(
+                PROJECT,
+                id,
+                &mut record::Uses::default(),
+                &record::AddFixture
+            )
+            .is_err()
+    );
 }

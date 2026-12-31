@@ -153,7 +153,7 @@ fn frozen_error(title: &str) -> Vec<u8> {
     unhex(lines.find_map(|l| l.strip_prefix("  bytes ")).unwrap())
 }
 
-pub(super) fn chain(n: usize, fanout: usize) -> (Archive, Region) {
+pub(in crate::store) fn chain(n: usize, fanout: usize) -> (Archive, Region) {
     // Complete meaning closure of the add operation of the frozen chain.
     let mut a = Archive::new();
     for line in include_str!("add.txt").lines().skip(1) {

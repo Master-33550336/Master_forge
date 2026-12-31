@@ -1,7 +1,7 @@
 //! Independent semantic identity calculation for the frozen examples.
 //! Only built in the test target. This is not a program checker.
 use super::*;
-pub(super) struct AddFixture;
+pub(in crate::store) struct AddFixture;
 fn list<'a>(items: impl IntoIterator<Item = &'a Data>) -> Data {
     tuple(&items.into_iter().map(Vec::as_slice).collect::<Vec<_>>())
 }
