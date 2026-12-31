@@ -1,8 +1,9 @@
 use super::*;
 
-const EXAMPLES: &str = include_str!("../../../../../schemas/air-storage/examples-v1.txt");
+pub(super) const EXAMPLES: &str =
+    include_str!("../../../../../schemas/air-storage/examples-v1.txt");
 
-fn unhex(s: &str) -> Vec<u8> {
+pub(super) fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
@@ -13,7 +14,7 @@ fn unhex(s: &str) -> Vec<u8> {
 fn numbers_and_page_cuts() {
     for line in EXAMPLES.lines() {
         if line.starts_with("number ") {
-            let (num, bytes) = line[7..].split_once(" bytes ").unwrap();
+            let (num, bytes) = line[7..].rsplit_once(" bytes ").unwrap();
             let value = num.parse().unwrap();
             let mut out = Vec::new();
             number(&mut out, value);
@@ -23,7 +24,7 @@ fn numbers_and_page_cuts() {
             assert_eq!(r.end(), Ok(()));
         } else if line.starts_with("refused number:") {
             let (b, answer) = line
-                .split_once(" bytes ")
+                .rsplit_once(" bytes ")
                 .unwrap()
                 .1
                 .split_once(" answer ")
@@ -124,7 +125,7 @@ fn malformed_pairs() {
 fn frozen_manifest_refusals() {
     let mut n = 0;
     for tri in EXAMPLES.lines().collect::<Vec<_>>().windows(3) {
-        if tri[0].starts_with("refused manifest:") {
+        if tri[0].starts_with("refused manifest:") && !tri[0].contains("(1)") {
             let answer = tri[0].split_once("answer ").unwrap().1;
             let data = unhex(tri[2].trim().strip_prefix("bytes ").unwrap());
             if answer == "DigestMismatch: root" {
@@ -152,7 +153,7 @@ fn frozen_error(title: &str) -> Vec<u8> {
     unhex(lines.find_map(|l| l.strip_prefix("  bytes ")).unwrap())
 }
 
-fn chain(n: usize, fanout: usize) -> (Archive, Region) {
+pub(super) fn chain(n: usize, fanout: usize) -> (Archive, Region) {
     // Complete meaning closure of the add operation of the frozen chain.
     let mut a = Archive::new();
     for line in include_str!("add.txt").lines().skip(1) {

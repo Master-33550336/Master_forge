@@ -462,12 +462,21 @@ impl Files {
         input: impl Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
-        if spec.kind == ObjectType::MANIFEST {
+        if !matches!(spec.kind, ObjectType::BLOB | ObjectType::AIR_SEGMENT) {
             return Err(error(
                 2,
-                "Manifests are not accepted yet. Supply blob or air-segment bytes.",
+                "Typed records need validated publication. Supply blob or air-segment bytes.",
             ));
         }
+        self.put_checked(spec, input, limit)
+    }
+
+    pub(super) fn put_checked(
+        &mut self,
+        spec: ObjectSpec,
+        input: impl Read,
+        limit: Bytes,
+    ) -> Result<VerifiedObject> {
         if spec.length > limit {
             return Err(error(
                 7,

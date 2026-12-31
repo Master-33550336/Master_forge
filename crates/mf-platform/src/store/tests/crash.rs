@@ -243,7 +243,7 @@ fn schema_cut_inventory() {
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
             if published {
-                migration::STEPS.len() as i64
+                migration::LATEST as i64
             } else {
                 0
             }
@@ -293,7 +293,7 @@ fn migration_publication() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            if published { 5 } else { 1 }
+            if published { 8 } else { 1 }
         );
         assert_eq!(tables(&db).contains("execution_index"), published);
         drop(db);

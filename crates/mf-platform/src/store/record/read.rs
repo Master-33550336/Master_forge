@@ -1,0 +1,724 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Profile,
+    Meaning,
+    Region,
+    Code,
+    Component(u64),
+    Children,
+    Links(bool),
+    Summary,
+    Page(ObjectType, usize),
+}
+impl Kind {
+    fn physical(self) -> ObjectType {
+        match self {
+            Self::Meaning => ObjectType::AIR_MEANING,
+            Self::Region => ObjectType::AIR_REGION,
+            Self::Page(t, 0) => t,
+            Self::Page(..) => ObjectType::AIR_LIST,
+            _ => ObjectType::BLOB,
+        }
+    }
+    fn auxiliary(self) -> Option<u64> {
+        match self {
+            Self::Component(_) => Some(0),
+            Self::Children => Some(1),
+            Self::Links(false) => Some(2),
+            Self::Links(true) => Some(3),
+            Self::Summary => Some(6),
+            _ => None,
+        }
+    }
+}
+type Edge = (ObjectId, Kind);
+#[derive(Debug)]
+struct Tree {
+    count: usize,
+    top: Option<(ObjectId, usize, u64)>,
+    empty: u64,
+}
+impl Tree {
+    fn parse(
+        r: &mut Cursor<'_>,
+        ty: ObjectType,
+        limit: usize,
+        edges: &mut Vec<Edge>,
+    ) -> Result<Self> {
+        let count = r.count(limit)?;
+        let level = r.n()?;
+        if count == 0 {
+            return Ok(Self {
+                count,
+                top: None,
+                empty: level,
+            });
+        }
+        if level > 8 {
+            return Err(Error::Limit);
+        }
+        let id = r.id()?;
+        edges.push((id, Kind::Page(ty, level as usize)));
+        Ok(Self {
+            count,
+            top: Some((id, level as usize, r.n()?)),
+            empty: 0,
+        })
+    }
+}
+#[derive(Debug)]
+struct Head {
+    boundary: Data,
+    parameters: Tree,
+    exits: ObjectId,
+    rows: Tree,
+    gaps: Tree,
+    summary: ObjectId,
+}
+#[derive(Clone, Debug)]
+struct WireLink {
+    key: u64,
+    port: Option<u64>,
+    schema: Data,
+}
+#[derive(Debug)]
+enum Value {
+    Plain,
+    Component(ObjectId),
+    Children(Vec<ObjectId>),
+    Links(Vec<WireLink>),
+    Summary(Vec<Data>, Summary),
+    Head(Box<Head>),
+    Parameters(Vec<Data>),
+    Rows(Vec<Packed>),
+    Gaps(Vec<u64>),
+    List(Vec<(ObjectId, u64)>),
+    Meaning(Data, Vec<(ObjectId, [u8; 32])>),
+}
+
+fn language(
+    r: &mut Cursor<'_>,
+    codec: &impl Fn(&str, &[u8]) -> Result<()>,
+    kind: &str,
+) -> Result<Data> {
+    let bytes = r.blob()?;
+    codec(kind, bytes)?;
+    Ok(bytes.to_vec())
+}
+
+fn dictionary<T: Ord>(values: &[T], indices: impl IntoIterator<Item = u64>) -> Result<()> {
+    if values.iter().collect::<BTreeSet<_>>().len() != values.len() {
+        return Err(DICT);
+    }
+    let mut next = 0;
+    for i in indices {
+        if i > next {
+            return Err(DICT);
+        }
+        if i == next {
+            next += 1;
+        }
+    }
+    if next != values.len() as u64 {
+        return Err(DICT);
+    }
+    Ok(())
+}
+
+fn page(
+    r: &mut Cursor<'_>,
+    ty: ObjectType,
+    codec: &impl Fn(&str, &[u8]) -> Result<()>,
+    edges: &mut Vec<Edge>,
+) -> Result<Value> {
+    if ty == ObjectType::AIR_GAPS {
+        let mut gaps = Vec::new();
+        while !r.0.is_empty() {
+            if gaps.len() >= ROWS {
+                return Err(Error::Limit);
+            }
+            gaps.push(r.n()?);
+        }
+        return Ok(Value::Gaps(gaps));
+    }
+    if ty == ObjectType::AIR_PARAMETERS {
+        let types = r.many(PORTS, |r| language(r, codec, "type"))?;
+        let entries = r.many(PORTS, |r| {
+            Ok((
+                r.n()?,
+                language(r, codec, "role")?,
+                language(r, codec, "option(text(text))")?,
+            ))
+        })?;
+        r.end()?;
+        dictionary(&types, entries.iter().map(|p| p.0))?;
+        return Ok(Value::Parameters(
+            entries
+                .into_iter()
+                .map(|(i, role, name)| tuple(&[&types[i as usize], &role, &name]))
+                .collect(),
+        ));
+    }
+    let operations = r.many(ROWS, Cursor::id)?;
+    let results = r.many(MAX_OBJECT, |r| language(r, codec, "port"))?;
+    let children = r.many(ROWS, Cursor::id)?;
+    let inputs = r.many(ROWS, Cursor::id)?;
+    edges.extend(operations.iter().map(|&id| (id, Kind::Component(0))));
+    edges.extend(children.iter().map(|&id| (id, Kind::Children)));
+    edges.extend(inputs.iter().map(|&id| (id, Kind::Links(false))));
+    let rows = r.many(ROWS, |r| {
+        let op = r.n()?;
+        let ports = r.many(PORTS, Cursor::n)?;
+        let attrs = language(r, codec, "attributes")?;
+        let inst = r.flag()?.then(|| r.n()).transpose()?;
+        let kids = r.n()?;
+        let args = r.n()?;
+        if instance(&attrs)? != inst {
+            return Err(Error::Canonical("instance"));
+        }
+        Ok((op, ports, attrs, inst, kids, args))
+    })?;
+    r.end()?;
+    dictionary(&operations, rows.iter().map(|v| v.0 / 2))?;
+    dictionary(&results, rows.iter().flat_map(|v| v.1.iter().copied()))?;
+    dictionary(&children, rows.iter().map(|v| v.4))?;
+    dictionary(&inputs, rows.iter().map(|v| v.5))?;
+    Ok(Value::Rows(
+        rows.into_iter()
+            .map(|(op, ports, attributes, instance, kids, args)| Packed {
+                operation: operations[(op / 2) as usize],
+                strict: op % 2 == 1,
+                results: ports
+                    .into_iter()
+                    .map(|j| results[j as usize].clone())
+                    .collect(),
+                attributes,
+                instance,
+                children: children[kids as usize],
+                inputs: inputs[args as usize],
+            })
+            .collect(),
+    ))
+}
+
+fn parse(
+    kind: Kind,
+    bytes: &[u8],
+    codec: &impl Fn(&str, &[u8]) -> Result<()>,
+) -> Result<(Value, Vec<Edge>)> {
+    let mut r = Cursor(bytes);
+    let mut edges = Vec::new();
+    let mut outer = None;
+    if let Some(k) = kind.auxiliary() {
+        if r.blob()? != AUX {
+            return Err(Error::Header);
+        }
+        r.profile()?;
+        edges.push((profile(), Kind::Profile));
+        if r.n()? != k {
+            return Err(Error::Kind);
+        }
+        let payload = r.blob()?;
+        outer = Some(r);
+        r = Cursor(payload);
+    }
+    let value = match kind {
+        Kind::Profile | Kind::Code => return Ok((Value::Plain, edges)),
+        Kind::Region => {
+            if r.take(7)? != HEADER {
+                return Err(Error::Header);
+            }
+            r.profile()?;
+            edges.push((profile(), Kind::Profile));
+            let boundary = language(&mut r, codec, "region_boundary")?;
+            let parameters = Tree::parse(&mut r, ObjectType::AIR_PARAMETERS, PORTS, &mut edges)?;
+            let exits = r.id()?;
+            edges.push((exits, Kind::Links(true)));
+            let rows = Tree::parse(&mut r, ObjectType::AIR_ROWS, ROWS, &mut edges)?;
+            let gaps = Tree::parse(&mut r, ObjectType::AIR_GAPS, ROWS, &mut edges)?;
+            let summary = r.id()?;
+            edges.push((summary, Kind::Summary));
+            Value::Head(Box::new(Head {
+                boundary,
+                parameters,
+                exits,
+                rows,
+                gaps,
+                summary,
+            }))
+        }
+        Kind::Component(target) => {
+            if r.n()? != target {
+                return Err(Error::Kind);
+            }
+            let id = r.id()?;
+            edges.push((
+                id,
+                match target {
+                    0 => Kind::Meaning,
+                    1 => Kind::Region,
+                    2 => Kind::Code,
+                    _ => return Err(Error::Kind),
+                },
+            ));
+            Value::Component(id)
+        }
+        Kind::Children => {
+            let ids = r.many(PORTS, Cursor::id)?;
+            edges.extend(ids.iter().map(|&id| (id, Kind::Component(1))));
+            Value::Children(ids)
+        }
+        Kind::Links(_) => Value::Links(r.many(PORTS, |r| {
+            let key = r.n()?;
+            let port = (key & 1 != 0).then(|| r.n()).transpose()?;
+            Ok(WireLink {
+                key,
+                port,
+                schema: language(r, codec, "port")?,
+            })
+        })?),
+        Kind::Summary => {
+            let channels = r.many(PORTS, |r| language(r, codec, "channel"))?;
+            let mut flag = || match r.byte()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(Error::Malformed("flag")),
+            };
+            Value::Summary(
+                channels,
+                Summary {
+                    can_stop: flag()?,
+                    nondeterministic: flag()?,
+                },
+            )
+        }
+        Kind::Page(ty, 0) => page(&mut r, ty, codec, &mut edges)?,
+        Kind::Page(ty, level) => {
+            let entries = r.many(ROWS, |r| Ok((r.id()?, r.n()?)))?;
+            edges.extend(
+                entries
+                    .iter()
+                    .map(|&(id, _)| (id, Kind::Page(ty, level - 1))),
+            );
+            Value::List(entries)
+        }
+        Kind::Meaning => {
+            let record = language(&mut r, codec, "meaning")?;
+            let form = r.n()?;
+            let deps = r.many(MAX_OBJECT, |r| Ok((r.n()?, r.id()?)))?;
+            r.end()?;
+            let m = fixed::<17>(&record)?;
+            let expected = fields(m[16])?;
+            let invalid = Error::Canonical("meaning");
+            if form > 3 || u64::from(tag(m[6])?) != form || deps.len() != expected.len() {
+                return Err(invalid);
+            }
+            let mut checks = Vec::new();
+            for ((k, id), e) in deps.into_iter().zip(expected) {
+                let [kind, digest] = fixed(e)?;
+                if k != u64::from(tag(kind)?) || k > 2 {
+                    return Err(invalid);
+                }
+                edges.push((id, Kind::Component(k)));
+                checks.push((id, digest.try_into().map_err(|_| SHORT)?));
+            }
+            Value::Meaning(record, checks)
+        }
+    };
+    r.end()?;
+    if let Some(outer) = outer {
+        outer.end()?;
+    }
+    Ok((value, edges))
+}
+
+type Values = BTreeMap<ObjectId, Value>;
+struct Pages<'a> {
+    leaves: Vec<&'a Value>,
+    ends: Vec<usize>,
+    tree_ok: bool,
+    lists_ok: bool,
+}
+impl Tree {
+    fn pages<'a>(&self, values: &'a Values, cap: usize) -> Result<Pages<'a>> {
+        let mut p = Pages {
+            leaves: vec![],
+            ends: vec![],
+            tree_ok: self.empty == 0,
+            lists_ok: true,
+        };
+        let Some((top, levels, total)) = self.top else {
+            return Ok(p);
+        };
+        let mut entries = vec![(top, total)];
+        p.tree_ok = total == self.count as u64;
+        for _ in 0..levels {
+            let mut next = vec![];
+            let mut ends = vec![];
+            for (id, n) in entries {
+                let Value::List(list) = &values[&id] else {
+                    return Err(TREE);
+                };
+                p.tree_ok &= !list.is_empty()
+                    && n != 0
+                    && list.iter().try_fold(0u64, |s, e| s.checked_add(e.1)) == Some(n);
+                if next.len().saturating_add(list.len()) > cap {
+                    return Err(Error::Limit);
+                }
+                next.extend_from_slice(list);
+                ends.push(next.len());
+            }
+            p.tree_ok &= next.len() > 1;
+            p.lists_ok &= ends
+                == cuts(
+                    &next
+                        .iter()
+                        .map(|(id, _)| id.as_bytes()[0])
+                        .collect::<Vec<_>>(),
+                    true,
+                );
+            entries = next;
+        }
+        let mut count = 0usize;
+        for (id, n) in entries {
+            let value = &values[&id];
+            let k = match value {
+                Value::Parameters(v) => v.len(),
+                Value::Rows(v) => v.len(),
+                Value::Gaps(v) => v.len(),
+                _ => return Err(TREE),
+            };
+            count = count
+                .checked_add(k)
+                .filter(|&v| v <= cap)
+                .ok_or(Error::Limit)?;
+            p.tree_ok &= n != 0 && n == k as u64;
+            p.ends.push(count);
+            p.leaves.push(value);
+        }
+        p.tree_ok &= count == self.count;
+        Ok(p)
+    }
+}
+
+fn links(values: &Values, id: ObjectId) -> Result<&[WireLink]> {
+    match &values[&id] {
+        Value::Links(v) => Ok(v),
+        _ => Err(Error::Kind),
+    }
+}
+fn target(values: &Values, id: ObjectId) -> Result<ObjectId> {
+    match values[&id] {
+        Value::Component(id) => Ok(id),
+        _ => Err(Error::Kind),
+    }
+}
+impl WireLink {
+    fn resolve(&self, r: &Region, shared: &[usize], exits: bool) -> Result<Link> {
+        if self.port == Some(0) {
+            return Err(LINK);
+        }
+        let i = usize::try_from(self.key >> 3).map_err(|_| LINK)?;
+        let port = usize::try_from(self.port.unwrap_or(0)).map_err(|_| LINK)?;
+        let source = match (self.key >> 1) & 3 {
+            0 if port == 0 => Link::Parameter(i),
+            1 if i > 0 => {
+                let index = r.rows.len().checked_sub(i).ok_or(LINK)?;
+                if !exits && shared.binary_search(&index).is_ok() {
+                    return Err(LINK);
+                }
+                Link::Result(index, port)
+            }
+            2 if !exits => Link::Result(*shared.get(i).ok_or(LINK)?, port),
+            _ => return Err(LINK),
+        };
+        if self.schema != r.port(source, r.rows.len())? {
+            return Err(LINK);
+        }
+        Ok(source)
+    }
+}
+
+impl Head {
+    fn expand(&self, values: &Values) -> Result<Region> {
+        let parameters = self.parameters.pages(values, PORTS)?;
+        let rows = self.rows.pages(values, ROWS)?;
+        let gaps = self.gaps.pages(values, ROWS)?;
+        let mut region = Region {
+            boundary: self.boundary.clone(),
+            parameters: vec![],
+            rows: vec![],
+            exits: vec![],
+        };
+        for v in &parameters.leaves {
+            let Value::Parameters(p) = v else {
+                return Err(TREE);
+            };
+            region.parameters.extend_from_slice(p);
+        }
+        let mut packed: Vec<&Packed> = Vec::new();
+        for v in &rows.leaves {
+            let Value::Rows(page) = v else {
+                return Err(TREE);
+            };
+            packed.extend(page);
+        }
+        let yields = boundary(&self.boundary)?;
+        let strict = region.parameters.last().is_some_and(|p| is_strict(p));
+        let exits = links(values, self.exits)?;
+        if strict != yields.last().is_some_and(|p| is_strict(p))
+            || exits.iter().any(|l| is_strict(&l.schema))
+        {
+            return Err(STRICT);
+        }
+        for row in &packed {
+            if row.strict && !strict
+                || row.strict != row.results.last().is_some_and(|p| is_strict(p))
+                || links(values, row.inputs)?
+                    .iter()
+                    .any(|l| is_strict(&l.schema))
+            {
+                return Err(STRICT);
+            }
+        }
+        let mut shared = vec![];
+        let mut gap_hashes = vec![];
+        let mut previous = 0usize;
+        for v in &gaps.leaves {
+            let Value::Gaps(list) = v else {
+                return Err(TREE);
+            };
+            for &n in list {
+                let step = usize::try_from(n).map_err(|_| LINK)?;
+                previous = previous.checked_add(step).ok_or(LINK)?;
+                if step == 0 || previous > packed.len() {
+                    return Err(LINK);
+                }
+                shared.push(previous - 1);
+                gap_hashes.push(gap_hash(n));
+            }
+        }
+        let mut token = region
+            .parameters
+            .len()
+            .checked_sub(1)
+            .filter(|_| strict)
+            .map(Link::Parameter);
+        for (i, row) in packed.iter().enumerate() {
+            let mut inputs: Vec<_> = links(values, row.inputs)?
+                .iter()
+                .map(|l| l.resolve(&region, &shared, false))
+                .collect::<Result<_>>()?;
+            if row.strict {
+                inputs.push(token.ok_or(STRICT)?);
+                token = Some(Link::Result(i, row.results.len() - 1));
+            }
+            let Value::Children(children) = &values[&row.children] else {
+                return Err(Error::Kind);
+            };
+            region.rows.push(Row {
+                meaning: target(values, row.operation)?,
+                attributes: row.attributes.clone(),
+                results: row.results.clone(),
+                children: children
+                    .iter()
+                    .map(|&id| target(values, id))
+                    .collect::<Result<_>>()?,
+                inputs,
+            });
+        }
+        region.exits = exits
+            .iter()
+            .map(|l| l.resolve(&region, &shared, true))
+            .collect::<Result<_>>()?;
+        region.exits.extend(token);
+        if region.exits.len() != yields.len() || region.shared() != shared {
+            return Err(LINK);
+        }
+        region.order()?;
+        let cut = Error::Canonical("cut");
+        if !parameters.lists_ok || parameters.ends != parameter_cuts(&region.parameters) {
+            return Err(cut);
+        }
+        if !parameters.tree_ok {
+            return Err(TREE);
+        }
+        if !rows.lists_ok
+            || !gaps.lists_ok
+            || gaps.ends != cuts(&gap_hashes, false)
+            || rows.ends != row_cuts(packed.iter().copied())
+        {
+            return Err(cut);
+        }
+        if !rows.tree_ok || !gaps.tree_ok {
+            return Err(TREE);
+        }
+        Ok(region)
+    }
+}
+
+// Finish a complete object before opening its first reference. The second
+// pass uses that same walk's postorder, including bodies of definitions.
+impl Archive {
+    fn walk(
+        &self,
+        root: ObjectId,
+        codec: &impl Fn(&str, &[u8]) -> Result<()>,
+    ) -> Result<(Values, Vec<ObjectId>)> {
+        let mut pending = vec![((root, Kind::Region), false)];
+        let mut values = Values::new();
+        let mut seen = BTreeMap::new();
+        let mut visiting = BTreeSet::new();
+        let mut finished = Vec::new();
+        while let Some(((id, kind), done)) = pending.pop() {
+            if done {
+                visiting.remove(&id);
+                finished.push(id);
+                continue;
+            }
+            if visiting.contains(&id) {
+                return Err(Error::Cyclic);
+            }
+            if let Some(previous) = seen.get(&id) {
+                if *previous != kind {
+                    return Err(Error::Kind);
+                }
+                continue;
+            }
+            let (ty, bytes) = self.objects.get(&id).ok_or(Error::Missing)?;
+            if ty.id_of(bytes) != id {
+                return Err(Error::Object);
+            }
+            if *ty != kind.physical() {
+                return Err(Error::Kind);
+            }
+            if bytes.len() > MAX_OBJECT {
+                return Err(Error::Limit);
+            }
+            let (value, edges) = parse(kind, bytes, codec)?;
+            seen.insert(id, kind);
+            visiting.insert(id);
+            values.insert(id, value);
+            pending.push(((id, kind), true));
+            pending.extend(edges.into_iter().rev().map(|edge| (edge, false)));
+        }
+        Ok((values, finished))
+    }
+
+    /// Re-encode a fixture for byte accounting only. This does not
+    /// authorize its use or return any semantic identity.
+    pub fn measure(&self, root: ObjectId) -> Result<BTreeMap<ObjectId, (ObjectType, usize)>> {
+        let (values, order) = self.walk(root, &|kind, b| {
+            if matches!(kind, "port" | "attributes" | "meaning" | "region_boundary") {
+                fields(b)?;
+            } else {
+                fields(b.get(4..).ok_or(SHORT)?)?;
+            }
+            Ok(())
+        })?;
+        let mut out = Self::new();
+        for id in order {
+            let got = match &values[&id] {
+                Value::Plain => out.put(ObjectType::BLOB, self.objects[&id].1.clone())?,
+                Value::Meaning(m, deps) => {
+                    let ids = deps
+                        .iter()
+                        .map(|&(c, _)| target(&values, c))
+                        .collect::<Result<Vec<_>>>()?;
+                    out.meaning(m, &ids)?
+                }
+                Value::Head(h) => {
+                    let r = h.expand(&values)?;
+                    let Value::Summary(_, s) = &values[&h.summary] else {
+                        return Err(Error::Kind);
+                    };
+                    out.pack(&r, *s)?
+                }
+                _ => continue,
+            };
+            if got != id {
+                return Err(Error::Object);
+            }
+        }
+        if out.objects.len() != values.len() {
+            return Err(Error::Object);
+        }
+        Ok(out
+            .objects
+            .into_iter()
+            .map(|(id, (k, b))| (id, (k, b.len())))
+            .collect())
+    }
+
+    pub fn unpack(&self, root: ObjectId, uses: &mut Uses, codec: &impl Language) -> Result<Loaded> {
+        self.checked(root, uses, codec)?
+            .0
+            .remove(&root)
+            .ok_or(Error::Missing)
+    }
+    pub(super) fn checked(
+        &self,
+        root: ObjectId,
+        uses: &mut Uses,
+        codec: &impl Language,
+    ) -> Result<(BTreeMap<ObjectId, Loaded>, BTreeSet<ObjectId>)> {
+        let (values, finished) = self.walk(root, &|kind, b| codec.field(kind, b))?;
+        let mut loaded = BTreeMap::<ObjectId, Loaded>::new();
+        let mut meanings = BTreeMap::new();
+        let mut depths = BTreeMap::new();
+        for id in finished {
+            match &values[&id] {
+                Value::Meaning(record, dependencies) => {
+                    for &(component, want) in dependencies {
+                        let dep = target(&values, component)?;
+                        let got = match &values[&dep] {
+                            Value::Meaning(m, _) => blake3::derive_key("w1 air-se/3 meaning", m),
+                            Value::Head(_) => *loaded[&dep].root.as_bytes(),
+                            Value::Plain => *blake3::hash(&self.objects[&dep].1).as_bytes(),
+                            _ => return Err(Error::Kind),
+                        };
+                        if got != want {
+                            return Err(Error::Root);
+                        }
+                    }
+                    meanings.insert(id, record.clone());
+                }
+                Value::Head(head) => {
+                    let region = head.expand(&values)?;
+                    let depth = region
+                        .rows
+                        .iter()
+                        .flat_map(|r| &r.children)
+                        .map(|id| depths[id] + 1usize)
+                        .max()
+                        .unwrap_or(0);
+                    if depth > 64 {
+                        return Err(Error::Limit);
+                    }
+                    depths.insert(id, depth);
+                    let (digest, summary) = codec.verify(&region, &meanings, &loaded)?;
+                    let Value::Summary(channels, facts) = &values[&head.summary] else {
+                        return Err(Error::Kind);
+                    };
+                    if *facts != summary || *channels != region.channels()? {
+                        return Err(Error::Canonical("summary"));
+                    }
+                    let reverse = uses.rebuild(&region)?;
+                    loaded.insert(
+                        id,
+                        Loaded {
+                            root: digest,
+                            region,
+                            uses: reverse,
+                            summary,
+                        },
+                    );
+                }
+                _ => (),
+            }
+        }
+        Ok((loaded, values.into_keys().collect()))
+    }
+}

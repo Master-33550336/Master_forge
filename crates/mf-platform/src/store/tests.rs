@@ -619,7 +619,7 @@ fn downgrade_fixture(root: &Fixture) {
         DROP INDEX tagged; DROP INDEX ranges; DROP INDEX receipt_event; PRAGMA user_version=1;",
     )
     .unwrap();
-    for table in ["domain", "artifact", "revision", "grant_record"] {
+    for table in ["domain", "artifact", "revision", "grant_record", "object"] {
         let ddl = migration::definitions(migration::STEPS[0])
             .find(|s| s.starts_with(&format!("CREATE TABLE {table} (")))
             .unwrap();

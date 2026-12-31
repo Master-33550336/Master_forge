@@ -189,6 +189,21 @@ impl Store {
         expected: Option<Head>,
         change: Change<'_>,
     ) -> Result<Head> {
+        if change.body.spec.kind == ObjectType::MANIFEST {
+            return Err(error(
+                25,
+                "Publish a typed revision with its verified record.",
+            ));
+        }
+        self.commit_validated(id, expected, change, "air-se/2")
+    }
+    pub(super) fn commit_validated(
+        &mut self,
+        id: ProjectId,
+        expected: Option<Head>,
+        change: Change<'_>,
+        schema: &str,
+    ) -> Result<Head> {
         let prior = expected.ok_or_else(|| {
             error(
                 21,
@@ -321,8 +336,8 @@ impl Store {
             write(
                 &tx,
                 "air_identity",
-                "INSERT INTO air_identity VALUES(?,?,'ordered','air-se/2',?)",
-                params![domain, body.as_bytes(), air.ordered_root.as_bytes()],
+                "INSERT INTO air_identity VALUES(?,?,'ordered',?,?)",
+                params![domain, body.as_bytes(), schema, air.ordered_root.as_bytes()],
             )?;
         }
         write(
