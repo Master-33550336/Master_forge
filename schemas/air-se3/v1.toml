@@ -1988,7 +1988,7 @@ control = "none"
 stops = "0"
 text = "The Key with these two words, word 0 first. Only an approved definition may use it."
 
-# Uses without a rule. They are refused until a rule stands here.
+# Refused uses.
 
 [[refused]]
 use = "state_read"
@@ -2001,7 +2001,7 @@ rule = "An operand of lt or ge, or a condition of where, has a unit."
 [[refused]]
 use = "map_without_slices"
 name = "SettingInvalid"
-rule = "A map has no sliced operand."
+rule = "A map has no sliced operand, even if the result has a known length."
 
 # How each operation of the inventory schemas/inventory/v1.toml is written.
 

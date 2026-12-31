@@ -513,7 +513,7 @@ The text in `v1.toml` is the rule. Shapes named there are checked as in section 
 After these the strict token is the last operand and the last result, if section 9.2 asks for it.
 
 - The settings `carries`, `sequences` and `sliced` are the group sizes. The rest of the operands are the constants. If the sizes and the ports do not fit, it is `PortMismatch`, reason `count`.
-- A `scan` has at least one sequence. A loop over a plain count T reads `positions(T)`. A scan without carries is allowed. A `map` has at least one sliced operand (entry `map_without_slices` of `[[refused]]`). Zero is `SettingInvalid`.
+- A `scan` has at least one sequence. A loop over a plain count T reads `positions(T)`. A scan without carries is allowed. A `map` has at least one sliced operand (entry `map_without_slices` of `[[refused]]`). Use `positions(N)` to map over a count N. A zero count of sliced operands or sequences is `SettingInvalid`, even when a result gives the length. A sliced operand of length 0 is allowed.
 - One `axis` holds for all sequences or sliced operands and is the place of the new axis in every stacked output. The slice and the element of an output have this axis removed. Another layout is an explicit `transpose`. An axis that an operand or an output does not have is `AxisMissing`.
 - The first sequence gives the length T. Every other one, and every stacked output, is checked equal. An open pair is a check of the row, before the first round.
 - The types of a carry, a State or a token are the same before and after. A stacked output is a tensor.
@@ -546,7 +546,7 @@ The operands and results have the shape `[]`. Whole numbers are exact. `add`, `s
 
 ### 7.7 What is refused
 
-`rng_bits`, `bernoulli`, `sample`, `bitcast`, `emit` and `fault` of the inventory have no rule here. They are `Unsupported`. `[[refused]]` lists three uses that wait for a rule.
+`rng_bits`, `bernoulli`, `sample`, `bitcast`, `emit` and `fault` of the inventory have no rule here. They are `Unsupported`. `[[refused]]` lists uses that this version refuses.
 
 ## 8 Nodes
 
@@ -778,9 +778,9 @@ Four rules unpack stored weights inside a program. They are ordinary definitions
 
 ## 18 What is not decided or not here
 
-- How a State is read as a plain value (4.10). Units of a comparison and of a condition (4.3). A `map` without a sliced operand (7.2). All three are refused, each by one entry of `[[refused]]`.
-- Which operations take a unit at all (4.3 and the unit classes), and whether the units of a definition are checked in its body. The start and reset values of a State (10.3) and the least delay (4.7). These stand here as they are now, but may still change.
-- A decision changes the entry or the sentence, the text and the test values, and gives a new schema digest.
+- Reading a State as a plain value (4.10) is refused pending a decision.
+- The unit classes, comparison results, conditions and checks inside definitions (4.3) may still change.
+- The starts and resets of a State (10.3) and its least delay (4.7) may still change.
 - The learning format (14). The numeric rule of a quantizer that rounds in the run: it is built by definitions from `cast@2` and is not registered here.
 - Nodes that nobody reads are refused by the SDK when a design is finished. That is a rule for authors and no rule of this format. A record of another writer drops them after all checks.
 - Timing fields, delivery of events, the test envelope of the private writer, dynamics and interactions of several models, and any claim that a converted model is as good as its source.
