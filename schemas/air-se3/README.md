@@ -133,7 +133,9 @@ Which format covers which: f8e4m3 and f8e5m2 are covered by f16, bf16, f32, f64.
 
 A unit is a text label of a tensor and part of its type. Two units are equal if their bytes are equal. There is no calculation with units. The signature of an operation says for each element variable whether a unit is allowed (section 6.3). If it is, all operands and results of one unit class have the same unit, or none has one.
 
-So `add`, `sub`, `neg`, `where` on its two values, `reduce_sum`, `reduce_max`, `convert` and all moves of elements keep a unit. `mul`, `div`, `square`, `sqrt`, `exp`, `matmul` take no unit. A comparison and a condition with a unit is refused with `UnitMismatch` (entry `comparison_unit` of `[[refused]]`). A Boolean result has no unit.
+`add`, `sub`, `neg`, `reduce_sum`, `reduce_max`, the two values of `where`, `convert`, `cast@1` and all copies and moves of elements (`index`, `stack`, `stop_gradient`, `roll`, `broadcast`, `reshape`, `transpose`) have one unit in and out, or none. The result of `const` may have any unit or none. `lt` and `ge` compare two values of one unit, or two without. `nonzero` takes any unit, because it only asks whether the number is 0. The results of these three never have a unit, also as a float. `mul`, `div`, `square`, `sqrt`, `exp`, `matmul`, `mod`, `quot`, `cast@2` and the weight formats take no unit. A condition of `where`, `cond` and `while` and the index of `switch` have no unit. States, carries, operands and yields of a child keep the unit of their type. A forbidden unit in a signature or on a condition or switch index is `UnitMismatch`. At the test yield of a `while`, check the condition for a unit before comparing its type. Other differences found when comparing whole types in step 10 of section 13.1 stay `ShapeMismatch`, including differences of unit.
+
+The body of a definition is checked for units like every other region, once without a unit and once for each unit class of the definition with a unit in all variables of this class. A row that refuses one of them refuses the definition (`DefinitionInvalid`, reason `binders`).
 
 ### 4.4 Lengths of axes
 
@@ -691,7 +693,7 @@ Step 10 for form 0. Two types are compared as a whole: constructor, element with
 | `call` | the child |
 | `cond`, `switch` | the children in order, each with the operands after the first |
 | `map`, `scan` | no sliced operand or no sequence (`SettingInvalid`, reason `type`). The group sizes against the ports (`PortMismatch`, reason `count`). For each sliced operand or sequence, then each stacked output: it is a tensor with this axis (`AxisMissing`), and its length against the first one. Each carry against its result. The child |
-| `while` | at least one carry, and as many results (`PortMismatch`, reason `count`). Each carry against its result. The test, then the body |
+| `while` | at least one carry, and as many results (`PortMismatch`, reason `count`). Each carry against its result. The test, then the body. A unit on the test yield is `UnitMismatch` before its type comparison |
 | `state_read` | the operand is a State (`StateMisused`). One operand and one result for each part (`PortMismatch`, reason `count`). Check each result against its part in order, including the roles of its axes (`ShapeMismatch`, reason `shape`) (section 4.10) |
 | `state_out` | the first operand is a State (`StateMisused`). One more operand for each part of section 4.10, and one result (`PortMismatch`, reason `count`). Each value against its part. The State against the result |
 | `index` | the operand has an axis (`AxisMissing`). The result has the other axes |
@@ -783,7 +785,6 @@ Four rules unpack stored weights inside a program. They are ordinary definitions
 
 ## 18 What is not decided or not here
 
-- The unit classes, comparison results, conditions and checks inside definitions (4.3) may still change.
 - The starts and resets of a State (10.3) and its least delay (4.7) may still change.
 - The learning format (14). The numeric rule of a quantizer that rounds in the run: it is built by definitions from `cast@2` and is not registered here.
 - Nodes that nobody reads are refused by the SDK when a design is finished. That is a rule for authors and no rule of this format. A record of another writer drops them after all checks.

@@ -1675,7 +1675,7 @@ dialect = "core.scalar"
 name = "lt"
 version = 1
 elements = [
-  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none",
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0",
 ]
 operands = [
   "one E[]",
@@ -1704,7 +1704,7 @@ dialect = "core.scalar"
 name = "ge"
 version = 1
 elements = [
-  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none",
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0",
 ]
 operands = [
   "one E[]",
@@ -1733,7 +1733,7 @@ dialect = "core.scalar"
 name = "nonzero"
 version = 1
 elements = [
-  "E: f64 f32 bf16 f16 bool: none",
+  "E: f64 f32 bf16 f16 bool: 0",
 ]
 operands = [
   "one E[]",
@@ -2018,9 +2018,9 @@ text = "The Key with these two words, word 0 first. Only an approved definition 
 # Refused uses.
 
 [[refused]]
-use = "comparison_unit"
+use = "condition_unit"
 name = "UnitMismatch"
-rule = "An operand of lt or ge, or a condition of where, has a unit."
+rule = "A condition of where, cond or while, or the index of a switch, has a unit."
 [[refused]]
 use = "map_without_slices"
 name = "SettingInvalid"
