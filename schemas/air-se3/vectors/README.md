@@ -43,6 +43,7 @@ short answer separates these two parts.
 | constructors, generated | Compare the typed value with its exact bytes. A constructor can be well formed outside any admitted program. |
 | widths, elements, floors, roles | Compare endpoints, longer spellings, signed zeros, NaN payloads, all float floor pairs and the nine shared-length axis role pairs. |
 | counts, limits | Exercise the stated count or numeric bound in isolation. For a language list repeat the length-prefixed item after the count. Sets give a sorted recipe instead. A count above the cap needs no allocation. Other limits and admission rules still apply. |
+| depth | Decode nested values at depths 64 and 65. Only the region cases ask for full exchange admission. |
 | structure, stored-fields | Delete, add, repeat or swap fields. A swap can produce a different legal value. A nullary case has no field to delete or repeat. A single field has no neighbour to swap. The sole guard tag has an unknown-tag test. |
 | meanings, bodies, opaque | Rebuild all primitives and five weight definitions, including their body exchanges. Opaque worker code is synthetic and unregistered. Its dependency order is checked separately. |
 | graphs | Compare ordered root, view and storage ID. Use the stated context. The two strict passthrough children need their switch context. Long chains have a construction recipe in place of a large exchange. |
@@ -51,7 +52,32 @@ short answer separates these two parts.
 | cuts, layouts | Compute one-based inclusive page ends from deciding bytes. Load the packed bytes and compare logical bytes and both digests. |
 | refusals | Check the first error. `also` identifies a later fault. Use the bytes or the named stored object when supplied. Otherwise submit the specified design or inject both defects at the named check. Cycles start at the graph check after digest validation. The oversized envelope uses zero padding up to the indicated length. |
 | pairs | Compare the stated digest domain, even when a mutation makes the preimage inadmissible. For a type outside the identity domains the plain checksum tests only its bytes. External metadata is supplied separately on the same graph. |
-| scenarios | Run each specified admission, retry, control, length or fault case. Each reader sequence shares one reader. G2-1 through G2-12 use fixture operations where version 1 has no fresh producer. |
+| scenarios | Run each specified admission, retry, control, length or fault case. Each reader sequence shares one reader. Match requests to retries by root. Each fresh answer also applies in isolation. G2-1 through G2-12 use fixture operations where version 1 has no fresh producer. |
+
+For a refusal with two faults, run the two single-fault IDs in `controls` separately.
+Their answers must match the first refusal and `also` in order. A staged case supplies
+inputs at the stated check, with the other checks passing. A pair of identical error
+names can still distinguish the location of the first failure. Compare locations too.
+A storage reader can reach a language refusal during reconstruction. Its `schema`
+identifies the expected answer. For scenarios, `phases` gives the phase per answer field.
+
+Storage counts test the named upper bound alone. The parameter head and the sum
+across leaves use the port limit. Parameter leaves use the row cut limit. A dictionary
+can have no more entries than uses, including all result ports on a page. The size
+limit on a whole object can bind earlier. For the object size cases repeat the given
+byte and test only the size guard. Zero length and size within budget imply no other
+checks passed. Gaps and expanded parameter totals have no count prefix of their own.
+Packed shape uses the rank of the logical tensor. Learning links and site children
+have no writable records in this version.
+
+Split scenarios distinguish the requested repeat count from the declared result list.
+Check the list limit before matching the count. Submit the row before dropping dead
+code or selecting an arm. For an independent node, replace the null field by `prefix`
+followed by `declared` copies of `repeat`, then frame the six fields as a tuple.
+For small cases compare the result to `hex`. A zero-result case checks the row
+before any use of a result. The stored wrapper in retries calls the same child that
+the direct request checks. Its second yield declares f64 for an i32 cast result.
+The passing wrapper keeps both yields i32.
 
 For stored refusals use the given objects list, then apply any ID-to-bytes replacement without
 rehashing. Other changes already have new ancestor IDs. The entry point is the stated stored

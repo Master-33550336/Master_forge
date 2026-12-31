@@ -160,3 +160,267 @@ class Corpus(unittest.TestCase):
             self.assertEqual(len(set(ids)),len(ids),name)
         self.assertEqual({row['refused_use'] for row in self.files['refusals'] if 'refused_use' in row},
                          {'map_without_slices','condition_unit'})
+
+    def test_unambiguous_answers(self):
+        import json
+        seen = {}
+        for row in self.files['refusals']:
+            inputs = {k:v for k,v in row.items() if k not in
+                      ('id','also','name','reason','phase','controls','rule','site')}
+            key = json.dumps(inputs,sort_keys=True)
+            answer = (row.get('phase'),row['name'],row['reason'])
+            self.assertEqual(seen.setdefault(key,answer),answer,row['id'])
+
+    def test_leaf_ends(self):
+        from verify import split_object
+        from itertools import accumulate
+        pool = {r['id']:r for r in self.files['objects']}
+        def parts(key,kind):
+            obj = pool[key]
+            self.assertEqual(obj['kind'],kind)
+            return split_object(kind,bytes.fromhex(obj['hex']))
+        def integer(data):
+            num = 0
+            for i,b in enumerate(data):
+                num |= (b&127) << (7*i)
+                if b<128:
+                    return num
+            self.fail('truncated count')
+        def leaves(kind,key,height):
+            if height:
+                for entry in parts(key,'air-list')[1:]:
+                    children = list(leaves(kind,entry[:32].hex(),height-1))
+                    self.assertEqual(sum(children),integer(entry[32:]))
+                    yield from children
+            else:
+                page = parts(key,kind)
+                yield len(page) if kind=='air-gaps' else integer(page[1 if kind=='air-parameters' else 4])
+        for g in self.files['graphs']:
+            head = parts(g['stored'],'air-region')
+            for kind,index in [('air-parameters',4),('air-rows',7),('air-gaps',9)]:
+                tree = head[index]
+                expected = [] if tree==b'\0' else list(accumulate(leaves(kind,tree[1:33].hex(),tree[0])))
+                self.assertEqual(g['ends'][kind],expected,g['id']+' '+kind)
+
+    def test_packed_faults(self):
+        # Independently inspect both digests and every digit, even on an invalid word.
+        for row in self.files['refusals']:
+            if row.get('stage')!='packed_layout':
+                continue
+            layout = bytes.fromhex(row['hex'])
+            stored = bytes.fromhex(row['stored'])
+            upper,rank,size,kind,base,count,word,first,start,sign = layout[-74:-64]
+            self.assertEqual((rank,kind,count,word,first,start,sign),(1,1,2,11,0,0,0))
+            digits = bytes(d for b in stored for d in (b%3,(b//3)%3))
+            faults = [('record',base!=3),('size',len(stored)!=(size+1)//2),
+                      ('stored',digest(stored)!=layout[-64:-32]),
+                      ('word',any(b>=9 for b in stored)),('filling',any(digits[size:])),
+                      ('range',any(d>upper for d in digits[:size])),
+                      ('logical',digest(digits[:size])!=layout[-32:])]
+            self.assertEqual([k for k,bad in faults if bad],row['id'].split('-')[1:])
+
+    def test_reader_sequences(self):
+        from verify import table_check
+        roots = {r['root']:r for r in self.files['retries']}
+        pool = {r['id'] for r in self.files['objects']}
+        orders = set()
+        for row in self.files['scenarios']:
+            if row['test']!='shared cast child in one reader':
+                continue
+            req = row['requests']
+            self.assertTrue(all(isinstance(r,dict) for r in req))
+            self.assertEqual([r['fresh'] for r in req],row['expected'])
+            for r in req:
+                fixture = roots[r['root']]
+                self.assertEqual(r,{k:fixture[k] for k in r})
+                if r['mode']=='stored':
+                    self.assertIn(fixture['stored'],fixture['objects'])
+                    self.assertTrue(set(fixture['objects'])<=pool)
+                else:
+                    self.assertIsNone(table_check(bytes.fromhex(fixture['exchange'])))
+            bad = [r for r in req if r['fresh']!='accept']
+            self.assertEqual(len({r['child'] for r in bad}),1)
+            self.assertGreaterEqual(len({r['root'] for r in bad}),2)
+            modes = tuple(r['mode'] for r in bad)
+            middle = any(r['fresh']=='accept' for r in req[1:-1])
+            orders.add((modes,middle))
+        for modes in [('direct','direct','stored'),('stored','direct','direct')]:
+            for middle in (False,True):
+                self.assertIn((modes,middle),orders)
+
+    def test_split_counts(self):
+        rows = {(r['requested'],r['declared'],r['site']):r for r in self.files['scenarios']
+                if r['family']=='split'}
+        for want in [0,1,2,3,65536,65537]:
+            for got in [0,1,2,3,65536,65537]:
+                for site in ('used','unused','untaken','record'):
+                    r = rows[want,got,site]
+                    expected = ('LimitExceeded/count or length' if got>65536 else
+                                'accept' if want==got and want>0 else 'PortMismatch/count')
+                    self.assertEqual(r['expected'],expected)
+                    if site=='record':
+                        from wire import frame, u64
+                        self.assertEqual(r['prefix'],u64(got).hex())
+                        self.assertEqual(bytes.fromhex(r['repeat'])[8:],pack('port',r['result']))
+                        if got<=3:
+                            parts = [bytes.fromhex(b) if b is not None else
+                                     bytes.fromhex(r['prefix']+r['repeat']*got) for b in r['fields']]
+                            self.assertEqual(frame(parts).hex(),r['hex'])
+
+    def test_storage_counts(self):
+        from wire import STORAGE
+        rows = {r['id']:r for r in self.files['counts'] if r['type']=='storage'}
+        for path,cap in [('air-region.parameter_count',65536),('air-parameters.entries',256),
+                         ('air-parameters.types',256),('air-rows.row.results',65536)]:
+            for i in (0,1,cap,cap+1):
+                self.assertEqual(rows[f'{path}.{i}']['within_upper_bound'],i<=cap)
+        paths = {key.rsplit('.',1)[0] for key in rows}
+        for section in ['object','payload']:
+            for key,desc in STORAGE[section].items():
+                if isinstance(desc,dict) and key not in ('learning_links','site'):
+                    for field in desc['fields']:
+                        if ': many ' in field:
+                            self.assertIn(key+'.'+field.split(':')[0],paths)
+        self.assertIn('packed_layout.shape',paths)
+
+    def test_precedence_controls(self):
+        cases = {r['id']:r for r in self.files['refusals']}
+        for name in ('short-before-field-count','dangling-before-cycle','cycle-before-surplus',
+                     'page-surplus-before-dictionary','meaning-surplus-before-meaning',
+                     'meaning-surplus-before-dependency','cut-before-row-tree',
+                     'writer-spelling-before-duplicate','writer-duplicate-before-limit'):
+            self.assertIn(name,cases.keys(),name)
+        for r in cases.values():
+            if 'also' in r:
+                a,b = [cases[k] for k in r['controls']]
+                self.assertEqual((a['name'],a['reason']),(r['name'],r['reason']),r['id'])
+                self.assertEqual(b['name']+'/'+b['reason'],r['also'],r['id'])
+                for c in (a,b):
+                    self.assertNotIn('also',c)
+                    if 'hex' in r:
+                        self.assertNotEqual((r['hex'],r.get('stored')),(c.get('hex'),c.get('stored')),r['id'])
+                    if 'stored' in r and r['schema']=='storage' and 'hex' not in r:
+                        self.assertNotEqual((r['stored'],r['objects'],r['root'],r.get('replace')),
+                                            (c['stored'],c['objects'],c['root'],c.get('replace')),r['id'])
+
+    def test_depth_inputs(self):
+        records = {(r['type'],r['depth']):r for r in self.files['depth']}
+        for typ in ('type','dim','expr','expr_type','constraint','region'):
+            for k in (64,65):
+                r = records[typ,k]
+                self.assertEqual(r['expected'],'accept' if k==64 else
+                                 'LimitExceeded/'+('nesting' if typ=='region' else 'count or length'))
+                if typ=='region':
+                    from verify import table_check
+                    self.assertIsNone(table_check(bytes.fromhex(r['exchange'])))
+                else:
+                    self.assertEqual(pack(typ,r['value']).hex(),r['hex'])
+
+    def test_observing_loops(self):
+        from generate import graphs
+        from records import SCHEMA, identity
+        gs = dict(graphs())
+        for op in ('scan','while'):
+            row, = gs[op+'-observes'].rows
+            self.assertFalse(row.respects)
+            self.assertTrue(all(c.view!=c.root for c in row.children))
+            def view(digests):
+                return identity('view_node',[SCHEMA,'nan-canonical/1','nan-as-a-fact/1',
+                                *row.value[1:4],digests,row.value[-1]])
+            self.assertEqual(row.view,view([c.root for c in row.children]))
+            self.assertNotEqual(row.view,view([c.view for c in row.children]))
+
+    def test_refusal_vocabulary(self):
+        from wire import SPEC, STORAGE
+        def check(spec,answer,phase):
+            allowed = {r['name']+'/'+r['reason'] for r in spec['refusal'] if r.get('phase')==phase}
+            self.assertIn(answer,allowed,(answer,phase))
+        for r in self.files['refusals']:
+            check(SPEC if r['schema']=='air' else STORAGE,r['name']+'/'+r['reason'],r.get('phase'))
+        for r in self.files['scenarios']:
+            if r['family']=='reader' and isinstance(r['expected'],list):
+                for answer in r['expected']:
+                    if answer!='accept':
+                        check(SPEC,answer,5)
+        for r in self.files['retries']:
+            if r['fresh']!='accept':
+                check(SPEC,r['fresh'],5)
+        for family in ('depth','structure','widths','counts','elements','opaque','scenarios'):
+            for r in self.files[family]:
+                for key in ('expected','answer','literal','dependencies','transposed','wrong_numbering','admission'):
+                    answer = r.get(key)
+                    if not isinstance(answer,str) or '/' not in answer:
+                        continue
+                    if family=='widths' and r['type']=='n':
+                        check(STORAGE,answer,None)
+                    else:
+                        if family=='scenarios':
+                            phase = r['phases'][key]
+                        elif family=='elements' or (family=='depth' and r['type']=='region'):
+                            phase = 5
+                        elif family=='opaque':
+                            phase = 4
+                        else:
+                            phase = 2
+                        check(SPEC,answer,phase)
+
+    def test_storage_competitors(self):
+        from verify import split_object
+        cases = {r['id']:r for r in self.files['refusals']}
+        pool = {r['id']:(r['kind'],bytes.fromhex(r['hex'])) for r in self.files['objects']}
+        for key in ('page-surplus-before-dictionary','row-surplus-before-row-dictionary',
+                    'meaning-surplus-before-meaning','meaning-surplus-before-dependency',
+                    'flag-before-aux-surplus'):
+            r = cases[key]
+            a,b = (cases[k] for k in r['controls'])
+            if key=='flag-before-aux-surplus':
+                a,b = b,a
+            # Recover the object with the second fault alone by removing
+            # exactly the surplus byte. A different object cannot witness it.
+            first,second = [{pool[h] for h in c['objects']} for c in (a,b)]
+            matches = [(kind,data) for kind,data in (pool[h] for h in r['objects'])
+                       if data.endswith(b'\0') and (kind,data[:-1]) in second and
+                       (kind,data) not in first]
+            self.assertEqual(len(matches),1,key)
+            kind,data = matches[0]
+            parts = split_object(kind,data[:-1])
+            if key.startswith('page-'):
+                from storage import t
+                from generate import graphs
+                first_type = t(encode('type',dict(graphs())['emit-first'].params[0].port[0]))
+                self.assertEqual(parts[0][0],5)
+                self.assertTrue(parts[0][1:].startswith(first_type))
+                self.assertTrue(parts[0].endswith(first_type))
+            elif key.startswith('row-'):
+                self.assertEqual(parts[0][1:33],parts[0][-32:])
+            elif key.endswith('-meaning'):
+                self.assertEqual(parts[1],b'\0')
+            elif key.endswith('-dependency'):
+                self.assertEqual(parts[2],b'\0')
+            else:
+                self.assertEqual(parts[-1][-2],2)
+        for key,cut,wrong in [('cut',True,False),('row-tree',False,True),
+                              ('cut-before-row-tree',True,True)]:
+            kind,head = pool[cases[key]['stored']]
+            # The good row total is four. Read the deliberately wrong total
+            # before the strict splitter checks it.
+            tree = head[-68:-34]
+            self.assertEqual(tree[-1],4+wrong)
+            self.assertEqual(tree[0],int(cut))
+            if cut:
+                items = split_object(*pool[tree[1:33].hex()])
+                self.assertEqual([part[-1] for part in items[1:]],[1,3])
+
+    def test_check_order_boundaries(self):
+        cases = {r['id']:r for r in self.files['refusals']}
+        for key in ('head-id-before-header','aux-header-before-kind','kind-before-flag',
+                    'child-summary-before-strict','flag-before-child-summary',
+                    'tree-before-language','language-before-summary',
+                    'manifest-profile-before-generation','manifest-order-before-open',
+                    'writer-limit-before-row','writer-spelling-before-duplicate',
+                    'field-before-spelling','bad-region-before-reset'):
+            self.assertIn(key,cases.keys())
+        for r in cases.values():
+            if 'defects' in r and 'also' in r:
+                self.assertEqual(r['defects'],[cases[x]['defects'][0] for x in r['controls']])
+                self.assertEqual(len(set(r['defects'])),2)

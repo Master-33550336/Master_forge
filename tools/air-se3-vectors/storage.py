@@ -70,18 +70,22 @@ class Store:
         return self.put('blob', t(b'mf-air-aux/03') + self.profile + n(code) + t(payload))
 
     def component(self, op, changes):
-        key = op.m, 'meaning' in changes
+        errors = changes & {'meaning','dependency','meaning-surplus'} if op.body else set()
+        key = op.m,frozenset(errors)
         if key not in self.components:
             dependencies = []
             if op.body:
                 target = self.aux(0, n(1) + self.region(op.body, False))
                 dependencies.append(n(1) + target)
-            data = t(encode('meaning', op.value)) + n(op.form ^ int('meaning' in changes)) + many(dependencies)
+            if 'dependency' in errors:
+                dependencies.clear()
+            data = t(encode('meaning', op.value)) + n(op.form ^ int('meaning' in errors)) + many(dependencies)
+            if 'meaning-surplus' in errors:
+                data += n(0)
             self.components[key] = self.aux(0, n(0) + self.put('air-meaning', data))
         return self.components[key]
 
     def tree(self, kind, items, ends, page, changes):
-        self.ends[kind] = ends
         if not items:
             return n(0)
         level = [(self.put(kind, page(group)), len(group)) for group in groups(items, ends)]
@@ -95,9 +99,10 @@ class Store:
             level = parents
             height += 1
         key, size = level[0]
-        return n(height) + key + n(size + int('tree' in changes))
+        fault = {'air-parameters':'tree','air-rows':'row-tree','air-gaps':'gap-tree'}[kind]
+        return n(height) + key + n(size + int(fault in changes))
 
-    def region(self, graph, top=True):
+    def region(self, graph, top=True, bad_summary=False):
         changes = self.changes if top else set()
         params = graph.value[1]
 
@@ -105,13 +110,17 @@ class Store:
             types = unique(encode('type', p[0]) for p in group)
             if 'dictionary' in changes:
                 types.append(types[0])
-            return many(map(t, types)) + many(
+            data = many(map(t, types)) + many(
                 n(types.index(encode('type', typ))) + t(encode('role', role))
                 + t(encode('option(text(text))', name)) for typ, role, name in group)
 
+            return data + (n(0) if 'page-surplus' in changes else b'')
+
+        page_ends = {}
         ends = cuts(window([t(encode('port', p)) for p in params]))
         if 'parameter-cut' in changes:
             ends = [1, len(params)]
+        page_ends['air-parameters'] = ends
         parameters = self.tree('air-parameters', params, ends, parameter_page, changes)
         rows = list(graph.rows)
         if 'order' in changes:
@@ -122,7 +131,8 @@ class Store:
         if 'shared' in changes:
             shared = []
         gaps = [n(j-i) for i, j in zip([-1]+shared, shared)]
-        gap_tree = self.tree('air-gaps', gaps, cuts([digest(g)[0] for g in gaps]), b''.join, changes)
+        page_ends['air-gaps'] = cuts([digest(g)[0] for g in gaps])
+        gap_tree = self.tree('air-gaps', gaps, page_ends['air-gaps'], b''.join, changes)
 
         def link(o, here, exiting=False):
             if not o.producer:
@@ -153,7 +163,8 @@ class Store:
             if 'instance' in changes and i == 0:
                 instance = 0
             opt = n(0) if instance is None else n(1) + n(instance)
-            children = self.aux(1, many(self.aux(0, n(1)+self.region(c, False)) for c in r.children))
+            children = self.aux(1, many(self.aux(0, n(1)+self.region(
+                c, False, j==0 and 'child-summary' in changes)) for j,c in enumerate(r.children)))
             args = r.inputs[:-1] if r.strict else r.inputs
             inputs = self.aux(2, many(link(o, i) for o in args))
             parts.append((component, r.strict, results, attrs, opt, children, inputs))
@@ -164,31 +175,41 @@ class Store:
             ports = unique(p for r in group for p in r[2])
             children = unique(r[5] for r in group)
             inputs = unique(r[6] for r in group)
-            return many(ops) + many(ports) + many(children) + many(inputs) + many(
+            if 'row-dictionary' in changes:
+                ops.append(ops[0])
+            data = many(ops) + many(ports) + many(children) + many(inputs) + many(
                 n(2*ops.index(op)+bit) + many(n(ports.index(p)) for p in ps) + attrs + opt
                 + n(children.index(c)) + n(inputs.index(i)) for op, bit, ps, attrs, opt, c, i in group)
+
+            return data + (n(0) if 'row-surplus' in changes else b'')
 
         ends = cuts(window(canonical))
         if 'cut' in changes:
             ends = [1, len(rows)]
+        page_ends['air-rows'] = ends
         row_tree = self.tree('air-rows', parts, ends, row_page, changes)
         channels = many(t(encode('channel', p[0][1])) for p in graph.exits if p[0][0]=='token')
-        stop = 2 if 'flag' in changes else int(graph.stop) ^ int('summary' in changes)
-        summary = self.aux(6, channels + n(stop) + n(0))
+        stop = 2 if 'flag' in changes else int(graph.stop) ^ int(bad_summary or 'summary' in changes)
+        payload = channels + n(stop) + n(0)
+        envelope = b'mf-air-aux/04' if 'aux-header' in changes else b'mf-air-aux/03'
+        summary = self.put('blob',t(envelope)+self.profile+n(4 if 'kind' in changes else 6)
+                           +t(payload)+(n(0) if 'aux-surplus' in changes else b''))
         boundary = encode('region_boundary', [*graph.value[2:7], graph.exits])
         data = (b'MF-AIR\x05' + self.profile + t(boundary) + n(len(params)) + parameters
                 + exits_id + n(len(rows)) + row_tree + n(len(gaps)) + gap_tree + summary)
         if 'header' in changes:
             data = b'MF-AIR\x04' + data[7:]
+        if 'profile-id' in changes:
+            data = data[:7] + bytes(32) + data[39:]
         if 'short' in changes:
             data = data[:-1]
         if 'surplus' in changes:
             data += n(0)
-        if 'kind' in changes:
-            data = data.replace(summary, self.aux(4, b''))
         if 'limit' in changes or 'number' in changes:
             at = 39 + len(t(boundary))
             data = data[:at] + (n(65537) if 'limit' in changes else b'\x80\x00') + data[at+1:]
+        if top:
+            self.ends = page_ends
         return self.put('air-region', data)
 
     def manifest(self, key, root, parents=(), generation=0, source=None, bad=None, names=b'x'):
@@ -200,7 +221,7 @@ class Store:
         if bad == 'order':
             attachments.reverse()
         if bad == 'double':
-            attachments.append(attachments[-1])
+            attachments.insert(0,attachments[0])
         src = n(0) if source is None else n(1) + self.put('blob', source)
         data = (b'MF-REV\x01' + many(parents) + n(generation) + key + unhex(root)
                 + self.profile + lock + src + many(n(i) + h for i, h in attachments))

@@ -39,16 +39,18 @@ def layouts(files):
     assert [r['blake3'] for r in files['layouts'][:3]] == expected
     order = ['record','size','stored','word','filling','range','logical']
     for errors in [[k] for k in order]+list(pairwise(order)):
-        # One trit, two places per byte. 9 is too big, 3 sets a spare place,
-        # and 2 is valid in base 3 but outside the reduced range.
-        word = 9 if 'word' in errors else 3 if 'filling' in errors else 2
-        stored = bytes([word]) + (b'\0' if 'size' in errors else b'')
-        v = layout('u8',[0,1 if 'range' in errors else 2],[1],1,
+        # Three trits in two bytes. Each check can fail independently:
+        # a bad first word, a high spare trit, or an out-of-range last trit.
+        first_word = 9 if 'word' in errors else 0
+        last_word = 2 + 3*int('filling' in errors)
+        stored = bytes([first_word,last_word]) + bytes(int('size' in errors))
+        v = layout('u8',[0,1 if 'range' in errors else 2],[3],1,
                    [1 if 'record' in errors else 3,2,11,0],0,0,
-                   b'\0' if 'stored' in errors else stored,
-                   bytes([0 if 'logical' in errors else word%3]))
+                   b'' if 'stored' in errors else stored,
+                   bytes([0,0,0 if 'logical' in errors else 2]))
         def reason(k):
             return 'digest' if k in ('stored','logical') else k
         also = 'LayoutRefused/'+reason(errors[1]) if len(errors)>1 else None
         rejected(files,'storage','LayoutRefused',reason(errors[0]),'layout-'+'-'.join(errors),
-                 also=also,hex=v.hex(),stored=stored.hex(),stage='packed_layout')
+                 also=also,**({'controls':['layout-'+k for k in errors]} if also else {}),
+                 hex=v.hex(),stored=stored.hex(),stage='packed_layout')

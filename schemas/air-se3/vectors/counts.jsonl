@@ -214,27 +214,123 @@
 {"answer":"within count limit","count":1,"id":"region_boundary.exits.1","item":"03000000000000007c000000000000000000000002000000000000005800000000000000030000000000000020000000000000000000000001000000000000000c000000000000000000000000000000000000000c000000000000000000000000000000000000000c00000000000000000000000000000000000000080000000000000000000000000000000c000000000000000000000000000000000000000c00000000000000000000000000000000000000","prefix":"0100000000000000","type":"list(port, ports)"}
 {"answer":"within count limit","count":65536,"id":"region_boundary.exits.65536","item":"03000000000000007c000000000000000000000002000000000000005800000000000000030000000000000020000000000000000000000001000000000000000c000000000000000000000000000000000000000c000000000000000000000000000000000000000c00000000000000000000000000000000000000080000000000000000000000000000000c000000000000000000000000000000000000000c00000000000000000000000000000000000000","prefix":"0000010000000000","type":"list(port, ports)"}
 {"answer":"LimitExceeded/count or length","count":65537,"id":"region_boundary.exits.65537","prefix":"0100010000000000","type":"list(port, ports)"}
-{"count":0,"id":"air-parameters.entries.0","prefix":"00","type":"storage","within_upper_bound":true}
-{"count":1,"id":"air-parameters.entries.1","prefix":"01","type":"storage","within_upper_bound":true}
-{"count":65536,"id":"air-parameters.entries.65536","prefix":"808004","type":"storage","within_upper_bound":true}
-{"count":65537,"id":"air-parameters.entries.65537","prefix":"818004","type":"storage","within_upper_bound":false}
-{"count":0,"id":"air-list.entries.0","prefix":"00","type":"storage","within_upper_bound":true}
-{"count":1,"id":"air-list.entries.1","prefix":"01","type":"storage","within_upper_bound":true}
-{"count":64,"id":"air-list.entries.64","prefix":"40","type":"storage","within_upper_bound":true}
-{"count":65,"id":"air-list.entries.65","prefix":"41","type":"storage","within_upper_bound":false}
-{"count":0,"id":"air-rows.rows.0","prefix":"00","type":"storage","within_upper_bound":true}
-{"count":1,"id":"air-rows.rows.1","prefix":"01","type":"storage","within_upper_bound":true}
-{"count":256,"id":"air-rows.rows.256","prefix":"8002","type":"storage","within_upper_bound":true}
-{"count":257,"id":"air-rows.rows.257","prefix":"8102","type":"storage","within_upper_bound":false}
-{"count":0,"id":"air-gaps.gaps.0","prefix":null,"type":"storage","within_upper_bound":true}
-{"count":1,"id":"air-gaps.gaps.1","prefix":null,"type":"storage","within_upper_bound":true}
-{"count":256,"id":"air-gaps.gaps.256","prefix":null,"type":"storage","within_upper_bound":true}
-{"count":257,"id":"air-gaps.gaps.257","prefix":null,"type":"storage","within_upper_bound":false}
-{"count":0,"id":"manifest.parents.0","prefix":"00","type":"storage","within_upper_bound":true}
-{"count":1,"id":"manifest.parents.1","prefix":"01","type":"storage","within_upper_bound":true}
-{"count":16,"id":"manifest.parents.16","prefix":"10","type":"storage","within_upper_bound":true}
-{"count":17,"id":"manifest.parents.17","prefix":"11","type":"storage","within_upper_bound":false}
-{"count":0,"id":"manifest.attachments.0","prefix":"00","type":"storage","within_upper_bound":true}
-{"count":1,"id":"manifest.attachments.1","prefix":"01","type":"storage","within_upper_bound":true}
-{"count":65536,"id":"manifest.attachments.65536","prefix":"808004","type":"storage","within_upper_bound":true}
-{"count":65537,"id":"manifest.attachments.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"ports","count":0,"id":"air-region.parameter_count.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"ports","count":1,"id":"air-region.parameter_count.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"ports","count":65536,"id":"air-region.parameter_count.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"ports","count":65537,"id":"air-region.parameter_count.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"sum of parameter leaf counts","count":0,"id":"air-region.expanded_parameters.0","prefix":null,"type":"storage","within_upper_bound":true}
+{"check":"sum of parameter leaf counts","count":1,"id":"air-region.expanded_parameters.1","prefix":null,"type":"storage","within_upper_bound":true}
+{"check":"sum of parameter leaf counts","count":65536,"id":"air-region.expanded_parameters.65536","prefix":null,"type":"storage","within_upper_bound":true}
+{"check":"sum of parameter leaf counts","count":65537,"id":"air-region.expanded_parameters.65537","prefix":null,"type":"storage","within_upper_bound":false}
+{"check":"rows","count":0,"id":"air-region.row_count.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"rows","count":1,"id":"air-region.row_count.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"rows","count":16777216,"id":"air-region.row_count.16777216","prefix":"80808008","type":"storage","within_upper_bound":true}
+{"check":"rows","count":16777217,"id":"air-region.row_count.16777217","prefix":"81808008","type":"storage","within_upper_bound":false}
+{"check":"at most row_count","count":0,"id":"air-region.shared_count.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"at most row_count","count":1,"id":"air-region.shared_count.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"at most row_count","count":16777216,"id":"air-region.shared_count.16777216","prefix":"80808008","type":"storage","within_upper_bound":true}
+{"check":"at most row_count","count":16777217,"id":"air-region.shared_count.16777217","prefix":"81808008","type":"storage","within_upper_bound":false}
+{"check":"at most one type per parameter","count":0,"id":"air-parameters.types.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"at most one type per parameter","count":1,"id":"air-parameters.types.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"at most one type per parameter","count":256,"id":"air-parameters.types.256","prefix":"8002","type":"storage","within_upper_bound":true}
+{"check":"at most one type per parameter","count":257,"id":"air-parameters.types.257","prefix":"8102","type":"storage","within_upper_bound":false}
+{"check":"parameter cut","count":0,"id":"air-parameters.entries.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"parameter cut","count":1,"id":"air-parameters.entries.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"parameter cut","count":256,"id":"air-parameters.entries.256","prefix":"8002","type":"storage","within_upper_bound":true}
+{"check":"parameter cut","count":257,"id":"air-parameters.entries.257","prefix":"8102","type":"storage","within_upper_bound":false}
+{"check":"list cut","count":0,"id":"air-list.entries.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"list cut","count":1,"id":"air-list.entries.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"list cut","count":64,"id":"air-list.entries.64","prefix":"40","type":"storage","within_upper_bound":true}
+{"check":"list cut","count":65,"id":"air-list.entries.65","prefix":"41","type":"storage","within_upper_bound":false}
+{"check":"one operation per row","count":0,"id":"air-rows.operations.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"one operation per row","count":1,"id":"air-rows.operations.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"one operation per row","count":256,"id":"air-rows.operations.256","prefix":"8002","type":"storage","within_upper_bound":true}
+{"check":"one operation per row","count":257,"id":"air-rows.operations.257","prefix":"8102","type":"storage","within_upper_bound":false}
+{"check":"at most rows times results, before byte budget","count":0,"id":"air-rows.results.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"at most rows times results, before byte budget","count":1,"id":"air-rows.results.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"at most rows times results, before byte budget","count":16777216,"id":"air-rows.results.16777216","prefix":"80808008","type":"storage","within_upper_bound":true}
+{"check":"at most rows times results, before byte budget","count":16777217,"id":"air-rows.results.16777217","prefix":"81808008","type":"storage","within_upper_bound":false}
+{"check":"one child list per row","count":0,"id":"air-rows.children.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"one child list per row","count":1,"id":"air-rows.children.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"one child list per row","count":256,"id":"air-rows.children.256","prefix":"8002","type":"storage","within_upper_bound":true}
+{"check":"one child list per row","count":257,"id":"air-rows.children.257","prefix":"8102","type":"storage","within_upper_bound":false}
+{"check":"one operand list per row","count":0,"id":"air-rows.operands.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"one operand list per row","count":1,"id":"air-rows.operands.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"one operand list per row","count":256,"id":"air-rows.operands.256","prefix":"8002","type":"storage","within_upper_bound":true}
+{"check":"one operand list per row","count":257,"id":"air-rows.operands.257","prefix":"8102","type":"storage","within_upper_bound":false}
+{"check":"row cut","count":0,"id":"air-rows.rows.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"row cut","count":1,"id":"air-rows.rows.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"row cut","count":256,"id":"air-rows.rows.256","prefix":"8002","type":"storage","within_upper_bound":true}
+{"check":"row cut","count":257,"id":"air-rows.rows.257","prefix":"8102","type":"storage","within_upper_bound":false}
+{"check":"results including strict","count":0,"id":"air-rows.row.results.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"results including strict","count":1,"id":"air-rows.row.results.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"results including strict","count":65536,"id":"air-rows.row.results.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"results including strict","count":65537,"id":"air-rows.row.results.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"gap cut","count":0,"id":"air-gaps.gaps.0","prefix":null,"type":"storage","within_upper_bound":true}
+{"check":"gap cut","count":1,"id":"air-gaps.gaps.1","prefix":null,"type":"storage","within_upper_bound":true}
+{"check":"gap cut","count":256,"id":"air-gaps.gaps.256","prefix":null,"type":"storage","within_upper_bound":true}
+{"check":"gap cut","count":257,"id":"air-gaps.gaps.257","prefix":null,"type":"storage","within_upper_bound":false}
+{"check":"same count as meaning","count":0,"id":"air-meaning.dependencies.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"same count as meaning","count":1,"id":"air-meaning.dependencies.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"same count as meaning","count":65536,"id":"air-meaning.dependencies.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"same count as meaning","count":65537,"id":"air-meaning.dependencies.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"node children","count":0,"id":"children.children.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"node children","count":1,"id":"children.children.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"node children","count":65536,"id":"children.children.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"node children","count":65537,"id":"children.children.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"node inputs before elision","count":0,"id":"operands.links.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"node inputs before elision","count":1,"id":"operands.links.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"node inputs before elision","count":65536,"id":"operands.links.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"node inputs before elision","count":65537,"id":"operands.links.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"yields before elision","count":0,"id":"exits.links.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"yields before elision","count":1,"id":"exits.links.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"yields before elision","count":65536,"id":"exits.links.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"yields before elision","count":65537,"id":"exits.links.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"at most one per yield including strict","count":0,"id":"summary.channels.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"at most one per yield including strict","count":1,"id":"summary.channels.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"at most one per yield including strict","count":65536,"id":"summary.channels.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"at most one per yield including strict","count":65537,"id":"summary.channels.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"parents","count":0,"id":"manifest.parents.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"parents","count":1,"id":"manifest.parents.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"parents","count":16,"id":"manifest.parents.16","prefix":"10","type":"storage","within_upper_bound":true}
+{"check":"parents","count":17,"id":"manifest.parents.17","prefix":"11","type":"storage","within_upper_bound":false}
+{"check":"attachments","count":0,"id":"manifest.attachments.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"attachments","count":1,"id":"manifest.attachments.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"attachments","count":65536,"id":"manifest.attachments.65536","prefix":"808004","type":"storage","within_upper_bound":true}
+{"check":"attachments","count":65537,"id":"manifest.attachments.65537","prefix":"818004","type":"storage","within_upper_bound":false}
+{"check":"logical tensor rank","count":0,"id":"packed_layout.shape.0","prefix":"00","type":"storage","within_upper_bound":true}
+{"check":"logical tensor rank","count":1,"id":"packed_layout.shape.1","prefix":"01","type":"storage","within_upper_bound":true}
+{"check":"logical tensor rank","count":256,"id":"packed_layout.shape.256","prefix":"8002","type":"storage","within_upper_bound":true}
+{"check":"logical tensor rank","count":257,"id":"packed_layout.shape.257","prefix":"8102","type":"storage","within_upper_bound":false}
+{"count":0,"id":"air-region.bytes.0","kind":"air-region","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"air-region.bytes.1","kind":"air-region","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"air-region.bytes.67108864","kind":"air-region","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"air-region.bytes.67108865","kind":"air-region","repeat":"00","type":"object size","within_upper_bound":false}
+{"count":0,"id":"air-parameters.bytes.0","kind":"air-parameters","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"air-parameters.bytes.1","kind":"air-parameters","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"air-parameters.bytes.67108864","kind":"air-parameters","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"air-parameters.bytes.67108865","kind":"air-parameters","repeat":"00","type":"object size","within_upper_bound":false}
+{"count":0,"id":"air-rows.bytes.0","kind":"air-rows","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"air-rows.bytes.1","kind":"air-rows","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"air-rows.bytes.67108864","kind":"air-rows","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"air-rows.bytes.67108865","kind":"air-rows","repeat":"00","type":"object size","within_upper_bound":false}
+{"count":0,"id":"air-list.bytes.0","kind":"air-list","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"air-list.bytes.1","kind":"air-list","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"air-list.bytes.67108864","kind":"air-list","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"air-list.bytes.67108865","kind":"air-list","repeat":"00","type":"object size","within_upper_bound":false}
+{"count":0,"id":"air-gaps.bytes.0","kind":"air-gaps","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"air-gaps.bytes.1","kind":"air-gaps","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"air-gaps.bytes.67108864","kind":"air-gaps","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"air-gaps.bytes.67108865","kind":"air-gaps","repeat":"00","type":"object size","within_upper_bound":false}
+{"count":0,"id":"air-meaning.bytes.0","kind":"air-meaning","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"air-meaning.bytes.1","kind":"air-meaning","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"air-meaning.bytes.67108864","kind":"air-meaning","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"air-meaning.bytes.67108865","kind":"air-meaning","repeat":"00","type":"object size","within_upper_bound":false}
+{"count":0,"id":"blob.bytes.0","kind":"blob","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"blob.bytes.1","kind":"blob","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"blob.bytes.67108864","kind":"blob","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"blob.bytes.67108865","kind":"blob","repeat":"00","type":"object size","within_upper_bound":false}
+{"count":0,"id":"manifest.bytes.0","kind":"manifest","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":1,"id":"manifest.bytes.1","kind":"manifest","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108864,"id":"manifest.bytes.67108864","kind":"manifest","repeat":"00","type":"object size","within_upper_bound":true}
+{"count":67108865,"id":"manifest.bytes.67108865","kind":"manifest","repeat":"00","type":"object size","within_upper_bound":false}

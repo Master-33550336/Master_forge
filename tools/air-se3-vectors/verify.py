@@ -34,7 +34,7 @@ def pack(typ, value):
                 group([key[7:-1]], [arg])
         elif key.startswith(('list(', 'set(')):
             item = key[5:key.rfind(',')] if key[0] == 'l' else key[4:key.rfind(',')]
-            if key[0] == 's':
+            if key[0] == 's' and len(arg)>1:
                 arg = sorted(arg, key=lambda x: pack(item, x))
             group([item] * len(arg), arg)
         elif key.startswith('text'):

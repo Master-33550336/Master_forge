@@ -106,6 +106,63 @@ def alternate(typ, before):
     return before ^ 1
 
 
+def storage_counts(files):
+    # These are independent checks. A dictionary can have at most as many
+    # entries as uses. Even that many may exceed the object byte budget.
+    a,s,c = SPEC['limit'],STORAGE['limit'],STORAGE['cut']
+    page = c['rows_high']
+    for path,cap,check in [
+        ('air-region.parameter_count',a['ports'],'ports'),
+        ('air-region.expanded_parameters',a['ports'],'sum of parameter leaf counts'),
+        ('air-region.row_count',s['rows'],'rows'),
+        ('air-region.shared_count',s['rows'],'at most row_count'),
+        ('air-parameters.types',page,'at most one type per parameter'),
+        ('air-parameters.entries',page,'parameter cut'),
+        ('air-list.entries',c['list_high'],'list cut'),
+        ('air-rows.operations',page,'one operation per row'),
+        ('air-rows.results',page*a['results'],'at most rows times results, before byte budget'),
+        ('air-rows.children',page,'one child list per row'),
+        ('air-rows.operands',page,'one operand list per row'),
+        ('air-rows.rows',page,'row cut'),
+        ('air-rows.row.results',a['results'],'results including strict'),
+        ('air-gaps.gaps',c['gaps_high'],'gap cut'),
+        ('air-meaning.dependencies',a['dependencies'],'same count as meaning'),
+        ('children.children',a['children'],'node children'),
+        ('operands.links',a['ports'],'node inputs before elision'),
+        ('exits.links',a['ports'],'yields before elision'),
+        ('summary.channels',a['ports'],'at most one per yield including strict'),
+        ('manifest.parents',s['parents'],'parents'),
+        ('manifest.attachments',s['attachments'],'attachments'),
+        ('packed_layout.shape',a['axes'],'logical tensor rank')]:
+        for k in (0,1,cap,cap+1):
+            assert n(k)==varint(k)
+            files['counts'].append(dict(id=path+'.'+str(k),type='storage',count=k,check=check,
+                prefix=None if path in ('air-gaps.gaps','air-region.expanded_parameters') else n(k).hex(),
+                within_upper_bound=k<=cap))
+    # Isolate size before interpreting contents. No allocation of a large
+    # dictionary, nor an assumption that one result per row is the maximum.
+    for kind in STORAGE['object']['types']:
+        for size in (0,1,s['object_bytes'],s['object_bytes']+1):
+            files['counts'].append(dict(id=kind+'.bytes.'+str(size),type='object size',
+                kind=kind,repeat='00',count=size,within_upper_bound=size<=s['object_bytes']))
+
+
+def depths(files):
+    x = length(0)
+    for typ,base,wrap in [
+        ('type',tensor('i32'),lambda v:['tuple',[v]]),
+        ('dim',x,lambda v:['scale',1,v]),
+        ('constraint',['divisible',x,2],lambda v:['conditioned',x,['literal',1],[v]]),
+        ('expr',['equal',['int',0],['int',1]],lambda v:['not',v]),
+        ('expr_type',['int'],lambda v:['list',v])]:
+        v = base
+        for depth in range(3 if typ=='expr' else 2,66):
+            v = wrap(v)
+            if depth>=64:
+                files['depth'].append(dict(depth=depth,**value(typ,v),
+                    expected='accept' if depth==64 else 'LimitExceeded/count or length'))
+
+
 def limits(files):
     for typ in ['u8','u32','u64','i64','bool','digest']:
         endpoints = {'i64':[-2**63,-1,0,2**63-1], 'bool':[False,True],
@@ -150,14 +207,8 @@ def limits(files):
                 assert n(i)==varint(i) and raw('u64',i)==u64(i)
                 files['limits'].append(dict(schema=schema, limit=name, value=i,
                     hex=(n(i) if schema=='storage' else u64(i)).hex(), within_limit=ok))
-    # The storage grammar has no field-specific numeric cap on every many.
-    # Use the named caps and leave object byte budgets as a separate check.
-    for path,cap in [('air-parameters.entries',65536),('air-list.entries',64),
-                     ('air-rows.rows',256),('air-gaps.gaps',256),
-                     ('manifest.parents',16),('manifest.attachments',65536)]:
-        for k in (0,1,cap,cap+1):
-            files['counts'].append(dict(id=path+'.'+str(k),type='storage',count=k,
-                prefix=None if path=='air-gaps.gaps' else n(k).hex(),within_upper_bound=k<=cap))
+    storage_counts(files)
+    depths(files)
     for data,answer in [('ff'*9+'02','number'),('ff'*10+'00','number'),('80','short')]:
         files['widths'].append(dict(type='n',invalid=data,answer='Malformed/'+answer))
     for a in DTYPES[:4]+DTYPES[13:]:
@@ -203,6 +254,26 @@ def graphs():
         if op == 'scan':
             settings = [number('u64',0),*settings,number('bool',1)]
         yield op+'-empty-axis-one',g.finish(g.row(op,g.params,[p],settings,[c]))
+    # A conservative NaN declaration is allowed on a match definition.
+    # Force the loop to choose ordered child digests even for the while test.
+    from records import Operation, same
+    observer = same().value.copy()
+    observer[2],observer[9] = 'observe_copy',['observes']
+    op = Operation(observer,same().body)
+    c = Region([fp])
+    c.finish(c.row(op,c.params,[fp]))
+    seq = port(tensor('f32',2,4))
+    g = Region([seq])
+    settings = [number('u64',0),number('u64',1),number('u8',0),number('bool',0)]
+    yield 'scan-observes',g.finish(g.row('scan',g.params,[seq],settings,[c]))
+    carries = [fp,port(tensor('bool'))]
+    test = Region(carries,strict=True)
+    test.finish(test.params[1:])
+    body = Region(carries,strict=True)
+    body.finish(body.row(op,body.params[:1],[fp])+body.params[1:])
+    g = Region(carries,strict=True,stop=True)
+    settings = [number('u64',2),number('u64',3)]
+    yield 'while-observes',g.finish(g.row('while',g.params,carries,settings,[test,body],strict=True))
     for op in ['switch','while']:
         b = port(tensor('bool'))
         c = Region([b], strict=True)
@@ -421,8 +492,8 @@ def build():
     layouts(files)
     language(files,gs)
     stored(files,gs,objects)
+    scenarios(files,objects)
     files['objects'] = [dict(id=h,kind=k,hex=b) for h,(k,b) in sorted(objects.items())]
-    scenarios(files)
     pairs(files,gs)
     semantic_pairs(files,gs)
     run = generated(files)

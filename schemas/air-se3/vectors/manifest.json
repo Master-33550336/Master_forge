@@ -13,12 +13,16 @@
       "sha256": "cb5c8e5d7e7edc374fe6bef5d120d35b84f36f13daa99089e215f93e77d558fe"
     },
     "counts.jsonl": {
-      "count": 240,
-      "sha256": "7eddb557eaeb7d9c18467d8a6aa93d52f4beaa6bafb13cfcf5862e7a86731331"
+      "count": 336,
+      "sha256": "9cf5f29db527d736d5e7a26b70e9e8714b2fc50bfb9715859257171b18d458c4"
     },
     "cuts.jsonl": {
       "count": 21,
       "sha256": "c4c6749b30c214f3f48d5d453aadf2c47114a62e0aa3a971de4460f591e2c4bd"
+    },
+    "depth.jsonl": {
+      "count": 12,
+      "sha256": "27b5ae290613e28590d54fe0bb980432d121fa749b1a5808db807555d3a160e9"
     },
     "elements.jsonl": {
       "count": 50,
@@ -33,8 +37,8 @@
       "sha256": "786ce6cfdde3f39b37b1cb1513843a012f039ccfb4f83dffc26166e45b21415d"
     },
     "graphs.jsonl": {
-      "count": 40,
-      "sha256": "6e20fd77faaf911f8f3e2c2019e0986f115d2d4bda59e920da97467b8af6d968"
+      "count": 42,
+      "sha256": "4fbe36356796fe276d551aad836136588aeec2712c1eb6d0630f772753c93021"
     },
     "layouts.jsonl": {
       "count": 8,
@@ -49,8 +53,8 @@
       "sha256": "6070188a9eb43eef20b4fddea9079672f89549438e0dd2e74b65987174a52bb0"
     },
     "objects.jsonl": {
-      "count": 305,
-      "sha256": "0a0c387a761cafbe2305bc92090dea90e3696a063bcd10cb7d9dd652813375a5"
+      "count": 416,
+      "sha256": "d4b704ad3c83601c1a46c61d180089ac25285316dfe810f568fb77dde3855f07"
     },
     "opaque.jsonl": {
       "count": 4,
@@ -61,8 +65,12 @@
       "sha256": "3d243b0872e4cf506d8a8fe1a60836aafbf3728aa782282f22dc3a8f2dc80d38"
     },
     "refusals.jsonl": {
-      "count": 203,
-      "sha256": "2159fe7c74d934a3c0e342ecd047bd231902f40a1c2a64d73086ac65506d1994"
+      "count": 521,
+      "sha256": "a86ddb2c6bea881e7fea73b27715a8efeb12ac96b643a9341a3f46b536e75ecb"
+    },
+    "retries.jsonl": {
+      "count": 3,
+      "sha256": "3fc0834e045e430ecddc92ab3405d3c9a9ca2e6d518b29735c74dd968b21df0d"
     },
     "revisions.jsonl": {
       "count": 2,
@@ -73,8 +81,8 @@
       "sha256": "76a1149c81a14f33db93d66804fa4990a6cdf953bc3ee19626d87868c4d2fcb0"
     },
     "scenarios.jsonl": {
-      "count": 400,
-      "sha256": "e46e4e8808215dd9b4fba3858bc6cb2d0847040a89cffcd5acb08fb5547a7509"
+      "count": 548,
+      "sha256": "4420a903bf41197e9c71275f140ee6e8182a8d194b877a603ed1371cb9da63c6"
     },
     "stored-fields.jsonl": {
       "count": 8,

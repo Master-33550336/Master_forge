@@ -7,8 +7,24 @@ from records import (DTYPES, SCHEMA, builtin, identity, length, number, port, sa
 from wire import digest, encode, hexed
 
 
-def scenarios(files):
+def scenarios(files,objects):
     def case(family, test, expected, **details):
+        # Keep phase numbers separate from run faults and other answers.
+        phases = {}
+        if isinstance(expected,str) and '/' in expected:
+            name = expected.split('/')[0]
+            if family=='G2-11' or name=='Unsupported' and expected.endswith('open program'):
+                phase = 7
+            elif family in ('G2-5','G2-6') or name=='DefinitionInvalid':
+                phase = 4
+            else:
+                phase = {'ProfileUnknown':1,'LimitExceeded':2,'Cyclic':3}.get(name,5)
+            phases['expected'] = phase
+        for key,phase in [('transposed',6),('wrong_numbering',4),('literal',5)]:
+            if '/' in details.get(key,''):
+                phases[key] = phase
+        if phases:
+            details['phases'] = phases
         files['scenarios'].append(dict(family=family,test=test,expected=expected,**details))
 
     def g(row, test, expected, **details):
@@ -69,13 +85,40 @@ def scenarios(files):
     for low,high,k,out in [(3,2,None,empty),(2,2,2,'accept'),(2,2,1,'ShapeMismatch at producer'),
                             (2,'N=1',None,empty)]:
         g(12,'fresh range',out,low=low,high=high,k=k)
-    for place in ('direct','stored'):
-        for order in (['invalid','invalid','valid','second-invalid'],
-                      ['second-invalid','valid','invalid','invalid'],
-                      ['valid','second-invalid','invalid']):
-            case('reader','shared cast child in one reader',
-                 ['accept' if s=='valid' else 'refuse' for s in order],
-                 mode=place,requests=order,invalid='repeat result i32, f64',valid='repeat result i32, i32')
+    # A repeated call and a distinct enclosing program reach the same
+    # invalid child. Keep cache state only within one request sequence.
+    from records import Region, exchange
+    from storage import Store
+    arg,i32,f64 = [port(tensor(t)) for t in ('f32','i32','f64')]
+    for valid_cast in (False,True):
+        result = [i32,i32 if valid_cast else f64]
+        child = Region([arg],strict=True,stop=True)
+        x, = child.row('cast',child.params,[i32],strict=True)
+        child.finish([x,x],result)
+        root = Region([arg],strict=True,stop=True)
+        root.finish(root.row('call',root.params,result,children=[child],strict=True))
+        store = Store()
+        key = store.region(root)
+        objects.update(store.objects)
+        answer = 'accept' if valid_cast else shape
+        request = dict(mode='stored',root=root.root,child=child.root,fresh=answer)
+        files['retries'].append(dict(**request,stored=key.hex(),objects=sorted(store.objects)))
+        if valid_cast:
+            valid = request
+        else:
+            stored = request
+            direct = dict(mode='direct',root=child.root,child=child.root,fresh=shape)
+            files['retries'].append(dict(**direct,exchange=encode('exchange',exchange(child)).hex()))
+    for left,right in [([direct,direct],[stored]),([stored],[direct,direct])]:
+        for requests in (left+right,left+[valid]+right,[valid]+left+right):
+            case('reader','shared cast child in one reader',[r['fresh'] for r in requests],
+                 requests=requests,compare='fresh reader for each request')
+    split_cases(case)
+    for step in (1,2):
+        case('view','nonempty view registration','accept' if step==1 else 'DefinitionInvalid/rule',
+             operand_shape=[2],groups=[[[2,step]]],largest_index=step)
+    for axes in ([],[0],[0,2,7],[1,5,63]):
+        case('migration','mask to axes',['axes',axes],mask=sum(1<<i for i in axes))
     for first in (0,1):
         for mid in ([],[3]):
             case('reader','same stored root with untaken child range 2..N',
@@ -107,7 +150,6 @@ def scenarios(files):
         ('where(NaN,1,2)',1),('reduce_max([-0,+0])','+0'),('reduce_max([])','EmptyAxis'),
         ('reduce_sum([],start=9)',9),('index([1],1)','IndexOutside'),
         ('opaque worker reports its fault','OpaqueFault'),('event A, guard fails, event B','only A commits'),
-        ('split count 0','refuse'),('split count 65537','LimitExceeded'),
         ('cond passthrough child forced strict by its sibling','can_stop 0, strict 1'),
         ('one row add(E,E) and unused sqrt(E), E floats','DefinitionInvalid/binders'),
         ('identity and unused sqrt(E), E floats','accept'),
@@ -126,7 +168,7 @@ def scenarios(files):
         ('optional unknown metadata','retain bytes or original read-only'),
         ('file scale 0 or nonfinite','refuse'),('nonfinite decoded weight','refuse'),
         ('codebook index outside K','IndexOutside'),('group difference inexact in F','NotExact'),
-        ('digits with twos and base 3','SettingInvalid'),
+        ('digits with twos and base 3','SettingInvalid/type'),
         ('unused object in store','accept'),('unused object in proof list','refuse'),
         ('learning write','off')]:
         case('rules',test,expected)
@@ -149,6 +191,41 @@ def scenarios(files):
              'detached':'edited away','unsupported':'unknown kind','refused':'no right'}[answer])
     case('side','two matching sites','refused, name both sites')
     opaque(files)
+
+
+def split_cases(case):
+    from records import KEY, REGISTERED
+    from wire import SPEC, frame, u64, unhex
+    cap = SPEC['limit']['results']
+    p = port(KEY)
+    key = identity('parameter',[SCHEMA,0,p])
+    args = [[['parameter'],key,0]]
+    # Reconstruct a node from an independent preimage. Keep a compact recipe
+    # for large lists. Only the first result needs to be live.
+    for requested,declared in product((0,1,2,3,cap,cap+1),(0,1,2,3,cap,cap+1)):
+        settings = [[number('u64',requested)],None]
+        op = REGISTERED['core.key/rng_split@1']
+        for site in ('used','unused','untaken','record'):
+            if declared>cap:
+                answer,stage = 'LimitExceeded/count or length','count before allocation'
+            elif requested!=declared or not 1<=requested<=cap:
+                answer,stage = 'PortMismatch/count','repeat count'
+            else:
+                answer,stage = 'accept','admission'
+            data = dict(requested=requested,declared=declared,site=site,stage=stage,
+                        operand=p,setting=settings[0][0],result=p)
+            if site=='record':
+                # Six fields, with the list supplied separately to avoid
+                # duplicating millions of bytes across threshold cases.
+                parts = [unhex(SCHEMA),unhex(op),None,encode('attributes',settings),
+                         u64(0),encode('list(reference, ports)',args)]
+                item = encode('port',p)
+                data.update(fields=[v.hex() if v is not None else None for v in parts],
+                            prefix=u64(declared).hex(),repeat=(u64(len(item))+item).hex())
+                if declared<=3:
+                    parts[2] = frame([item]*declared)
+                    data['hex'] = frame(parts).hex()
+            case('split','rng_split',answer,**data)
 
 
 def opaque(files):
