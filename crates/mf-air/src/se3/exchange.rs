@@ -1,0 +1,226 @@
+//! Phases 1–3. Keep the table borrowed and traverse the digest graph
+//! iteratively. A new visit set belongs to each inspection.
+use super::wire::{arg, count, field, items, limit_named, next, order, tag};
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+pub(super) type Key = (Tag, Digest);
+pub(super) type Table<'a> = BTreeMap<Key, &'a [u8]>;
+
+#[derive(Debug)]
+pub struct Exchange<'a> {
+    pub(super) root: Digest,
+    pub(super) entries: Table<'a>,
+}
+impl Exchange<'_> {
+    pub fn root(&self) -> &Digest {
+        &self.root
+    }
+    pub fn preimage(&self, kind: Tag, key: Digest) -> Option<&[u8]> {
+        self.entries.get(&(kind, key)).copied()
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let rows = self
+            .entries
+            .iter()
+            .map(|((kind, digest), b)| {
+                let mut k = (*kind as u32).to_le_bytes().to_vec();
+                k.extend(0u64.to_le_bytes());
+                tuple(&[&k, digest, b])
+            })
+            .collect::<Vec<_>>();
+        let table = tuple(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        tuple(&[PROFILE.as_bytes(), schema(), &self.root, &table])
+    }
+}
+
+pub(super) fn profile(profile: &[u8], id: &[u8]) -> Result<()> {
+    if profile != PROFILE.as_bytes() {
+        return Err(error("ProfileUnknown", "profile"));
+    }
+    if id != schema() {
+        return Err(error("ProfileUnknown", "schema"));
+    }
+    Ok(())
+}
+fn envelope(mut bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 > limit_named("exchange_bytes") {
+        return Err(error("LimitExceeded", "exchange bytes"));
+    }
+    let n = count(&mut bytes)?;
+    if n > (bytes.len() / 8) as u64 {
+        return Err(malformed("short"));
+    }
+    if n != 4 {
+        return Err(malformed("field count"));
+    }
+    let p = next(&mut bytes)?;
+    Value::read("text(text)", p)?;
+    let id = next(&mut bytes)?;
+    Value::read("digest", id)?;
+    profile(p, id)
+}
+fn digest(bytes: &[u8]) -> Digest {
+    bytes.try_into().expect("checked digest")
+}
+fn record(k: u32) -> Tag {
+    match k {
+        0 => Tag::Meaning,
+        1 => Tag::Parameter,
+        2 => Tag::Node,
+        3 => Tag::Region,
+        _ => unreachable!(),
+    }
+}
+pub(super) fn key(entry: &[u8]) -> Key {
+    (record(tag(field(entry, 0))), digest(field(entry, 1)))
+}
+fn dangling() -> Error {
+    error("Dangling", "digest")
+}
+
+pub(super) fn links(
+    (kind, _): Key,
+    b: &[u8],
+    mut visit: impl FnMut(Key) -> Result<()>,
+) -> Result<()> {
+    match kind {
+        Tag::Parameter => {}
+        Tag::Meaning => {
+            let semantics = field(b, 13);
+            if tag(semantics) == 2 {
+                visit((Tag::Region, digest(arg(semantics, 0))))?;
+            }
+            for dep in items(field(b, 16)) {
+                let kind = match tag(field(dep, 0)) {
+                    0 => Tag::Meaning,
+                    1 => Tag::Region,
+                    _ => continue,
+                };
+                visit((kind, digest(field(dep, 1))))?;
+            }
+        }
+        Tag::Node => {
+            visit((Tag::Meaning, digest(field(b, 1))))?;
+            for child in items(field(b, 4)) {
+                visit((Tag::Region, digest(child)))?;
+            }
+            for input in items(field(b, 5)) {
+                visit(reference(input)?)?;
+            }
+        }
+        Tag::Region => {
+            for output in items(field(b, 7)) {
+                visit(reference(field(output, 1))?)?;
+            }
+        }
+    }
+    Ok(())
+}
+fn reference(b: &[u8]) -> Result<Key> {
+    let id = key(b);
+    if !matches!(id.0, Tag::Node | Tag::Parameter) {
+        return Err(dangling());
+    }
+    Ok(id)
+}
+fn closure(root: Key, entries: &Table<'_>) -> Result<()> {
+    if !entries.contains_key(&root) {
+        return Err(dangling());
+    }
+    for (&origin, b) in entries {
+        links(origin, b, |k| {
+            if entries.contains_key(&k) {
+                Ok(())
+            } else {
+                Err(dangling())
+            }
+        })?;
+    }
+    let mut finished = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut stack = Vec::new();
+    let mut surplus = false;
+    for start in std::iter::once(root).chain(entries.keys().copied()) {
+        if finished.contains(&start) {
+            continue;
+        }
+        surplus |= start != root;
+        stack.push((start, false));
+        while let Some((k, exit)) = stack.pop() {
+            if exit {
+                active.remove(&k);
+                finished.insert(k);
+                continue;
+            }
+            if finished.contains(&k) {
+                continue;
+            }
+            if !active.insert(k) {
+                return Err(error("Cyclic", "digest"));
+            }
+            stack.push((k, true));
+            links(k, entries[&k], |child| {
+                stack.push((child, false));
+                Ok(())
+            })?;
+        }
+    }
+    if surplus {
+        return Err(error("Surplus", "entry"));
+    }
+    Ok(())
+}
+
+/// Check framing, local spelling, digests and the complete reference graph.
+/// A structurally sound exchange is still untrusted for execution.
+pub fn inspect(bytes: &[u8]) -> Result<Exchange<'_>> {
+    envelope(bytes)?;
+    Value::read("exchange", bytes)?;
+    let table = field(bytes, 3);
+    order(items(table).map(key))?;
+    for entry in items(table) {
+        let data = field(entry, 2);
+        let base = data.as_ptr() as usize - bytes.as_ptr() as usize;
+        Value::read(key(entry).0.name(), data).map_err(|mut e| {
+            e.offset += base;
+            e
+        })?;
+    }
+    let mut entries = Table::new();
+    for entry in items(table) {
+        let (kind, id) = key(entry);
+        let data = field(entry, 2);
+        if field(data, 0) != schema() {
+            return Err(error("ProfileUnknown", "schema"));
+        }
+        if kind.hash(data) != id {
+            return Err(error("DigestMismatch", "entry"));
+        }
+        entries.insert((kind, id), data);
+    }
+    let root = digest(field(bytes, 2));
+    closure((Tag::Region, root), &entries)?;
+    Ok(Exchange { root, entries })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cycle_in_an_unreachable_component_precedes_surplus() {
+        let root = (Tag::Region, [0; 32]);
+        let separate = (Tag::Meaning, [1; 32]);
+        let n = 0u64.to_le_bytes();
+        let region = tuple(&[schema(), &n, &n, &n, &n, &n, &n, &n]);
+        let mut meaning = vec![n.as_slice(); 17];
+        let no_semantics = [0; 12];
+        meaning[13] = &no_semantics;
+        let cycle = tuple(&[&tuple(&[&[0; 12], &separate.1])]);
+        meaning[16] = &cycle;
+        let m = tuple(&meaning);
+        let table = Table::from([(root, region.as_slice()), (separate, m.as_slice())]);
+        assert_eq!(
+            closure(root, &table).unwrap_err(),
+            error("Cyclic", "digest")
+        );
+    }
+}

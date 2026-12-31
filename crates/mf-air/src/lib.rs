@@ -2,6 +2,7 @@
 //! Immutable, first-order architecture graphs. Local handles are scoped to their arena.
 
 pub mod se3;
+pub use se3::{signature_v3, state_spec_v3};
 mod signature;
 mod types;
 pub use types::*;
