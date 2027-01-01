@@ -724,11 +724,10 @@ impl Broker {
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-#[test]
-fn decision_needs_current_read() {
+fn decision_broker(name: &str) -> (Broker, Call, Permit, std::path::PathBuf) {
     use crate::authority::{Actor, Constraint, Factor, Policy};
     use mf_types::{Bytes, DomainId, ProjectId};
-    let root = std::env::temp_dir().join(format!("decision-read-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
     let dir = |name: &str| {
         let p = root.join(name);
         std::fs::create_dir_all(&p).unwrap();
@@ -771,33 +770,36 @@ fn decision_needs_current_read() {
         grant: 1,
         now: 1,
     };
-    b.grant(
-        c,
-        Permit {
-            policy: Policy {
-                factors: Factor::ALL
-                    .into_iter()
-                    .map(|f| {
-                        (
-                            f,
-                            Constraint::Rights(
-                                [Right::Read, Right::WriteNew, Right::Promote, Right::Execute]
-                                    .into(),
-                            ),
-                        )
-                    })
-                    .collect(),
-                extension: false,
-                campaign: false,
-                revision: 1,
-            },
-            parent: None,
-            objects: None,
-            expires: 100,
-            quota: 4096,
+    let permit = Permit {
+        policy: Policy {
+            factors: Factor::ALL
+                .into_iter()
+                .map(|f| {
+                    (
+                        f,
+                        Constraint::Rights(
+                            [Right::Read, Right::WriteNew, Right::Promote, Right::Execute].into(),
+                        ),
+                    )
+                })
+                .collect(),
+            extension: false,
+            campaign: false,
+            revision: 1,
         },
-    )
-    .unwrap();
+        parent: None,
+        objects: None,
+        expires: 100,
+        quota: 4096,
+    };
+    b.grant(c, permit.clone()).unwrap();
+    (b, c, permit, root)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn decision_needs_current_read() {
+    let (mut b, c, _, root) = decision_broker("decision-read");
     let p = Proposal {
         id: 1,
         policy: 1,

@@ -1,11 +1,15 @@
-use mf_types::{ObjectType, RequestId};
+use mf_types::{ObjectId, ObjectIdHasher, ObjectType, RequestId};
 use mf_wire::{
     Codec, Frame, Message,
-    record::{Call, CallKind, Capture, Certainty, ExecReport, Fact, FactKind, Outcome},
+    record::{
+        Call, CallKind, Capture, Certainty, ExecReport, Fact, FactKind, NamedObject, Outcome,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
+    fs::File,
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
 };
 
 pub(super) fn codec() -> Codec {
@@ -104,21 +108,262 @@ impl Case {
         })
     }
 }
-/// Retained bytes are always available for diagnosis, including after stop.
-#[derive(Default, Debug)]
+/// The object header includes the length. For worker outputs only Final
+/// supplies it, so hash the file incrementally once the last chunk is in.
+pub(super) fn blob_id(file: &mut File) -> io::Result<ObjectId> {
+    file.rewind()?;
+    let mut hasher = ObjectIdHasher::new(ObjectType::BLOB, file.metadata()?.len());
+    let mut buf = [0; 8192];
+    loop {
+        let n = mf_os::retry_interrupted(|| file.read(&mut buf))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    hasher.finish().map_err(io::Error::other)
+}
+
+struct Stage {
+    file: File,
+    length: u64,
+    verified: Option<ObjectId>,
+}
+impl Stage {
+    fn new(dir: Option<&Path>) -> io::Result<Self> {
+        // Never use an output name as a path. Remove the directory entry
+        // before writing even one byte. Only this process holds the file.
+        let name = crate::store::upload_uuid().map_err(io::Error::other)?;
+        let path = dir
+            .map_or_else(std::env::temp_dir, Path::to_owned)
+            .join(name);
+        let mut options = File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o000);
+        }
+        let file = options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata()?.nlink() != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(Self {
+            file,
+            length: 0,
+            verified: None,
+        })
+    }
+}
+
+/// Only non-chunk replies and chunk coordinates survive the worker stream.
+#[derive(Default)]
 pub struct Output {
-    bytes: Vec<u8>,
+    replies: Vec<u8>,
+    chunks: Vec<(String, u64, u64)>,
+    pending: Vec<u8>,
+    directory: Option<PathBuf>,
+    files: BTreeMap<String, Stage>,
+    refusal: Option<(String, &'static str)>,
+    attempt: Option<u64>,
+    sequence: u64,
+    complete: bool,
     fenced: bool,
+    #[cfg(test)]
+    peak_frame: usize,
+}
+impl std::fmt::Debug for Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Output")
+            .field("attempt", &self.attempt)
+            .field("sequence", &self.sequence)
+            .field("chunks", &self.chunks)
+            .field("refusal", &self.refusal)
+            .field("complete", &self.complete)
+            .field("fenced", &self.fenced)
+            .finish()
+    }
 }
 impl Output {
-    pub fn append(&mut self, data: &[u8]) {
-        self.bytes.extend_from_slice(data)
+    #[cfg(target_os = "macos")]
+    pub(super) fn for_job(attempt: u64, directory: &Path) -> Self {
+        Self {
+            attempt: Some(attempt),
+            directory: Some(directory.to_owned()),
+            ..Self::default()
+        }
     }
+
+    /// Read only to the next length or frame boundary.
+    pub(super) fn remaining(&self) -> usize {
+        if self.pending.len() < 4 {
+            4 - self.pending.len()
+        } else {
+            let len = u32::from_le_bytes(self.pending[..4].try_into().unwrap()) as usize;
+            len - (self.pending.len() - 4)
+        }
+    }
+    /// Accept arbitrary socket splits, including splits inside the length.
+    pub fn append(&mut self, mut data: &[u8]) {
+        let codec = codec();
+        while !data.is_empty() {
+            if self.complete {
+                self.fence();
+            }
+            let n = self.remaining().min(data.len());
+            self.pending.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            #[cfg(test)]
+            {
+                self.peak_frame = self.peak_frame.max(self.pending.len());
+            }
+            if self.pending.len() == 4 {
+                let len = self.remaining();
+                if len == 0 || codec.check_length(len).is_err() {
+                    self.fence();
+                    return;
+                }
+            } else if self.remaining() == 0 {
+                let frame = codec.decode(&self.pending[4..]);
+                self.pending = Vec::new();
+                match frame {
+                    Ok(frame) => self.record(frame, &codec),
+                    Err(_) => self.fence(),
+                }
+            }
+        }
+    }
+    fn record(&mut self, frame: Frame, codec: &Codec) {
+        let (attempt, seq) = match &frame.body {
+            Message::Heartbeat(h) => (h.attempt(), h.sequence()),
+            Message::Capture(c) => (c.attempt(), c.sequence()),
+            Message::Chunk(c) => (c.attempt(), c.sequence()),
+            Message::Final(f) => (f.attempt(), f.sequence()),
+            _ => return self.fence(),
+        };
+        self.sequence += 1;
+        if *self.attempt.get_or_insert(attempt) != attempt || seq != self.sequence {
+            self.fence();
+        }
+        if let Message::Chunk(c) = frame.body {
+            self.chunks
+                .push((c.name().to_owned(), c.offset(), c.data().len() as u64));
+            if !self.fenced {
+                let Ok(stage) = self.stage(c.name()) else {
+                    return self.refuse(c.name(), "Cannot stage output. Check the private volume.");
+                };
+                if c.offset() != stage.length {
+                    return self
+                        .refuse(c.name(), "Unexpected chunk offset. Send contiguous chunks.");
+                }
+                if stage.file.write_all(c.data()).is_err() {
+                    return self.refuse(c.name(), "Cannot write output. Check the private volume.");
+                }
+                stage.length += c.data().len() as u64;
+            }
+            return;
+        }
+        if let Message::Final(f) = &frame.body
+            && !self.fenced
+        {
+            if f.outcome() == Outcome::Complete {
+                self.verify(&f.outputs);
+            } else {
+                self.fence();
+            }
+        }
+        // Re-encode known fields only. Never keep opaque wire extensions.
+        if codec.send(&mut self.replies, frame).is_err() {
+            self.fence();
+        }
+    }
+    fn stage(&mut self, name: &str) -> io::Result<&mut Stage> {
+        if !self.files.contains_key(name) {
+            if self.files.len() >= mf_wire::MAX_OBJECTS {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.files
+                .insert(name.to_owned(), Stage::new(self.directory.as_deref())?);
+        }
+        Ok(self.files.get_mut(name).unwrap())
+    }
+    fn verify(&mut self, outputs: &[NamedObject]) {
+        for item in outputs {
+            let name = item.name();
+            // Empty blobs are sent without any Chunk.
+            if item.length() != 0 && !self.files.contains_key(name) {
+                return self.refuse(name, "Missing output. Send all declared chunks.");
+            }
+            let Ok(stage) = self.stage(name) else {
+                return self.refuse(name, "Cannot stage output. Check the private volume.");
+            };
+            if item.length() != stage.length
+                || stage.file.metadata().map(|m| m.len()).ok() != Some(stage.length)
+            {
+                return self.refuse(name, "Wrong output length. Check the declaration.");
+            }
+            let Ok(id) = blob_id(&mut stage.file) else {
+                return self.refuse(name, "Cannot verify output. Check the private volume.");
+            };
+            if item.object() != id.as_bytes() {
+                return self.refuse(name, "Wrong output ID. Check the declaration.");
+            }
+            stage.verified = Some(id);
+        }
+        if let Some((name, _)) = self.files.iter().find(|(_, s)| s.verified.is_none()) {
+            return self.refuse(
+                &name.clone(),
+                "Unknown output. Declare each output in Final.",
+            );
+        }
+        self.complete = true;
+    }
+    fn refuse(&mut self, name: &str, reason: &'static str) {
+        self.refusal = Some((name.to_owned(), reason));
+        self.fence();
+    }
+    pub fn refusal(&self) -> Option<(&str, &'static str)> {
+        self.refusal
+            .as_ref()
+            .map(|(name, why)| (name.as_str(), *why))
+    }
+    /// The verified pre-install stream. The caller cannot write the backing.
+    pub fn staged(&mut self, name: &str) -> io::Result<(ObjectId, impl Read + '_)> {
+        let denied = io::ErrorKind::PermissionDenied;
+        if !self.attempt.is_some_and(|a| self.accepted(a)) {
+            return Err(denied.into());
+        }
+        let stage = self.files.get_mut(name).ok_or(io::ErrorKind::NotFound)?;
+        stage.file.rewind()?;
+        Ok((
+            stage.verified.ok_or(denied)?,
+            Read::by_ref(&mut stage.file).take(stage.length),
+        ))
+    }
+    /// Framed non-chunk replies, including a stop acknowledgement.
     pub fn raw(&self) -> &[u8] {
-        &self.bytes
+        &self.replies
+    }
+    #[cfg(target_os = "macos")]
+    pub(super) fn end(&mut self) {
+        if !self.complete || !self.pending.is_empty() {
+            self.fence();
+        }
+        self.directory = None;
     }
     pub fn fence(&mut self) {
-        self.fenced = true
+        self.complete = false;
+        self.fenced = true;
+        self.files.clear();
+        self.pending = Vec::new();
     }
     pub fn accepted(&self, attempt: u64) -> bool {
         self.check(attempt, None)
@@ -152,24 +397,22 @@ impl Output {
         let mut expected = replies.into_iter().flat_map(|(run, n)| {
             (0..n).map(move |repeat| run.map(|(case, id, seed)| (case, repeat, id, seed)))
         });
-        if self.fenced {
+        if self.fenced || !self.complete || self.attempt != Some(attempt) {
             return false;
         }
         let codec = codec();
         let mut stream = self.raw();
-        let mut seq = 1;
-        let mut chunks: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut last = None;
         while let Ok(Some(frame)) = codec.receive(&mut stream) {
             match frame.body {
-                Message::Heartbeat(h) if h.attempt() == attempt && h.sequence() == seq => {
+                Message::Heartbeat(h) => {
                     if calls.is_some() && expected.next() != Some(None)
                         || h.report.is_some_and(|r| !Case::agrees(&mut last, &r))
                     {
                         return false;
                     }
                 }
-                Message::Capture(c) if c.attempt() == attempt && c.sequence() == seq => {
+                Message::Capture(c) => {
                     if matches!(
                         c.refusal.as_deref(),
                         Some("WrongArithmetic" | "ZeroRepeats" | "NotLoaded" | "AlreadyLoaded")
@@ -190,33 +433,198 @@ impl Output {
                     }
                     Case::add(&mut last, &c);
                 }
-                Message::Chunk(c) if c.attempt() == attempt && c.sequence() == seq => {
-                    let bytes = chunks.entry(c.name().to_owned()).or_default();
-                    if c.offset() != bytes.len() as u64 {
-                        return false;
-                    }
-                    bytes.extend_from_slice(c.data());
-                }
-                Message::Final(f)
-                    if f.attempt() == attempt
-                        && f.sequence() == seq
-                        && f.outcome() == Outcome::Complete
-                        && stream.is_empty() =>
-                {
-                    for item in f.outputs {
-                        let bytes = chunks.remove(item.name()).unwrap_or_default();
-                        if item.length() != bytes.len() as u64
-                            || item.object() != ObjectType::BLOB.id_of(&bytes).as_bytes()
-                        {
-                            return false;
-                        }
-                    }
-                    return chunks.is_empty() && expected.next().is_none();
-                }
+                Message::Final(_) => return stream.is_empty() && expected.next().is_none(),
                 _ => return false,
             }
-            seq += 1;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mf_wire::record::{Chunk, Final};
+
+    fn send(out: &mut Output, body: Message) -> usize {
+        let mut frame = vec![];
+        codec()
+            .send(
+                &mut frame,
+                Frame {
+                    request: RequestId::from_raw(1),
+                    body,
+                },
+            )
+            .unwrap();
+        for part in frame.chunks(37) {
+            out.append(part);
+        }
+        frame.len()
+    }
+    fn chunk(seq: u64, offset: u64, bytes: &[u8]) -> Message {
+        Message::Chunk(Chunk {
+            attempt: Some(1),
+            sequence: Some(seq),
+            name: Some("result".into()),
+            offset: Some(offset),
+            data: Some(bytes.to_vec()),
+        })
+    }
+    fn declared(bytes: &[u8]) -> NamedObject {
+        NamedObject {
+            name: Some("result".into()),
+            length: Some(bytes.len() as u64),
+            object: Some(ObjectType::BLOB.id_of(bytes).as_bytes().to_vec()),
+        }
+    }
+    fn complete(seq: u64, outputs: Vec<NamedObject>) -> Message {
+        Message::Final(Final {
+            attempt: Some(1),
+            sequence: Some(seq),
+            outcome: Some(Outcome::Complete as i32),
+            outputs,
+            reason: None,
+        })
+    }
+
+    fn refusal(fault: &str) {
+        let mut out = Output::default();
+        send(&mut out, chunk(1, 0, b"first"));
+        let mut item = declared(b"firstsecond");
+        let mut outputs = vec![];
+        let mut offset = 5;
+        match fault {
+            "hash" => item.object = declared(b"different").object,
+            "length" => item.length = Some(8),
+            "gap" => offset += 1,
+            "overlap" => offset -= 1,
+            "missing" => outputs.push(NamedObject {
+                name: Some("absent".into()),
+                ..declared(b"x")
+            }),
+            _ => {}
+        }
+        if fault != "unknown" {
+            outputs.push(item);
+        }
+        send(&mut out, chunk(2, offset, b"second"));
+        send(&mut out, complete(3, outputs));
+        assert!(!out.accepted(1), "{fault}");
+        let name = if fault == "missing" {
+            "absent"
+        } else {
+            "result"
+        };
+        let (rejected, reason) = out.refusal().unwrap();
+        assert_eq!(rejected, name);
+        let expected = match fault {
+            "hash" => "Wrong output ID",
+            "length" => "Wrong output length",
+            "gap" | "overlap" => "Unexpected chunk offset",
+            "unknown" => "Unknown output",
+            "missing" => "Missing output",
+            _ => unreachable!(),
+        };
+        assert!(reason.starts_with(expected));
+        assert!(out.files.is_empty());
+        assert!(out.staged("result").is_err());
+        assert!(!out.raw().windows(5).any(|w| w == b"first"), "{fault}");
+    }
+    #[test]
+    fn staged_hash() {
+        refusal("hash");
+    }
+    #[test]
+    fn staged_length() {
+        refusal("length");
+    }
+    #[test]
+    fn staged_gap() {
+        refusal("gap");
+    }
+    #[test]
+    fn staged_overlap() {
+        refusal("overlap");
+    }
+    #[test]
+    fn staged_unknown() {
+        refusal("unknown");
+    }
+    #[test]
+    fn staged_missing() {
+        refusal("missing");
+    }
+    #[test]
+    fn staged_many_chunks() {
+        let mut out = Output::default();
+        let part = [7u8; 16384];
+        let mut max = 0;
+        for i in 0..256 {
+            let n = send(&mut out, chunk(i + 1, i * part.len() as u64, &part));
+            max = max.max(n);
+            assert!(out.raw().is_empty());
+            assert!(out.pending.is_empty());
+        }
+        send(&mut out, complete(257, vec![declared(&part.repeat(256))]));
+        assert!(out.accepted(1));
+        assert_eq!(out.peak_frame, max);
+        assert_eq!(out.chunks.len(), 256);
+        assert_eq!(out.chunks[255], ("result".into(), 255 * 16384, 16384));
+    }
+    #[test]
+    fn staged_interleaved_and_empty() {
+        let mut out = Output::default();
+        send(&mut out, chunk(1, 0, b"a"));
+        let Message::Chunk(mut other) = chunk(2, 0, b"second result") else {
+            unreachable!()
+        };
+        other.name = Some("../other".into());
+        let mut second = declared(other.data());
+        second.name.clone_from(&other.name);
+        send(&mut out, Message::Chunk(other));
+        send(&mut out, chunk(3, 1, b"b"));
+        let empty = NamedObject {
+            name: Some("empty".into()),
+            ..declared(b"")
+        };
+        send(&mut out, complete(4, vec![empty, second, declared(b"ab")]));
+        assert!(out.matches_calls(1, &[]));
+        assert!(!out.accepted(2));
+        assert!(!out.raw().windows(6).any(|w| w == b"second"));
+        for (name, bytes) in [
+            ("result", b"ab".as_slice()),
+            ("../other", b"second result"),
+            ("empty", b""),
+        ] {
+            let (id, mut stream) = out.staged(name).unwrap();
+            assert_eq!(id, ObjectType::BLOB.id_of(bytes));
+            let mut actual = vec![];
+            stream.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, bytes);
+        }
+        out.append(&[0]);
+        assert!(out.files.is_empty());
+        assert!(!out.accepted(1));
+    }
+
+    #[test]
+    fn staged_counters_and_stop() {
+        for (attempt, sequence) in [(2, 2), (1, 1), (1, 3), (1, 2)] {
+            let mut out = Output::default();
+            send(&mut out, chunk(1, 0, b"a"));
+            let Message::Chunk(mut next) = chunk(sequence, 1, b"private") else {
+                unreachable!()
+            };
+            next.attempt = Some(attempt);
+            send(&mut out, Message::Chunk(next));
+            if (attempt, sequence) == (1, 2) {
+                out.fence();
+            }
+            send(&mut out, complete(3, vec![declared(b"aprivate")]));
+            assert!(!out.accepted(1));
+            assert!(out.files.is_empty());
+            assert!(!out.raw().windows(7).any(|w| w == b"private"));
+        }
     }
 }
