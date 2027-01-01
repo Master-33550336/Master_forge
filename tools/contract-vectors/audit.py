@@ -35,7 +35,7 @@ def fields(raw):
 
 REASONS = {
     'Rejected': {'schema_reference', 'field_count', 'dtype', 'shape'},
-    'Quarantined': {'invalid_utf8', 'field_count', 'invalid_layout', 'invalid_decimal', 'non_finite'},
+    'Quarantined': {'invalid_utf8', 'lone_cr', 'field_count', 'invalid_layout', 'invalid_decimal', 'non_finite'},
 }
 
 
