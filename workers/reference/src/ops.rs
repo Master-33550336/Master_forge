@@ -5,7 +5,7 @@ use super::{
     *,
 };
 
-fn binary(name: &str, x: Number, y: Number, e: Element) -> Result<Number> {
+pub(super) fn binary(name: &str, x: Number, y: Number, e: Element) -> Result<Number> {
     let flag = |b: bool| {
         if floating(e) {
             Float(u8::from(b) as f64)

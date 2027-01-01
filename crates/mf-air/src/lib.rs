@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Immutable, first-order architecture graphs. Local handles are scoped to their arena.
 
+pub mod se3;
+pub use se3::{signature_v3, state_spec_v3};
 mod signature;
 mod types;
 pub use types::*;
@@ -77,6 +79,7 @@ mod validate;
 /// Inspection surface for consumers that never execute or lower an operation.
 pub mod inspection {
     pub use crate::registry::{Entry, lock};
+    pub use crate::v3_types;
     use crate::{Arena, SemDigest};
     pub use crate::{
         DType, Definition, Error, Kind, Limits, MAX_REGION_DEPTH, MAX_TYPE_DEPTH, Reader, View,
@@ -183,6 +186,16 @@ pub mod inspection {
             })
             .collect()
     }
+    /// Legacy ordered digests keyed by reader occurrence. Unencodable sites
+    /// and sites depending on them are absent without renumbering siblings.
+    pub fn ordered_sites(
+        reader: &Reader,
+    ) -> Result<std::collections::BTreeMap<usize, SemDigest>, Error> {
+        let graph = reader.graph();
+        graph.check_graph()?;
+        graph.ordered_sites(&(0..reader.views().len()).collect::<Vec<_>>())
+    }
+
     pub fn digest(reader: &Reader) -> Result<SemDigest, Error> {
         let b = reader.graph();
         b.ordered(b.rows().len() - 1)
@@ -193,3 +206,8 @@ mod storage;
 pub use edit::{Coverage, Size};
 pub use storage::*;
 pub mod learning;
+
+/// Positional types, length declarations and control settings of air-se/3.
+pub mod v3_types;
+
+pub mod side;
