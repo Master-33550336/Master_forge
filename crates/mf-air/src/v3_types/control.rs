@@ -150,8 +150,14 @@ impl Control {
         literal: Option<i128>,
         caller: Option<&Scope>,
     ) -> Result<Checks> {
-        let checks =
-            self.check_ports(args, results, &Child::boundaries(children), literal, caller)?;
+        let checks = self.check_ports(
+            args,
+            results,
+            &Child::boundaries(children),
+            literal,
+            caller,
+            false,
+        )?;
         checks.check_index()?;
         checks.constants.check()?;
         checks.constants.tokens()?;
@@ -173,6 +179,7 @@ impl Control {
             &Child::boundaries(children),
             literal,
             Some(caller),
+            false,
         )
     }
     /// Use a checked region, including guards on private and unused rows.
@@ -192,7 +199,7 @@ impl Control {
                 Ok((rows.boundary.ok_or(UNBOUND)?, &rows.producers))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.check_regions(args, results, &checked, literal, caller)
+        self.check_regions(args, results, &checked, literal, caller, false)
     }
     pub(crate) fn check_regions(
         &self,
@@ -201,6 +208,7 @@ impl Control {
         children: &[(&Boundary, &Producers)],
         literal: Option<i128>,
         caller: &Scope,
+        signature_checked: bool,
     ) -> Result<Checks> {
         let regions = children
             .iter()
@@ -209,7 +217,14 @@ impl Control {
                 sources: Some(sources),
             })
             .collect::<Vec<_>>();
-        self.check_ports(args, results, &regions, literal, Some(caller))
+        self.check_ports(
+            args,
+            results,
+            &regions,
+            literal,
+            Some(caller),
+            signature_checked,
+        )
     }
     fn check_ports(
         &self,
@@ -218,12 +233,13 @@ impl Control {
         children: &[Child<'_>],
         literal: Option<i128>,
         caller: Option<&Scope>,
+        signature_checked: bool,
     ) -> Result<Checks> {
         use Control::*;
         if results.is_empty() {
             return Err(COUNT);
         }
-        let mut out = Checks::default();
+        let mut out = Checks::with_region_elements(signature_checked);
         match (self, children) {
             (Call, [child]) => {
                 out.call = true;
@@ -244,7 +260,9 @@ impl Control {
                             Element::Concrete(DType::I32 | DType::I64 | DType::U32 | DType::U64)
                         )
                 );
-                if !valid {
+                // Region admission has already constrained this slot to the
+                // selector types of the signature. A standalone check has not.
+                if !(valid || signature_checked && matches!(p.element, Element::Variable(_))) {
                     return Err(ELEMENT);
                 }
                 if p.unit.is_some() {
@@ -379,9 +397,13 @@ impl Checks {
         results: &[Type],
         caller: Option<&Scope>,
     ) -> Result<()> {
-        let check = child
-            .boundary
-            .bind_child(args, results, caller, child.sources)?;
+        let check = child.boundary.bind_child(
+            args,
+            results,
+            caller,
+            child.sources,
+            self.region_elements,
+        )?;
         if self.call {
             self.fresh.clone_from(&check.fresh);
             self.local.clone_from(&check.local);

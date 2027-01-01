@@ -11,6 +11,10 @@ pub(super) const LOCAL: u64 = 65536;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
     pub bindings: Vec<Dim>,
+    // Actual elements in formal variable order, for region admission.
+    pub(crate) elements: Vec<Element>,
+    pub(crate) element_equalities: Vec<(Element, Element)>,
+    pub(super) region_elements: bool,
     pub guards: Vec<(Constraint, Fault)>,
     /// Entry guards run only on visits to this child.
     pub children: Vec<Checks>,
@@ -54,6 +58,27 @@ mod visit;
 pub use visit::VisitLengths;
 
 impl Checks {
+    pub(super) fn with_region_elements(region_elements: bool) -> Self {
+        Self {
+            region_elements,
+            ..Self::default()
+        }
+    }
+    fn same_element(&mut self, a: Element, b: Element) -> bool {
+        if a == b {
+            return true;
+        }
+        if self.region_elements
+            && matches!(
+                (a, b),
+                (Element::Variable(_), _) | (_, Element::Variable(_))
+            )
+        {
+            self.element_equalities.push((a, b));
+            return true;
+        }
+        false
+    }
     pub fn can_stop(&self) -> bool {
         self.stops
             || !self.producers.is_empty()
@@ -256,6 +281,7 @@ impl Occurrences {
 }
 #[derive(Default)]
 struct Match<'a> {
+    carry: bool,
     definition: Option<&'a Signature>,
     elements: BTreeMap<u64, &'a Precision>,
     units: BTreeMap<u64, &'a Option<String>>,
@@ -264,7 +290,7 @@ struct Match<'a> {
 impl<'a> Match<'a> {
     // A definition checks all elements, then all units, then all floors.
     // A child compares the whole precision in place, as part of the type.
-    fn precisions(&mut self, pairs: &[(&Type, &'a Type)]) -> Result<()> {
+    fn precisions(&mut self, pairs: &[(&Type, &'a Type)], out: &mut Checks) -> Result<()> {
         let Some(signature) = self.definition else {
             return Ok(());
         };
@@ -300,7 +326,7 @@ impl<'a> Match<'a> {
                     *self.elements.entry(k).or_insert(a)
                 }
             };
-            if expected.element != a.element {
+            if !out.same_element(expected.element, a.element) {
                 return Err(ELEMENT);
             }
             unit_error |= expected.unit != a.unit;
@@ -314,12 +340,15 @@ impl<'a> Match<'a> {
         }
         Ok(())
     }
-    fn child_precision(&mut self, f: &Precision, a: &'a Precision) -> Result<()> {
+    fn child_precision(&mut self, f: &Precision, a: &'a Precision, out: &mut Checks) -> Result<()> {
         let expected = match f.element {
-            Element::Concrete(_) => f,
-            Element::Variable(k) => *self.elements.entry(k).or_insert(a),
+            Element::Variable(k) if !self.carry => *self.elements.entry(k).or_insert(a),
+            _ => f,
         };
-        if expected != a {
+        if !out.same_element(expected.element, a.element)
+            || expected.unit != a.unit
+            || expected.floor != a.floor
+        {
             return Err(SHAPE);
         }
         Ok(())
@@ -331,7 +360,7 @@ impl<'a> Match<'a> {
             }
             (Type::Tensor(f, xs), Type::Tensor(a, ys)) => {
                 if self.definition.is_none() {
-                    self.child_precision(f, a)?;
+                    self.child_precision(f, a, out)?;
                 }
                 if xs.len() != ys.len() {
                     return Err(SHAPE);
@@ -366,7 +395,10 @@ impl<'a> Match<'a> {
     }
 }
 pub(super) fn same(x: &Type, y: &Type, out: &mut Checks) -> Result<()> {
-    let mut compare = Match::default();
+    let mut compare = Match {
+        carry: out.region_elements,
+        ..Default::default()
+    };
     x.walk_axes(|_, d| {
         for k in d.variables()? {
             if k >= 65536 {
@@ -424,7 +456,7 @@ impl Boundary {
         Ok(())
     }
     pub fn bind(&self, args: &[Type], results: &[Type]) -> Result<Checks> {
-        let out = self.bind_child(args, results, None, None)?;
+        let out = self.bind_child(args, results, None, None, false)?;
         out.sources()?;
         Ok(out)
     }
@@ -434,6 +466,7 @@ impl Boundary {
         results: &[Type],
         caller: Option<&Scope>,
         sources: Option<&Producers>,
+        region_elements: bool,
     ) -> Result<Checks> {
         if self.parameters.len() != args.len() || self.yields.len() != results.len() {
             return Err(COUNT);
@@ -448,7 +481,7 @@ impl Boundary {
         let mut owners = BTreeMap::new();
         let mut first_sites = BTreeMap::<u64, Source>::new();
         let mut inputs = BTreeSet::new();
-        let mut out = Checks::default();
+        let mut out = Checks::with_region_elements(region_elements);
         if let Some(sources) = sources {
             let mut first = BTreeMap::new();
             for (k, site) in sources.slots() {
@@ -541,6 +574,7 @@ impl Boundary {
         for (x, y) in pairs {
             matcher.pair(x, y, &mut out)?;
         }
+        out.elements = matcher.elements.into_values().map(|p| p.element).collect();
         for (i, l) in self.scope.lengths.iter().enumerate() {
             match l {
                 Length::Open(Some(r)) => {
@@ -659,7 +693,7 @@ impl Signature {
         caller: &Scope,
         entry: &[Constraint],
     ) -> Result<Checks> {
-        self.resolve(args, results, settings, caller, entry, None)
+        self.resolve::<false>(args, results, settings, caller, entry, None)
     }
     /// Use Boundary::rows for bodies with open parameters or yields.
     /// A scope-only ledger cannot supply those port substitutions.
@@ -683,7 +717,7 @@ impl Signature {
         body: &RowSources,
     ) -> Result<Checks> {
         body.finish()?;
-        let mut out = self.resolve(
+        let mut out = self.resolve::<false>(
             args,
             results,
             settings,
@@ -697,7 +731,7 @@ impl Signature {
             })?;
         Ok(out)
     }
-    pub(crate) fn resolve(
+    pub(crate) fn resolve<const REGION: bool>(
         &self,
         args: &[Type],
         results: &[Type],
@@ -706,7 +740,7 @@ impl Signature {
         entry: &[Constraint],
         body: Option<&Producers>,
     ) -> Result<Checks> {
-        let mut out = Checks::default();
+        let mut out = Checks::with_region_elements(REGION);
         let mut produced = BTreeMap::new();
         let mut declared = Scope {
             lengths: vec![Length::Open(None); self.lengths.len()],
@@ -841,7 +875,7 @@ impl Signature {
             definition: Some(self),
             ..Default::default()
         };
-        matcher.precisions(&pairs)?;
+        matcher.precisions(&pairs, &mut out)?;
         out.ports(args)?;
         out.ports(results)?;
         for (x, y) in pairs {
@@ -849,6 +883,7 @@ impl Signature {
             y.walk_axes(|_, d| caller.check_axes(std::slice::from_ref(d), entry))?;
             matcher.pair(x, y, &mut out)?;
         }
+        out.elements = matcher.elements.into_values().map(|p| p.element).collect();
         for (ty, v) in self.settings.iter().zip(settings) {
             if let (SettingType::Length(k), Some(Setting::Length(x))) = (ty, v) {
                 caller.check_axes(std::slice::from_ref(x), entry)?;
