@@ -31,7 +31,12 @@ fn every_record_round_trips_with_independent_identities() {
         let expected = named::record(name, row.get("value").unwrap());
         let n = bytes.len();
         let record = Record::decode(&bytes, n, DEPTH).unwrap_or_else(|e| panic!("{id}: {e}"));
-        assert_eq!(record.name(), format!("{name}@1"), "{id}");
+        let wire = if name == "QuarantineShard" {
+            "Quarantine"
+        } else {
+            name
+        };
+        assert_eq!(record.name(), format!("{wire}@1"), "{id}");
         assert_eq!(record, expected, "{id}");
         assert_eq!(expected.encode(n, DEPTH).unwrap(), bytes, "{id}");
         assert_eq!(record.encode(n, DEPTH).unwrap(), bytes, "{id}");
@@ -57,23 +62,44 @@ fn every_record_round_trips_with_independent_identities() {
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (59, 267, 25, 27)
+        (70, 292, 25, 27)
     );
 }
 
 fn matches_reason(reason: &str, actual: Reason) -> bool {
     match reason {
         "version" => actual == Reason::Version,
-        "unknown tag" => actual == Reason::UnknownEnum,
+        "unknown tag"
+        | "unknown purpose text"
+        | "unknown purpose id"
+        | "purpose mismatch"
+        | "unknown normalization"
+        | "reason pair" => actual == Reason::UnknownEnum,
         "excessive count" | "field count" | "empty required list" => actual == Reason::Count,
         // An option checks arity up front. A sum consumes its named fields,
         // so an arity mismatch gives a missing field or one left over.
         "payload count" => matches!(actual, Reason::Count | Reason::Missing | Reason::Surplus),
         "trailing byte" => actual == Reason::Surplus,
-        "repeated reason" => actual == Reason::Duplicate,
-        "width" | "short length" | "impossible length" | "utf8" | "duplicate" | "descending"
-        | "finite" | "bool" | "range" | "total" | "fraction" | "slice" | "literal"
-        | "disposition" | "quarantine" => actual == Reason::Malformed,
+        "repeated reason" | "duplicate occurrence" => actual == Reason::Duplicate,
+        "width"
+        | "short length"
+        | "impossible length"
+        | "utf8"
+        | "duplicate"
+        | "descending"
+        | "finite"
+        | "bool"
+        | "range"
+        | "total"
+        | "fraction"
+        | "slice"
+        | "literal"
+        | "disposition"
+        | "quarantine"
+        | "raw span"
+        | "dedup total"
+        | "quarantine reason"
+        | "quarantine disposition" => actual == Reason::Malformed,
         _ => panic!("unrecognized refusal class {reason}"),
     }
 }
@@ -98,7 +124,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1206);
+    assert_eq!(ids.len(), 1372);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

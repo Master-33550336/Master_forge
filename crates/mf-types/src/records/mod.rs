@@ -6,6 +6,8 @@ mod recipe;
 pub use recipe::RecipeError;
 #[cfg(test)]
 mod recipe_tests;
+#[cfg(test)]
+mod recipe_vectors;
 use crate::Reason;
 use codec::{Fields, Value, Writer, descend, encode, tag};
 pub use codec::{NonEmpty, Set};

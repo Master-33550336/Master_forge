@@ -3,7 +3,7 @@ from copy import deepcopy
 import struct
 
 from examples import encode
-from schema import FIELDS, KINDS, LITERALS, cases, frame
+from schema import FIELDS, KINDS, LITERALS, version, cases, frame
 
 
 def walk(t, v, path='', site=None):
@@ -24,9 +24,11 @@ def walk(t, v, path='', site=None):
 
 def defects(t, v, path):
     if KINDS.get(t) == 'record':
-        header = (t + '@1').encode()
+        header = version(t)
         parts = [header] + [encode(kind, v[key]) for key, kind in FIELDS[t]]
         yield 'version', 'version', frame([header[:-1] + b'2', *parts[1:]])
+        if t == 'QuarantineShard':
+            yield 'table_name', 'version', frame([b'QuarantineShard@1', *parts[1:]])
         if not path:
             raw = frame(parts)
             yield 'missing', 'field count', frame(parts[:-1])
@@ -69,6 +71,7 @@ def defects(t, v, path):
 
 
 def local(t, obj):
+    yield from recipe_defects(t, obj)
     if t == 'CutManifest':
         for name, start, end in [('first', 1, 3), ('empty', 0, 0), ('gap', 4, 7),
                                  ('overlap', 2, 7), ('reverse', 3, 2)]:
@@ -116,3 +119,43 @@ def refusals(t, positives):
     for label, reason, value in local(t, positives[0]['value']):
         yield dict(id=t + '.local.' + label, record=t, source=positives[0]['id'],
                    path=t, reason=reason, hex=encode(t, value).hex())
+
+
+def recipe_defects(t, obj):
+    if t == 'Purpose':
+        yield 'unknown_text', 'unknown purpose text', dict(obj, text='Training')
+        yield 'unknown_id', 'unknown purpose id', dict(obj, id=3)
+        yield 'mismatch', 'purpose mismatch', dict(obj, id=2)
+    if t == 'Normalization':
+        yield 'unknown', 'unknown normalization', dict(transform='trim')
+    if t == 'ManifestSpec':
+        for name, n, d in [('zero', 0, 0), ('above', 2, 1)]:
+            yield name, 'fraction', dict(obj, tolerance=dict(numerator=n, denominator=d))
+    if t == 'DedupStats':
+        yield 'total', 'dedup total', dict(obj, accepted=6)
+        yield 'overflow', 'dedup total', dict(obj, accepted=1, unique=2**64 - 1)
+    if t == 'SuppliedOrder':
+        a, b = obj['occurrences']
+        yield 'duplicate', 'duplicate occurrence', dict(occurrences=[a, b, a])
+    if t == 'ValidationReport':
+        yield 'sum', 'total', dict(obj, framed=9)
+        yield 'overflow', 'total', dict(obj, accepted=2**64 - 1, framed=8)
+        yield 'reasons', 'disposition', dict(obj, rejected=3, quarantined=6)
+        first, *rest = obj['reasons']
+        reasons = [first, dict(first, count=2), *rest]
+        yield 'reason_key', 'repeated reason', dict(obj, framed=12, rejected=6, reasons=reasons)
+        for name, index, reason in [('unknown', 0, 'other'), ('wrong_rejection', 0, 'invalid_utf8'),
+                                    ('wrong_quarantine', -1, 'shape')]:
+            reasons = deepcopy(obj['reasons'])
+            reasons[index]['reason'] = reason
+            reasons.sort(key=lambda v: encode('ReasonCount', v))
+            yield name, 'reason pair', dict(obj, reasons=reasons)
+    if t == 'QuarantineShard':
+        a, b = obj['rows']
+        for name, reason, change in [
+            ('span', 'raw span', dict(raw_end=3)),
+            ('reverse', 'raw span', dict(raw_start=3)),
+            ('reason', 'quarantine reason', dict(reason='dtype')),
+            ('rejected', 'quarantine disposition', dict(reason='field_count', disposition=['Rejected'])),
+        ]:
+            yield name, reason, dict(rows=[dict(a, **change), b])
