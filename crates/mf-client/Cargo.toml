@@ -17,6 +17,7 @@ path = "src/builder/helper.rs"
 
 # Local control client.
 [target.'cfg(unix)'.dependencies]
+mf-os.workspace = true
 tonic = { workspace = true, features = ["channel"] }
 tokio.workspace = true
 tower.workspace = true

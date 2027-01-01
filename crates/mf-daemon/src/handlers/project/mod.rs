@@ -1,7 +1,20 @@
 //! Command handlers for folder projects and views.
 
-// JOIN: the retained directory grant supplies a freshly opened, no-follow
-// manifest handle. Inspection itself cannot resolve or run a reference.
+// JOIN: bind the inspected bytes to the approved preview and the live grant.
+#[cfg(unix)]
+#[cfg_attr(not(test), expect(dead_code, reason = "awaiting directory admission"))]
+pub(crate) fn inspect_folder(
+    directory: &mf_platform::directory::Directory,
+    byte_limit: usize,
+    supported: &[&str],
+) -> Result<Option<(mf_types::records::ProjectManifest, mf_types::ObjectId)>, &'static str> {
+    directory
+        .manifest()
+        .map_err(|_| "Cannot verify the manifest path. Reopen read-only for recovery.")?
+        .map(|file| inspect_manifest(file, byte_limit, supported))
+        .transpose()
+}
+
 #[cfg_attr(not(test), expect(dead_code, reason = "awaiting directory admission"))]
 pub(crate) fn inspect_manifest(
     file: std::fs::File,
@@ -92,4 +105,62 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn folder_preview_is_inert_and_stays_under_the_received_directory() {
+    use mf_platform::directory::Directory;
+    use mf_types::records::{ProjectManifest, Set};
+    use std::{
+        fs::{self, File},
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let parent = std::path::Path::new("../../target");
+    fs::create_dir_all(parent).unwrap();
+    let root = parent.join(format!("open-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let project = root.join("selected");
+    fs::create_dir(&project).unwrap();
+    let script = project.join("configure");
+    let text = b"#!/bin/sh\ntouch ran-on-open\n";
+    fs::write(&script, text).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(Directory::retain(File::open(&script).unwrap()).is_err());
+    let directory = Directory::retain(File::open(&project).unwrap()).unwrap();
+    let read = || inspect_folder(&directory, mf_wire::MAX_BYTES, &[]);
+    assert_eq!(read().unwrap(), None);
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
+    let manifest = ProjectManifest {
+        uuid: [1; 16],
+        revision: 1,
+        features: Set(vec![]),
+        references: vec![],
+        environment: [2; 32],
+    };
+    let bytes = manifest
+        .encode(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH)
+        .unwrap();
+    let private = project.join(".masterforge");
+    let file = private.join("project");
+    let other = root.join("project");
+    fs::write(&other, &bytes).unwrap();
+    symlink("..", &private).unwrap();
+    assert!(read().is_err());
+    fs::remove_file(&private).unwrap();
+    fs::create_dir(&private).unwrap();
+    symlink("../../project", &file).unwrap();
+    assert!(read().is_err());
+    fs::remove_file(&file).unwrap();
+    fs::hard_link(&other, &file).unwrap();
+    assert!(read().is_err());
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(read().unwrap().unwrap().0, manifest);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    assert_eq!(fs::read(&script).unwrap(), text);
+    assert_eq!(fs::read_dir(&private).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 2);
+    fs::remove_dir_all(&root).unwrap();
 }

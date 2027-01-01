@@ -10,7 +10,7 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, Interest, ReadBuf},
     net::{UnixListener, UnixStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Duration, Instant, Sleep},
@@ -171,7 +171,29 @@ impl AsyncRead for Connection {
         if self.deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            match self.stream.poll_read_ready(cx)? {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {}
+            }
+            let result = self.stream.try_io(Interest::READABLE, || {
+                mf_platform::directory::receive_directory(&self.stream, buf.initialize_unfilled())
+            });
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+                Ok((count, directory)) => {
+                    if let Some(file) = directory {
+                        self.session.attach(file)?;
+                    }
+                    buf.advance(count);
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
     }
 }
 

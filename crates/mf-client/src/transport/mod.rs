@@ -1,4 +1,5 @@
 //! Local socket transport for the unprivileged client.
+mod directory;
 use hyper_util::rt::TokioIo;
 use mf_types::{
     RequestId,
@@ -8,7 +9,11 @@ use mf_wire::{
     ClientHello, Codec, Frame, MAX_DEPTH, Message, SUBMIT, VIEW, WATCH,
     service::{COMMANDS, Limits, SESSION, SOCKET, control_client::ControlClient, peer_allowed},
 };
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 use tokio::net::UnixStream;
 use tonic::{
     Request,
@@ -32,19 +37,28 @@ pub async fn negotiate(directory: &Path) -> Result<Vec<u32>, Error> {
 async fn connect(directory: &Path) -> Result<Session, Error> {
     let limits = Limits::default();
     limits.validate()?;
-    tokio::time::timeout(limits.deadline(), handshake(directory, limits)).await?
+    tokio::time::timeout(limits.deadline(), handshake(directory, limits, None)).await?
 }
 
-async fn handshake(directory: &Path, limits: Limits) -> Result<Session, Error> {
+async fn handshake(
+    directory: &Path,
+    limits: Limits,
+    selected: Option<std::fs::File>,
+) -> Result<Session, Error> {
     let uid = UnixStream::pair()?.0.peer_cred()?.uid();
     let socket = directory.join(SOCKET);
     // The authority is for HTTP/2 only. Every connection, including a
     // reconnect, goes through the credential-checked Unix connector.
+    let handle = Arc::new(OnceLock::new());
+    let mut connection = Some(handle.clone());
     let channel = Endpoint::from_static("http://localhost")
         .buffer_size(limits.streams_per_client as usize)
         .connect_with_connector(service_fn(move |_| {
             let socket = socket.clone();
+            // A nonce and a directory may never migrate to a new socket.
+            let pending = connection.take();
             async move {
+                let directory = pending.ok_or(io::ErrorKind::NotConnected)?;
                 let stream = UnixStream::connect(socket).await?;
                 if !peer_allowed(uid, stream.peer_cred().ok().map(|c| c.uid())) {
                     return Err(io::Error::new(
@@ -52,7 +66,11 @@ async fn handshake(directory: &Path, limits: Limits) -> Result<Session, Error> {
                         "Cannot verify the service account",
                     ));
                 }
-                Ok::<_, io::Error>(TokioIo::new(stream))
+                Ok::<_, io::Error>(TokioIo::new(directory::Stream {
+                    socket: stream,
+                    directory,
+                    sent: false,
+                }))
             }
         }))
         .await?;
@@ -91,6 +109,15 @@ async fn handshake(directory: &Path, limits: Limits) -> Result<Session, Error> {
     Codec::new(max, MAX_DEPTH, &hello.offered)
         .and_then(|codec| codec.check_reply(&hello, &features))
         .map_err(|_| "Service returned unrequested features")?;
+    // JOIN: OpenFolder and Rebind are the only calls with a selection.
+    if let Some(file) = selected {
+        if !features.contains(&mf_wire::CONTRACTS) {
+            return Err("Folder access unavailable. Update the service.".into());
+        }
+        handle
+            .set(file)
+            .map_err(|_| "Select the directory on a new connection.")?;
+    }
     Ok(Session {
         client,
         nonce,

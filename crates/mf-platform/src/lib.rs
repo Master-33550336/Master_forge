@@ -6,3 +6,6 @@ pub mod broker;
 pub mod ledger;
 pub mod store;
 pub mod supervisor;
+
+#[cfg(unix)]
+pub use mf_os::directory;

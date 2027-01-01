@@ -79,10 +79,11 @@ path = "crates/mf-daemon/src/compiler"
 allowed = ["mf-types","mf-air"]
 
 [row.mf-client]
-text = "mf-types, mf-wire"
+text = "mf-types, mf-wire, mf-client alone may send a directory through mf-os::send_directory"
 # mf-sdk is the thin Rust layer over the builder of mf-client.
 members = ["mf-client", "mf-sdk"]
-allowed = ["mf-types", "mf-wire", "mf-client"]
+allowed = ["mf-types", "mf-wire", "mf-client", "mf-os"]
+only = "mf-os::send_directory"
 external = ["serde_json", "tonic", "tokio", "tower", "hyper-util"]
 
 [row.mf-site]

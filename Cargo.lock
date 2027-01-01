@@ -532,6 +532,7 @@ name = "mf-client"
 version = "0.1.0"
 dependencies = [
  "hyper-util",
+ "mf-os",
  "mf-types",
  "mf-wire",
  "serde_json",

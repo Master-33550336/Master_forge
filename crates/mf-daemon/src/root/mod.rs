@@ -47,6 +47,7 @@ struct Handshake {
 struct Session {
     principal: u64,
     handshake: OnceLock<Handshake>,
+    directory: OnceLock<mf_platform::directory::Directory>,
 }
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -65,6 +66,23 @@ impl Session {
         Ok(Self {
             principal,
             handshake: OnceLock::new(),
+            directory: OnceLock::new(),
+        })
+    }
+
+    // JOIN: OpenFolder must compare the live identity with the request.
+    // Attaching a descriptor alone grants no access.
+    fn attach(&self, file: File) -> io::Result<()> {
+        if !self
+            .handshake
+            .get()
+            .is_some_and(|h| h.features.contains(&mf_wire::CONTRACTS))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let directory = mf_platform::directory::Directory::retain(file)?;
+        self.directory.set(directory).map_err(|_| {
+            io::Error::other("Directory already selected. Reconnect to select another.")
         })
     }
 
@@ -390,6 +408,21 @@ fn test_directory(name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_directory_only_after_negotiation() {
+        let dir = || File::open(".").unwrap();
+        let peer = Session::from_peer(1, Some(1)).unwrap();
+        assert!(peer.attach(dir()).is_err());
+        peer.start(vec![]).unwrap();
+        assert!(peer.attach(dir()).is_err());
+        let peer = Session::from_peer(1, Some(1)).unwrap();
+        peer.start(vec![mf_wire::CONTRACTS]).unwrap();
+        assert!(peer.attach(File::open("Cargo.toml").unwrap()).is_err());
+        peer.attach(dir()).unwrap();
+        assert!(peer.attach(dir()).is_err());
+        assert!(peer.directory.get().unwrap().identity().is_ok());
+    }
 
     #[test]
     fn only_our_account_may_connect() {

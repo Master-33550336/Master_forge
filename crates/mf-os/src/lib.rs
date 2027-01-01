@@ -297,3 +297,10 @@ mod retry_tests {
         );
     }
 }
+
+#[cfg(unix)]
+pub mod directory;
+#[cfg(all(test, unix))]
+mod directory_tests;
+#[cfg(unix)]
+pub mod send_directory;
