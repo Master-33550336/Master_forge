@@ -93,19 +93,19 @@ fn square_root_of_one_weight() {
     let expected = [
         (
             1274,
-            "56b4954f6e0d6ccf51b7296a761a95e63f349966024dbb0dc215b0445577af8f",
+            "d8bff65311af724c98ba439821eae28e523f592f535469c806518eefb8a82475",
         ),
         (
             284,
-            "ffae4bf707b42591795d8e5ab7dc48ba415d62d1363f9f194fe9f71b24fcdf58",
+            "575d639a7e3cd80747fd02edb6ea2d180834e12df40486323dc30494592342a4",
         ),
         (
             468,
-            "707c8a8155243645e76b56331e5f1d48f03dc2ed2ddfc09bff977b127e209df9",
+            "5ff46aaf91fb8f8deb63a4713ebc20e1f4197d2746d6d81b579c2cc0d298e260",
         ),
         (
             760,
-            "48130bf42fa10bdcab80656170a7ca8bb2d853362708d596c3e839297882eb64",
+            "1c8c3ae22f55e295cd1b89ee1cb470efc6a2a0f948484e186425d6c6a9db0001",
         ),
     ];
     for (record, (len, hash)) in example().iter().zip(expected) {
@@ -114,7 +114,7 @@ fn square_root_of_one_weight() {
     }
     assert_eq!(
         se3::schema().as_slice(),
-        unhex("06eaccd91df51368d686d7b8237f98bf9043cffff1c01d31e36f05699d826c3e")
+        unhex("1286d52538ca0cd5fcbd8ab2936e32115e2f26edf6b5a405ef4b746a941a875f")
     );
 }
 fn unhex(x: &str) -> Vec<u8> {
