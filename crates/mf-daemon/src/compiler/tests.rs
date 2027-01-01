@@ -123,4 +123,5 @@ fn a_shared_body_is_analysed_once_but_costs_each_call() {
     assert_eq!(report.entry().flops, Some(12));
 }
 
+mod order;
 mod rewrite;
