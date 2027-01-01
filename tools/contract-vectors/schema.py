@@ -27,6 +27,9 @@ for filename, data in FILES.items():
                 FIELDS[name] = [part.partition(':')[::2] for part in spec.split()]
 
 
+PIN_REQUESTS = ('MakePinRequest', 'ShowPinRequest', 'InvalidatePinRequest')
+
+
 def cases(t):
     return [('Absent', ''), ('Present', t[1:])] if t.startswith('?') else FIELDS[t]
 

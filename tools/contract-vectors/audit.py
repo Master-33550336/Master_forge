@@ -8,7 +8,7 @@ from pathlib import Path
 if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from schema import BASE, FIELDS, KINDS, LITERALS, cases
+from schema import BASE, FIELDS, KINDS, LITERALS, PIN_REQUESTS, cases
 
 
 def require(ok, reason):
@@ -167,6 +167,8 @@ def check_refusals(negative):
             targets.add((t, 'tag'))
             targets.update((t, 'payload' if k else 'bare') for _, k in FIELDS[t])
         for name, k in FIELDS.get(t, []):
+            if t in PIN_REQUESTS:
+                required.update(f'{t}.{t}.{name}.{error}' for error in ('short', 'long'))
             for error in {'%': ['duplicate', 'descending'], '?': ['tag', 'bare', 'payload'],
                           '+': ['empty']}.get(k[:1], []):
                 targets.add((t + '.' + name, error))
