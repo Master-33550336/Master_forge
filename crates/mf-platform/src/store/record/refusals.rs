@@ -237,3 +237,77 @@ fn bounded_expansion() {
     assert_eq!(a.measure(id, 0), Err(Error::Limit));
     assert!(a.measure(id, MAX_OBJECT).is_ok());
 }
+
+// Run with the object corpus on stdin. Only a unit test can supply
+// different bytes under an existing ID without changing Archive::put.
+#[test]
+fn stored_corpus() {
+    if std::env::var_os("MF_STORED_CORPUS").is_none() {
+        return;
+    }
+    fn replay(a: &Archive, key: ObjectId, asked: &str) -> Result<()> {
+        let mut uses = Uses::default();
+        let load = |id| {
+            let (ty, bytes) = a.objects.get(&id).ok_or(Error::Missing)?;
+            assert_eq!(*ty, ObjectType::MANIFEST);
+            Manifest::parse(bytes)
+        };
+        if asked == "-" {
+            let m = load(key)?;
+            m.check_generation(|parent| Ok(load(parent)?.generation))?;
+            return m.check_root(a.unpack(m.record, &mut uses, &AddFixture)?.root);
+        }
+        let loaded = a.unpack(key, &mut uses, &AddFixture)?;
+        assert!(loaded.uses.validate(&loaded.region));
+        if loaded.root.as_bytes() != id(asked).as_bytes() {
+            return Err(Error::Root);
+        }
+        // Repacking must recover the same head, including ordered sites.
+        assert_eq!(a.clone().pack(&loaded.region, loaded.summary)?, key);
+        Ok(())
+    }
+    let mut pool = Archive::new();
+    let mut checks = 0;
+    let mut failures = 0;
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        match fields.as_slice() {
+            ["object", key, name, data] => {
+                let ty = ObjectType::ALL
+                    .into_iter()
+                    .find(|t| t.name() == *name)
+                    .unwrap();
+                assert_eq!(pool.put(ty, unhex(data)).unwrap(), id(key));
+            }
+            ["check", name, expected, key, root, objects @ ..] => {
+                let mut archive = Archive::new();
+                for s in objects {
+                    if let Some((k, b)) = s.split_once('=') {
+                        let old = &mut archive.objects.get_mut(&id(k)).unwrap().1;
+                        assert_ne!(*old, unhex(b));
+                        *old = unhex(b);
+                    } else {
+                        let k = id(s);
+                        assert!(
+                            archive
+                                .objects
+                                .insert(k, pool.objects[&k].clone())
+                                .is_none()
+                        );
+                    }
+                }
+                let answer = replay(&archive, id(key), root).map_or_else(
+                    |e| e.to_string().replace(": ", "/"),
+                    |()| "accept".to_owned(),
+                );
+                println!("{name}\t{expected}\t{answer}");
+                failures += usize::from(answer != *expected);
+                checks += 1;
+            }
+            _ => panic!("expected an object or a storage check"),
+        }
+    }
+    assert!(checks > 0);
+    assert_eq!(failures, 0, "{checks} storage checks");
+}
