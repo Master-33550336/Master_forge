@@ -108,7 +108,7 @@ impl<'a> Codes<'a> {
         budget.check()?;
         let width = element.width();
         if !matches!(element, U8 | U16 | U32 | U64)
-            || !(2..=i64::MAX as u64).contains(&base)
+            || base < 2
             || !(1..=64).contains(&count)
             || (signed && (!base.is_power_of_two() || base > 1 << 32))
         {

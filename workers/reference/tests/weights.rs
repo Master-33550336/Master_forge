@@ -265,3 +265,113 @@ fn empty_matrix_and_single_bit_run() {
     .unwrap();
     assert_eq!(words, [1., 0., 0., 2., 0., 2.]);
 }
+
+#[test]
+fn unsigned_full_width_radix() {
+    let b = budget(1024);
+    for base in [1u64 << 63, u64::MAX] {
+        for value in [7, base - 1] {
+            let bytes = value.to_le_bytes();
+            let codes = Codes::digits(&bytes, U64, [1, 1], (base, 1), false, false, &b).unwrap();
+            assert_eq!(codes.get(0), Some(i128::from(value)));
+        }
+        let bytes = base.to_le_bytes();
+        assert!(matches!(
+            Codes::digits(&bytes, U64, [1, 1], (base, 1), false, false, &b),
+            Err(Error::InvalidArtifact)
+        ));
+        assert!(matches!(
+            Codes::digits(&bytes, U64, [1, 1], (base, 1), false, true, &b),
+            Err(Error::SettingInvalid)
+        ));
+    }
+}
+
+#[test]
+fn low_first_nonzero_padding_is_refused() {
+    let b = budget(1024);
+    let codes = Codes::digits(
+        &[0x21, 0x03, 0x54, 0x06],
+        U8,
+        [2, 3],
+        (16, 2),
+        false,
+        false,
+        &b,
+    )
+    .unwrap();
+    assert_eq!(codes.get(3), Some(4));
+    assert!(matches!(
+        Codes::digits(
+            &[0x21, 0x13, 0x54, 0x06],
+            U8,
+            [2, 3],
+            (16, 2),
+            false,
+            false,
+            &b
+        ),
+        Err(Error::InvalidArtifact)
+    ));
+}
+
+#[test]
+fn finite_codebook_row_scales_include_zero_and_negative() {
+    let b = budget(1024);
+    let tables = floats(F32, &[1, 1, 1, 1], &[3.]);
+    let indices = Codes::plain(&[0, 0], U8, [2, 1], &b).unwrap();
+    for (values, expected) in [([0., -1.], [0., -3.]), ([0., 0.], [0., 0.])] {
+        let scales = floats(F32, &[2], &values);
+        let w = Weights::Codebook {
+            tables: &tables,
+            indices,
+            scales: Some(&scales),
+            cols: 1,
+            output: F32,
+        };
+        let mut result = vec![];
+        w.walk(1, &b, |_, block| {
+            result.extend_from_slice(block);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn unreferenced_nonfinite_table_word_is_refused() {
+    let b = budget(1024);
+    let indices = Codes::plain(&[0], U8, [1, 1], &b).unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let tables = floats(F32, &[1, 1, 2, 1], &[3., bad]);
+        let w = Weights::Codebook {
+            tables: &tables,
+            indices,
+            scales: None,
+            cols: 1,
+            output: F32,
+        };
+        assert_eq!(w.walk(1, &b, |_, _| panic!()), Err(Error::InvalidArtifact));
+    }
+}
+
+#[test]
+fn nonfinite_row_scale_is_refused_even_without_columns() {
+    let b = budget(1024);
+    let tables = floats(F32, &[1, 1, 1, 1], &[3.]);
+    for cols in [0, 1] {
+        let indices = Codes::plain(&[0, 0][..2 * cols], U8, [2, cols], &b).unwrap();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let scales = floats(F32, &[2], &[1., bad]);
+            let w = Weights::Codebook {
+                tables: &tables,
+                indices,
+                scales: Some(&scales),
+                cols,
+                output: F32,
+            };
+            assert_eq!(w.walk(1, &b, |_, _| panic!()), Err(Error::InvalidArtifact));
+        }
+    }
+}

@@ -120,7 +120,7 @@ impl Weights<'_> {
                     if s.ty.array()? != (element, &[r][..]) {
                         return Err(ShapeMismatch);
                     }
-                    validate(s, true, budget)?;
+                    validate(s, false, budget)?;
                 }
                 walk_matrix(
                     [r, cols],
