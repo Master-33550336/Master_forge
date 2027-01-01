@@ -1,6 +1,8 @@
 //! Analysis and planning of checked designs.
 
 mod analysis;
+mod kernel;
+pub use kernel::{BinaryGuard, GuardError, Kernel, Operand};
 mod memory;
 pub use memory::{Frame, MemoryError, MemoryPlan, PoolLimits, plan_state};
 mod order;
