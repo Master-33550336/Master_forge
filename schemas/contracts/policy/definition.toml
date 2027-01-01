@@ -1,0 +1,32 @@
+version = 1
+domain = "w1 policy/1"
+
+# PolicyBinding.hash uses exactly the raw bytes from Policy::definition().
+# The comparison key stores each byte as one code point. Never hash the UTF-8
+# spelling of that text. This record adds no fields or version prefix.
+# As for other families, derive SCHEMA from the tuple of the exact bytes of
+# ../README.md and this file, in that order, under "w1 contracts/1 schema".
+# Derive the ID under the domain above from the tuple (SCHEMA, raw bytes).
+# Both outer tuples use the contract convention. The inner bytes retain the
+# existing comparison encoding described below. Only the checker writes it.
+
+# Each value has a one-byte ASCII tag, a big-endian u64 payload byte length
+# and that payload. Lists concatenate complete values in the given order.
+# s = UTF-8, i = minimal signed big-endian integer (zero is one zero byte),
+# y = raw bytes, b = one byte 0 or 1, n = empty null, l = list.
+# Numbers in y fields use the exact little-endian binary64 bits.
+# No output, check, dimension or scope is reordered.
+
+[layout]
+definition = "l[s(id), i(version), l[outputs]]"
+continuous = "l[s(name), s(reference_dtype), s(candidate_dtype), l[i(dim)...], b(expect_nonfinite), s(bound_id) or n, l[checks]]"
+discrete = "l[s(name), s(check), y(declaration), l[s(accepted_scope)...]]"
+check = "l[s(kind), parameters]"
+workload = "l[s(id), s(op), l[i(t), i(d), i(c)], s(dtype), s(device), s(implementation), l[population]]"
+population = "l[s(key), y(number) or l[y(bound)...] or l[s(category)...]]"
+
+[parameters]
+ScheduleConformance = "s(schedule)"
+WithinCertifiedBound = "n"
+EmpiricalScreen = "l[s(calibration_id), workload, y(threshold), b(joint)]"
+AccuracyTarget = "l[s(metric), y(threshold), s(units)] or l[s(metric), s(numerator), s(denominator), s(units)]"
