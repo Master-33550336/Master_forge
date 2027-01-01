@@ -47,7 +47,27 @@ pub enum RevisionType {
 }
 
 impl RevisionType {
-    fn name(self) -> &'static str {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        use RevisionType::*;
+        [
+            Architecture,
+            Mechanism,
+            Dataset,
+            Config,
+            Proof,
+            Model,
+            Knowledge,
+            Finding,
+            Evaluation,
+            Extension,
+            Report,
+            MetricPartition,
+            Environment,
+        ]
+        .into_iter()
+        .find(|kind| kind.name() == name)
+    }
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Architecture => "architecture",
             Self::Mechanism => "mechanism",
@@ -256,7 +276,7 @@ pub(super) fn replay(
     Ok(None)
 }
 
-fn check_license(license: &str) -> Result<()> {
+pub(crate) fn check_license(license: &str) -> Result<()> {
     if license.trim().is_empty() {
         return Err(error(27, "Artifact license missing. Supply a license ID."));
     }
@@ -361,6 +381,36 @@ impl Store {
         schema: &str,
         parents: &[RevisionId],
     ) -> Result<Head> {
+        let prepared = self.prepare_commit(expected, change, &[])?;
+        let domain = self.domain();
+        self.reap();
+        cut("before begin");
+        let tx = self.db.transaction().map_err(sql)?;
+        cut("after begin");
+        let key = project(&tx, domain, id)?;
+        let result = prepared.apply(&tx, key, self.config.room, schema, parents)?;
+        finish(tx)?;
+        cut("before reply");
+        Ok(result)
+    }
+
+    pub(crate) fn apply_intent(
+        &self,
+        tx: &Connection,
+        key: i64,
+        prepared: Prepared<'_>,
+    ) -> Result<Head> {
+        let parent = prepared.prior.revision;
+        prepared.apply(tx, key, self.config.room, "air-se/2", parent.as_slice())
+    }
+
+    /// Verify and hash the immutable inputs before taking the writer slot.
+    pub(crate) fn prepare_commit<'a>(
+        &self,
+        expected: Option<Head>,
+        change: Change<'a>,
+        extra: &[u8],
+    ) -> Result<Prepared<'a>> {
         let prior = expected.ok_or_else(|| {
             error(
                 21,
@@ -374,33 +424,97 @@ impl Store {
                 "Supply an AIR identity exactly for architecture revisions.",
             ));
         }
-        let domain = self.domain();
-        let request = change.request.raw().to_le_bytes();
-        let body = change.body.id();
         let objects = || std::iter::once(change.body).chain(change.dependencies.iter().copied());
         for object in objects() {
             self.files.durable(object)?;
         }
-        let payload = payload(
+        let mut payload = payload(
             prior,
             change.air,
             objects().map(VerifiedObject::id),
             change.discovery,
         );
+        payload.extend_from_slice(extra);
         let mut hash = blake3::Hasher::new();
         hash.update(&payload);
         hash.update(change.revision_type.name().as_bytes());
         hash.update(&[0]);
         hash.update(change.license_id.as_bytes());
         let envelope = hash.finalize();
-        self.reap();
-        cut("before begin");
-        let tx = self.db.transaction().map_err(sql)?;
-        cut("after begin");
-        let key = project(&tx, domain, id)?;
-        let registered = check_identity(&tx, domain, body, change.air)?;
+        Ok(Prepared {
+            prior,
+            change,
+            payload,
+            envelope,
+        })
+    }
+}
+
+pub(crate) fn register_artifact(
+    tx: &Connection,
+    key: i64,
+    o: VerifiedObject,
+    license: &str,
+) -> Result<()> {
+    let domain = o.domain.raw() as i64;
+    let written = write(
+        tx,
+        "artifact",
+        "INSERT INTO artifact(project,domain,id,digest,media_type,classification,license_id)
+                VALUES(?1,?2,?3,?3,?4,'local',?5) ON CONFLICT(project,id)
+                DO UPDATE SET license_id=excluded.license_id WHERE license_id=excluded.license_id",
+        params![key, domain, o.id().as_bytes(), o.spec.kind.name(), license],
+    )?;
+    if written != 1 {
+        return Err(license_conflict());
+    }
+    Ok(())
+}
+
+/// All local changes share one delivery sequence, independently of revision IDs.
+pub(crate) fn next_event(tx: &Connection, key: i64) -> Result<i64> {
+    let last: i64 = tx
+        .query_row(
+            "SELECT coalesce(max(seq),0) FROM event WHERE project=?",
+            [key],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    last.checked_add(1)
+        .ok_or_else(|| error(24, "No event sequence remains. Keep the prior revision."))
+}
+
+pub(crate) struct Prepared<'a> {
+    prior: Head,
+    change: Change<'a>,
+    payload: Vec<u8>,
+    envelope: blake3::Hash,
+}
+impl Prepared<'_> {
+    pub(crate) fn envelope(&self) -> &[u8; 32] {
+        self.envelope.as_bytes()
+    }
+    pub(crate) fn apply(
+        self,
+        tx: &Connection,
+        key: i64,
+        room: Room,
+        schema: &str,
+        parents: &[RevisionId],
+    ) -> Result<Head> {
+        let Self {
+            prior,
+            change,
+            payload,
+            envelope,
+        } = self;
+        let domain = change.body.domain.raw() as i64;
+        let request = change.request.raw().to_le_bytes();
+        let body = change.body.id();
+        let objects = || std::iter::once(change.body).chain(change.dependencies.iter().copied());
+        let registered = check_identity(tx, domain, body, change.air)?;
         if let Some(result) = replay(
-            &tx,
+            tx,
             key,
             change.request,
             change.revision_type,
@@ -409,40 +523,30 @@ impl Store {
         )? {
             return Ok(result);
         }
-        let next = check_head(&tx, key, prior)?;
+        let next = check_head(tx, key, prior)?;
         cut("after guard");
-        let before = self.config.room.begin(&tx)?;
+        let before = room.begin(tx)?;
         for o in objects() {
-            register(&tx, o, if o == change.body { change.air } else { None })?;
-            let written = write(
-                &tx,
-                "artifact",
-                "INSERT INTO artifact(project,domain,id,digest,media_type,classification,license_id)
-                VALUES(?1,?2,?3,?3,?4,'local',?5) ON CONFLICT(project,id)
-                DO UPDATE SET license_id=excluded.license_id WHERE license_id=excluded.license_id",
-                params![key, domain, o.id().as_bytes(), o.spec.kind.name(),change.license_id],
-            )?;
-            if written != 1 {
-                return Err(license_conflict());
-            }
+            register(tx, o, if o == change.body { change.air } else { None })?;
+            register_artifact(tx, key, o, change.license_id)?;
         }
         if let (false, Some(air)) = (registered, change.air) {
             write(
-                &tx,
+                tx,
                 "air_identity",
                 "INSERT INTO air_identity VALUES(?,?,'ordered',?,?)",
                 params![domain, body.as_bytes(), schema, air.ordered_root.as_bytes()],
             )?;
         }
         write(
-            &tx,
+            tx,
             "revision",
             "INSERT INTO revision VALUES(?,?,?,?,'local',unixepoch())",
             params![key, next, change.revision_type.name(), body.as_bytes()],
         )?;
         if let Some(keys) = change.discovery {
             write(
-                &tx,
+                tx,
                 "execution_index",
                 "INSERT INTO execution_index VALUES(?,?,?,?,?)",
                 params![key, next, keys.execution, keys.subject, keys.workload],
@@ -450,7 +554,7 @@ impl Store {
         }
         for (i, dep) in change.dependencies.iter().enumerate() {
             write(
-                &tx,
+                tx,
                 "revision_object",
                 "INSERT INTO revision_object VALUES(?,?,?,?)",
                 params![key, next, i as i64, dep.id().as_bytes()],
@@ -458,14 +562,14 @@ impl Store {
         }
         for parent in parents {
             write(
-                &tx,
+                tx,
                 "edge",
                 "INSERT INTO edge VALUES(?,?,?,'parent')",
                 params![key, next, parent.raw() as i64],
             )?;
         }
         let updated = write(
-            &tx,
+            tx,
             "head",
             "INSERT INTO head VALUES(?1,'main',?2,?2)
             ON CONFLICT(project,name) DO UPDATE SET revision=?2,generation=?2 WHERE generation=?3",
@@ -477,27 +581,26 @@ impl Store {
                 "Stale generation. Read a new snapshot before committing.",
             ));
         }
+        let seq = next_event(tx, key)?;
         write(
-            &tx,
+            tx,
             "event",
             "INSERT INTO event VALUES(?1,?2,'local',?2,?3,'local','revision',?4,?5)",
-            params![key, next, request, payload, envelope.as_bytes()],
+            params![key, seq, request, payload, envelope.as_bytes()],
         )?;
         write(
-            &tx,
+            tx,
             "outbox",
             "INSERT INTO outbox VALUES(?,?)",
-            params![key, next],
+            params![key, seq],
         )?;
         write(
-            &tx,
+            tx,
             "receipt",
-            "INSERT INTO receipt VALUES(?1,?2,?3,?3)",
-            params![key, request, next],
+            "INSERT INTO receipt VALUES(?,?,?,?)",
+            params![key, request, next, seq],
         )?;
-        self.config.room.end(&tx, before)?;
-        finish(tx)?;
-        cut("before reply");
+        room.end(tx, before)?;
         Ok(Head::at(next as u64))
     }
 }

@@ -310,3 +310,45 @@ fn compatibility_preserves_epoch_and_disconnect_for_the_receiver() {
         assert_eq!(c.decode(&other), Err(Reason::Version));
     }
 }
+
+#[test]
+fn checked_writer_record_matches_decode() {
+    let mut raw = [0u8; 68];
+    raw[0] = 1;
+    raw[12] = 1;
+    let record = WriterRecord::checked(raw).unwrap();
+    let c = codec();
+    let reply = frame(Message::Receipt(record));
+    let mut bytes = c.encode(reply.clone()).unwrap();
+    assert_eq!(c.decode(&bytes), Ok(reply));
+
+    let start = bytes.len() - raw.len();
+    raw[0] = 2;
+    bytes[start] = 2;
+    assert_eq!(WriterRecord::checked(raw), Err(Reason::Version));
+    assert_eq!(c.decode(&bytes), Err(Reason::Version));
+
+    // The frame is complete, but the record has only 67 bytes.
+    bytes[start] = 1;
+    bytes[start - 3] -= 1;
+    bytes[start - 1] -= 1;
+    bytes.pop();
+    assert_eq!(c.decode(&bytes), Err(Reason::Malformed));
+}
+
+#[test]
+fn exact_amount_parts_match_submit() {
+    for (unit, m, e) in [(1, 0, 0), (2, 12, 0), (3, 7, -2), (4, 11, 3)] {
+        let a = Amount::from_parts(unit, m, e).unwrap();
+        assert_eq!(
+            amount_bytes(a).as_slice(),
+            [&unit.to_le_bytes()[..], &m.to_le_bytes(), &e.to_le_bytes()].concat()
+        );
+        let mut f = submit();
+        let Message::Submit(i) = &mut f.body else {
+            panic!()
+        };
+        i.amount = a;
+        assert_eq!(codec().decode(&codec().encode(f.clone()).unwrap()), Ok(f));
+    }
+}
