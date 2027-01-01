@@ -791,6 +791,23 @@ mod tests {
         assert_eq!(check_cycle(&open, profile()), Ok(()));
     }
     #[test]
+    fn strict_operand_targets() {
+        let (_, mut r) = super::super::tests::chain(1, 0);
+        let ty = [2u32.to_le_bytes().as_slice(), &tuple(&[&[0; 12]])].concat();
+        let token = tuple(&[&ty, &[0; 12], &[0; 12]]);
+        r.parameters.push(token.clone());
+        r.rows[0].results.push(token.clone());
+        let operand = |key, port, schema| WireLink { key, port, schema };
+        let plain = &r.parameters[0];
+        // Parameter 1, previous result 1, shared result 1.
+        for (key, port, shared) in [(8, None, &[][..]), (11, Some(1), &[]), (5, Some(1), &[0])] {
+            let link = operand(key, port, plain.clone());
+            assert_eq!(link.resolve(&r, shared, false), Err(STRICT), "key {key}");
+        }
+        // A strict label on a plain parameter does not name the token.
+        assert_eq!(operand(0, None, token).resolve(&r, &[], false), Err(LINK));
+    }
+    #[test]
     fn wrong_cut_with_fresh_ids() {
         let (mut a, r) = super::super::tests::chain(300, 8);
         let root = a.pack(&r, Summary::default()).unwrap();
