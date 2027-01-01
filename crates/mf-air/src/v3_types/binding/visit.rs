@@ -98,7 +98,7 @@ impl Checks {
                 return Err(SHAPE.into());
             }
         }
-        self.invoke(inputs, |k, _| Ok(values.get(&k).copied()))
+        self.invoke(inputs, Some(&values), |k, _| Ok(values.get(&k).copied()))
     }
     /// Execute the computations in the checked operation. Body exports
     /// refer to an already guarded producer, never to a second computation.
@@ -108,7 +108,7 @@ impl Checks {
         body: &[VisitLengths],
         mut compute: impl FnMut(&str, &[u64]) -> std::result::Result<i64, E>,
     ) -> std::result::Result<VisitLengths, E> {
-        self.invoke(inputs, |_, source| match source {
+        self.invoke(inputs, None, |_, source| match source {
             Some(Producer::Builtin {
                 computation,
                 inputs,
@@ -124,9 +124,45 @@ impl Checks {
     fn invoke<E: From<Stop>>(
         &self,
         inputs: &[Option<i64>],
+        explicit: Option<&BTreeMap<u64, i64>>,
         mut value: impl FnMut(u64, Option<&Producer>) -> std::result::Result<Option<i64>, E>,
     ) -> std::result::Result<VisitLengths, E> {
         let mut visit = self.entry_values(inputs)?;
+        // Explicit candidates have not run the body. A completed body
+        // visit already ran its guards and must not execute them again.
+        if let Some(values) = explicit {
+            let inherited = if self.call {
+                &self
+                    .children
+                    .first()
+                    .ok_or(COUNT)
+                    .map_err(Stop::from)?
+                    .inherited
+            } else {
+                &self.inherited
+            };
+            for check in inherited {
+                let Some(k) = check.target else { continue };
+                let &n = values.get(&k).ok_or(Stop::from(UNBOUND))?;
+                if n < 0 {
+                    return Err(Stop::Fault(check.fault).into());
+                }
+                let range = check
+                    .range
+                    .replace(&|v| {
+                        if v >= LOCAL {
+                            return values
+                                .get(&(v - LOCAL))
+                                .copied()
+                                .map(Dim::Literal)
+                                .ok_or(UNBOUND);
+                        }
+                        visit.ready(v)
+                    })
+                    .map_err(Stop::from)?;
+                Constraint::Within(Dim::Literal(n), range).enforce(&[], check.fault)?;
+            }
+        }
         // A signature owns computations in guard order. A boundary
         // receives the child's guarded lengths by binder number.
         let sites = self.producers.iter().map(|(k, p)| (*k, Some(p)));

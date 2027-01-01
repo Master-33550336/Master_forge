@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // In the transient substitution only, place local variables beyond the
 // schema's 65,536 caller slots. They are never serialized or looked up in
 // caller lengths. A producer supplies them on return.
-const LOCAL: u64 = 65536;
+pub(super) const LOCAL: u64 = 65536;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
@@ -28,6 +28,7 @@ pub struct Checks {
     pub(super) local: BTreeSet<u64>,
     // Predecessor and successor in local producer numbers, not port order.
     pub(super) precedes: Vec<(u64, u64)>,
+    inherited: Vec<RangeCheck>,
     // A product limit never creates a strict edge.
     shapes: Vec<Vec<Dim>>,
 }
@@ -45,16 +46,12 @@ enum Producer {
     },
 }
 
+mod transfer;
+pub(super) use transfer::RangeCheck;
 mod visit;
 pub use visit::VisitLengths;
 
 impl Checks {
-    pub(super) fn producer_ranges(&self) -> impl Iterator<Item = &Range> {
-        self.producers.iter().filter_map(|(_, p)| match p {
-            Producer::Builtin { range, .. } => Some(range),
-            Producer::Body { .. } => None,
-        })
-    }
     pub fn can_stop(&self) -> bool {
         self.stops
             || !self.producers.is_empty()
@@ -541,6 +538,7 @@ impl Boundary {
                     // Even a private or unused producer must run on this visit.
                     out.local.insert(i as u64);
                     out.range_guard(LOCAL + i as u64, &range)?;
+                    out.inherited.push(RangeCheck::declared(i as u64, range));
                 }
                 _ => (),
             }
@@ -678,38 +676,9 @@ impl Signature {
             Some(&body.producers),
         )?;
         body.producers
-            .check_ranges(body.scope, &|k| out.substitute(k))?;
-        // Explicit returns can bypass the body visit. Check the declared
-        // ranges for every alias that is available at this boundary.
-        let exports: BTreeMap<_, _> = out
-            .producers
-            .iter()
-            .filter_map(|(k, p)| match p {
-                Producer::Body { row, binder } => Some(((*row, *binder), *k)),
-                _ => None,
-            })
-            .collect();
-        let slots: BTreeMap<_, _> = body
-            .producers
-            .slots()
-            .filter_map(|(k, site)| Some((k, *exports.get(&site)?)))
-            .collect();
-        for (&slot, &k) in &slots {
-            let Length::Fresh(range) = &body.scope.lengths[index(slot)?] else {
-                return Err(UNBOUND);
-            };
-            let bound = range.replace(&|n| match body.scope.lengths.get(index(n)?) {
-                Some(Length::Fresh(_)) => {
-                    slots.get(&n).map(|v| Dim::Length(LOCAL + v)).ok_or(UNBOUND)
-                }
-                _ => out.substitute(n),
-            });
-            match bound {
-                // A private dependency is checked inside the body.
-                Err(e) if e == UNBOUND => (),
-                other => out.range_guard(LOCAL + k, &other?)?,
-            }
-        }
+            .check_use(&mut out, body.boundary, results, |i, path| {
+                args.get(i)?.axis(path).ok().cloned()
+            })?;
         Ok(out)
     }
     pub(crate) fn resolve(
@@ -878,12 +847,6 @@ impl Signature {
         for c in &self.constraints {
             out.predicate(c.replace(&|k| out.substitute(k), 1)?)?;
         }
-        if let Some(body) = body {
-            out.producers.sort_by_key(|(_, p)| match p {
-                Producer::Body { row, binder } => body.order[&(*row, *binder)],
-                Producer::Builtin { .. } => unreachable!("builtins follow below"),
-            });
-        }
         let mut guards = BTreeMap::new();
         for (i, sites) in self.lengths.iter().enumerate() {
             let k = i as u64;
@@ -922,78 +885,19 @@ impl Signature {
                 }
             }
         }
+        let first_builtin = out.producers.len();
         for (i, (site, (k, producer))) in guards.into_iter().enumerate() {
             if site != i as u64 {
                 return Err(UNBOUND.at(k, &self.lengths[index(k)?]));
             }
             out.producers.push((k, producer));
         }
-        out.precedes
-            .extend(out.producers.windows(2).map(|p| (p[0].0, p[1].0)));
+        out.precedes.extend(
+            out.producers[first_builtin..]
+                .windows(2)
+                .map(|p| (p[0].0, p[1].0)),
+        );
         out.receiving_ranges(caller)?;
         Ok(out)
-    }
-}
-
-// Check even unused producers when the use makes a limit known. A body
-// fresh name stays symbolic here. Only the guarded row can supply it.
-impl Producers {
-    pub(crate) fn has_ranges(&self) -> bool {
-        !self.order.is_empty() || !self.ranges.is_empty()
-    }
-    fn check_ranges(&self, scope: &Scope, open: &impl Fn(u64) -> Result<Dim>) -> Result<()> {
-        let ranges = scope.lengths.iter().filter_map(|l| match l {
-            Length::Fresh(r) => Some(r),
-            _ => None,
-        });
-        for range in ranges.chain(&self.ranges) {
-            range
-                .replace(&|k| {
-                    if k >= LOCAL || matches!(scope.lengths.get(index(k)?), Some(Length::Fresh(_)))
-                    {
-                        Ok(Dim::Length(LOCAL + k))
-                    } else {
-                        open(k)
-                    }
-                })?
-                .check()?;
-        }
-        Ok(())
-    }
-
-    /// Body numbering is independent of the definition. Use the first
-    /// bare occurrence in the actual parameters, then in declared yields.
-    pub(crate) fn check_use(
-        &self,
-        b: &Boundary,
-        outputs: &[Type],
-        parameter: impl Fn(usize, &[u64]) -> Option<Dim>,
-    ) -> Result<()> {
-        if !self.has_ranges() {
-            return Ok(());
-        }
-        let mut values = BTreeMap::new();
-        for (i, t) in b.parameters.iter().chain(&b.yields).enumerate() {
-            t.walk_axes(|path, d| {
-                if let Dim::Length(k) = d {
-                    values.entry(*k).or_insert_with(|| {
-                        if i < b.parameters.len() {
-                            parameter(i, path)
-                        } else {
-                            outputs
-                                .get(i - b.parameters.len())?
-                                .axis(path)
-                                .ok()
-                                .cloned()
-                        }
-                    });
-                }
-                Ok(())
-            })?;
-        }
-        self.check_ranges(&b.scope, &|k| {
-            let d = values.get(&k).ok_or_else(|| UNBOUND.at(k, &[]))?;
-            Ok(d.clone().unwrap_or(Dim::Length(LOCAL + k)))
-        })
     }
 }

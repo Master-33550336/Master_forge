@@ -244,6 +244,9 @@ impl Row<'_> {
                     .map(|c| c.boundary.clone())
                     .collect::<Vec<_>>();
                 checks = ctrl.check_row(args, results, &children, literal, &caller.scope)?;
+                for (i, child) in self.children.iter().enumerate() {
+                    checks.child_sources(i, &child.producers)?;
+                }
                 stops.always |= checks.can_stop();
             } else {
                 stops.always |= special(name, args, results, self.settings)?
@@ -281,19 +284,22 @@ impl Row<'_> {
                 _ => return Err(unsupported()),
             }
         } else {
-            stops.always |= table::expand(self, args, results)?;
+            stops.always |= table::expand(self, args, results, &mut checks)?;
             let body = self.body.ok_or_else(unsupported)?;
             if tag(rule) == 2 {
                 let aligned = elementwise(&[args, results].concat())?;
                 stops.always |= aligned.can_stop();
-                body.producers.check_use(&body.boundary, results, |_, _| {
-                    aligned.bindings.first().cloned()
-                })?;
-            } else if tag(rule) == 1 {
                 body.producers
-                    .check_use(&body.boundary, results, |i, path| {
-                        args.get(i)?.axis(path).ok().cloned()
+                    .check_use(&mut checks, Some(&body.boundary), results, |_, _| {
+                        aligned.bindings.first().cloned()
                     })?;
+            } else if tag(rule) == 1 {
+                body.producers.check_use(
+                    &mut checks,
+                    Some(&body.boundary),
+                    results,
+                    |i, path| args.get(i)?.axis(path).ok().cloned(),
+                )?;
             }
             let types = variables(&body.boundary, args, results);
             if !self.promised(&types) {

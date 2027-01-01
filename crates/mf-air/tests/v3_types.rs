@@ -2237,7 +2237,13 @@ fn substituted_body_range_includes_unused_producers() {
         *r = range;
     }
     inner.results = vec![ResultRule::One(port(ys[0].clone()))];
-    let mut body = scope.rows().unwrap();
+    let b = Boundary {
+        parameters: xs.to_vec(),
+        yields: ys.to_vec(),
+        scope: scope.clone(),
+        entry: vec![],
+    };
+    let mut body = b.rows().unwrap();
     let checked = inner.bind(&xs, &ys, &[], &scope).unwrap();
     body.admit(&xs, &ys, &[], &checked).unwrap();
     inner.lengths[1] = vec![Source::Fresh(Fresh::Row {
@@ -2443,7 +2449,7 @@ fn body_parameter_numbers_are_independent_of_signature_numbers() {
         },
         entry: vec![],
     };
-    let mut rows = b.scope.rows().unwrap();
+    let mut rows = b.rows().unwrap();
     let c = producing_signature()
         .bind(&[], &b.yields, &[], &b.scope)
         .unwrap();
@@ -2491,13 +2497,13 @@ fn private_child_ranges_survive_a_body_even_on_an_unselected_arm() {
         (
             Control::Cond,
             vec![tensor(DType::Bool, &[]), xs[0].clone()],
-            vec![simple, child],
+            vec![simple.clone(), child],
         ),
     ] {
         let c = control
             .check_row(&args, &xs, &children, None, &caller)
             .unwrap();
-        let mut rows = caller.rows().unwrap();
+        let mut rows = simple.rows().unwrap();
         rows.admit(&args, &xs, &[], &c).unwrap();
         for n in [2, 1] {
             let actual = [array(&[Literal(n)])];
@@ -2529,10 +2535,16 @@ fn two_body_exports_keep_the_producers_own_range() {
         guard: Guard::WithinRange,
         site: 0,
     })];
-    let mut rows = sc.rows().unwrap();
+    let b = Boundary {
+        parameters: xs.to_vec(),
+        yields: ys.to_vec(),
+        scope: sc.clone(),
+        entry: vec![],
+    };
+    let mut rows = b.rows().unwrap();
     rows.admit(&xs, &ys, &[], &builtin.bind(&xs, &ys, &[], &sc).unwrap())
         .unwrap();
-    let mut level = sc.rows().unwrap();
+    let mut level = b.rows().unwrap();
     level
         .admit(
             &xs,

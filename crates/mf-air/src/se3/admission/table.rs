@@ -131,7 +131,7 @@ fn shape(t: &Type) -> Result<Item> {
     Ok(List(axes.iter().map(|a| Number(a.dim.clone())).collect()))
 }
 struct Eval<'a> {
-    body: Option<&'a region::Summary>,
+    body: Option<(&'a region::Summary, &'a mut Checks)>,
     meter: Meter,
     settings: &'a [Option<Setting>],
     locals: Vec<Item>,
@@ -518,9 +518,17 @@ fn frame<'a>(
 
 // Called after signature binding and constraints. Each row has new counters,
 // including the two count checks and the separate reduction, if any.
-pub(super) fn expand(row: &operation::Row<'_>, inputs: &[Type], outputs: &[Type]) -> Result<bool> {
+pub(super) fn expand(
+    row: &operation::Row<'_>,
+    inputs: &[Type],
+    outputs: &[Type],
+    checks: &mut Checks,
+) -> Result<bool> {
     let mut state = frame(inputs, outputs, row.settings)?;
-    state.body = row.body.filter(|b| b.producers.has_ranges());
+    state.body = row
+        .body
+        .filter(|b| b.producers.has_ranges())
+        .map(|body| (body, checks));
     if let [ResultRule::Repeat(_, count)] = row.sig.results.as_slice() {
         state.repeat(count, outputs.len())?;
     }
@@ -705,19 +713,24 @@ impl Eval<'_> {
                                 };
                             }
                         }
-                        if let Some(body) = self.body {
+                        if let Some((body, checks)) = &mut self.body {
                             let ys = if count.is_some() {
                                 &outputs[r..=r]
                             } else {
                                 outputs
                             };
-                            body.producers.check_use(&body.boundary, ys, |i, path| {
-                                let [axis] = path else { return None };
-                                match views.get(&i)?.get(*axis as usize)? {
-                                    Number(d) => Some(d.clone()),
-                                    _ => None,
-                                }
-                            })?;
+                            body.producers.check_use(
+                                checks,
+                                Some(&body.boundary),
+                                ys,
+                                |i, path| {
+                                    let [axis] = path else { return None };
+                                    match views.get(&i)?.get(*axis as usize)? {
+                                        Number(d) => Some(d.clone()),
+                                        _ => None,
+                                    }
+                                },
+                            )?;
                         }
                         self.meter.visit()?;
                         self.meter.live = base;

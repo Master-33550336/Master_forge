@@ -1,14 +1,25 @@
 //! Source availability is checked in submitted order, including dead rows.
 //! Each region owns its own ledger. Only a successful row publishes lengths.
+use super::binding::RangeCheck;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct RowSources<'a> {
+    pub(super) boundary: Option<&'a Boundary>,
     pub(super) scope: &'a Scope,
     next: u64,
     constants: super::control::Constants,
     supplied: BTreeSet<u64>,
     pub(super) producers: Producers,
+}
+impl Boundary {
+    /// Keep the actual body port mapping with its row ledger. A scope
+    /// alone cannot map open numbers into a definition's signature.
+    pub fn rows(&self) -> Result<RowSources<'_>> {
+        let mut rows = self.scope.rows_with_entry(&self.entry)?;
+        rows.boundary = Some(self);
+        Ok(rows)
+    }
 }
 impl Scope {
     pub fn rows(&self) -> Result<RowSources<'_>> {
@@ -23,6 +34,7 @@ impl Scope {
             .filter_map(|(i, l)| matches!(l, Length::Open(_)).then_some(i as u64))
             .collect();
         Ok(RowSources {
+            boundary: None,
             scope: self,
             next: 0,
             constants: Default::default(),
@@ -66,7 +78,7 @@ impl RowSources<'_> {
                 return Err(MULTIPLE.at(k, &[]));
             }
         }
-        let order = self.range_order(checks, &new)?;
+        let edges = self.range_order(checks, &new)?;
         let mut found = BTreeSet::new();
         let mut places = vec![];
         for (i, t) in results.iter().enumerate() {
@@ -107,14 +119,15 @@ impl RowSources<'_> {
             return Err(UNBOUND.at(k, &[]));
         }
         checks.check_index()?;
-        let row = self.next;
-        self.next = row.checked_add(1).ok_or(LIMIT)?;
-        for (i, producer) in order.into_iter().enumerate() {
-            self.producers.order.insert((row, producer), (row, i));
+        let next = self.next.checked_add(1).ok_or(LIMIT)?;
+        let mut rules = checks.region_checks()?;
+        for (&slot, &producer) in &new {
+            if let Length::Fresh(range) = &self.scope.lengths[index(slot)?] {
+                rules.push(RangeCheck::declared(producer, range.clone()));
+            }
         }
-        self.producers
-            .ranges
-            .extend(checks.producer_ranges().cloned());
+        self.producers.record(checks, rules, edges)?;
+        self.next = next;
         self.constants.merge(checks.constants);
         self.producers.sites.extend(places);
         self.supplied.extend(new.into_keys());
@@ -122,13 +135,15 @@ impl RowSources<'_> {
     }
     // Check the joint order before publishing anything. A call may return
     // its producers in any port order. A builtin cannot reorder its guards.
-    fn range_order(&self, checks: &Checks, new: &BTreeMap<u64, u64>) -> Result<Vec<u64>> {
+    fn range_order(&self, checks: &Checks, new: &BTreeMap<u64, u64>) -> Result<Vec<(u64, u64)>> {
         if new.is_empty() {
             return Ok(vec![]);
         }
         let mut pending = BTreeMap::<u64, usize>::new();
         let mut after = BTreeMap::<u64, Vec<u64>>::new();
+        let mut edges = vec![];
         let mut require = |a, b| {
+            edges.push((a, b));
             after.entry(a).or_default().push(b);
             *pending.entry(b).or_default() += 1;
         };
@@ -150,15 +165,12 @@ impl RowSources<'_> {
                 }
             }
         }
-        let mut ready: Vec<_> = checks
-            .local
-            .iter()
+        let mut ready: Vec<_> = after
+            .keys()
             .copied()
             .filter(|k| !pending.contains_key(k))
             .collect();
-        let mut order = vec![];
         while let Some(k) = ready.pop() {
-            order.push(k);
             for v in after.get(&k).into_iter().flatten() {
                 let count = pending.get_mut(v).ok_or(UNBOUND)?;
                 *count -= 1;
@@ -173,7 +185,7 @@ impl RowSources<'_> {
         {
             return Err(UNBOUND.at(k, &[]));
         }
-        Ok(order)
+        Ok(edges)
     }
     /// Run after state links and before checking key uses.
     pub fn check_constants(&self) -> Result<()> {
@@ -200,9 +212,10 @@ impl RowSources<'_> {
 /// boundary so uses of a definition can resolve a body row without replay.
 #[derive(Default, Clone)]
 pub(crate) struct Producers {
-    pub(super) ranges: Vec<Range>,
+    pub(super) rules: Vec<RangeCheck>,
     sites: BTreeMap<(u64, u64, Vec<u64>), (u64, u64)>,
-    pub(super) order: BTreeMap<(u64, u64), (u64, usize)>,
+    pub(super) edges: Vec<(u64, u64)>,
+    pub(super) last_row: Vec<u64>,
 }
 impl Producers {
     pub(super) fn slots(&self) -> impl Iterator<Item = (u64, (u64, u64))> + '_ {
