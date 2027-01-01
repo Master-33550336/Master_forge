@@ -829,6 +829,7 @@ impl Cursor {
                         self.leave();
                         empty |= extent == Known(0);
                         if let (Known(n), Known(step)) = (extent, stride) {
+                            debug_assert!(n > 0, "offset requires a nonempty view");
                             span = span.saturating_add((i128::from(n) - 1) * i128::from(step));
                         } else {
                             known = false
@@ -1302,6 +1303,27 @@ mod tests {
         assert_eq!(
             view(&view_groups(3), &List(vec![int(2)])),
             Err(invalid().site(RuleSite::Check("view span")))
+        );
+    }
+    #[test]
+    fn no_step_is_read_until_all_extents_are_known_nonzero() {
+        // A step which fails conversion makes any premature offset pass observable.
+        let deep = (0..crate::MAX_TYPE_DEPTH).fold(Dim::Length(0), |v, _| {
+            Dim::Add(Box::new(v), Box::new(Dim::Literal(0)))
+        });
+        let first = Digit(Box::new(int(1)), Box::new(Number(deep)));
+        let groups = |n| {
+            List(vec![
+                List(vec![first.clone()]),
+                List(vec![Digit(Box::new(n), Box::new(int(1)))]),
+            ])
+        };
+        let source = List(vec![int(1)]);
+        assert!(view(&groups(int(0)), &source).is_ok());
+        assert!(view(&groups(Number(Dim::Length(0))), &source).is_ok());
+        assert_eq!(
+            view(&groups(int(1)), &source).unwrap_err().name,
+            "LimitExceeded"
         );
     }
     fn closed() -> Eval<'static> {

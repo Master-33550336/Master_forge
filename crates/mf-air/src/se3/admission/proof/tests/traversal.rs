@@ -155,6 +155,103 @@ fn empty_source_product_is_checked_before_emptiness() {
     );
 }
 
+fn at_depth_limit() -> Dim {
+    let d = (1..crate::MAX_TYPE_DEPTH).fold(Dim::Length(0), |v, _| {
+        Dim::Add(Box::new(v), Box::new(Dim::Literal(0)))
+    });
+    Scope {
+        lengths: vec![Length::Open(None)],
+        constraints: vec![],
+    }
+    .check_axes(std::slice::from_ref(&d), &[])
+    .unwrap();
+    d
+}
+
+fn too_deep() -> Expr {
+    Expr::Add(boxed(Slot(0)), n(0))
+}
+
+fn depth_failure(expr: Expr) -> Error {
+    let settings = [Some(Setting::Length(at_depth_limit()))];
+    let err = table::arity_at(&expr, &settings, Some((RuleSite::Repeat, 1))).unwrap_err();
+    assert_eq!((err.name, err.reason), ("LimitExceeded", "count or length"));
+    err.into()
+}
+
+fn equal_operands() -> [Error; 2] {
+    [eq(too_deep(), Int(0)), eq(Int(0), too_deep())]
+        .map(|test| depth_failure(choose(test, Int(1), Int(2))))
+}
+
+fn mul_operands() -> [Error; 2] {
+    [
+        Expr::Mul(boxed(too_deep()), n(0)),
+        Expr::Mul(n(0), boxed(too_deep())),
+    ]
+    .map(depth_failure)
+}
+
+#[test]
+fn equal_keeps_the_failing_operand() {
+    let [left, right] = equal_operands();
+    assert_ne!(left.place, right.place);
+}
+
+#[test]
+fn mul_keeps_the_failing_operand_even_beside_zero() {
+    let [left, right] = mul_operands();
+    assert_ne!(left.place, right.place);
+}
+
+// Move the same depth error between members, arguments, symbolic choice
+// arms and normalized factors. The enclosing expression stays fixed.
+fn depth_sites() -> Vec<Error> {
+    let mut sites = vec![];
+    for i in 0..2 {
+        let mut args = [Int(0), Int(0)];
+        args[i] = too_deep();
+        let pair = || int_list(args.to_vec());
+        let [x, y] = args.clone();
+        for test in [
+            eq(pair(), int_list(vec![Int(0), Int(0)])),
+            Expr::Permutation(boxed(pair())),
+            eq(Expr::Find(boxed(pair()), n(1)), Int(0)),
+        ] {
+            sites.push(depth_failure(choose(test, Int(1), Int(2))));
+        }
+        sites.push(depth_failure(Expr::Add(boxed(x.clone()), boxed(y.clone()))));
+        sites.push(depth_failure(Expr::Count(boxed(List(
+            ExprType::Digit,
+            vec![Expr::Digit(boxed(x.clone()), boxed(y.clone()))],
+        )))));
+        sites.push(depth_failure(Expr::Product(boxed(pair()))));
+        let pred = || Expr::Less(boxed(Slot(0)), n(0));
+        let mut factors = [
+            choose(pred(), Int(0), Int(0)),
+            choose(pred(), Int(0), Int(0)),
+        ];
+        factors[i] = choose(pred(), too_deep(), Int(0));
+        let [a, b] = factors;
+        for term in [choose(pred(), x, y), Expr::Mul(boxed(a), boxed(b))] {
+            sites.push(depth_failure(choose(
+                eq(term.clone(), term),
+                Int(1),
+                Int(2),
+            )));
+        }
+    }
+    for i in 0..3 {
+        let mut args = [n(0), n(0), n(0)];
+        args[i] = boxed(too_deep());
+        let [a, b, c] = args;
+        sites.push(depth_failure(Expr::Bits(a, b, c)));
+    }
+    sites.extend(equal_operands());
+    sites.extend(mul_operands());
+    sites
+}
+
 // Check the actual locations independently of error names and offsets.
 #[test]
 fn every_rule_and_table_refusal_has_its_own_place() {
@@ -423,6 +520,8 @@ fn every_rule_and_table_refusal_has_its_own_place() {
         sites.push(e);
     }
     assert_eq!(sites.len(), 79);
+    sites.extend(depth_sites());
+    assert_eq!(sites.len(), 102);
     let mut seen = vec![];
     for e in sites {
         assert!(
@@ -455,16 +554,8 @@ fn list_products() {
 
 #[test]
 fn place_at_dimension_limit() {
-    let d = (1..crate::MAX_TYPE_DEPTH).fold(Dim::Length(0), |v, _| {
-        Dim::Add(Box::new(v), Box::new(Dim::Literal(0)))
-    });
-    let scope = Scope {
-        lengths: vec![Length::Open(None)],
-        constraints: vec![],
-    };
-    scope.check_axes(std::slice::from_ref(&d), &[]).unwrap();
-    let values = [Some(Setting::Length(d))];
-    let e = Expr::Add(boxed(Slot(0)), n(0));
+    let values = [Some(Setting::Length(at_depth_limit()))];
+    let e = too_deep();
     let failure = |site| table::arity_at(&e, &values, Some((site, 1))).unwrap_err();
     let r = failure(RuleSite::Repeat);
     let s = failure(RuleSite::EmitCount);
