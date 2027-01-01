@@ -34,6 +34,26 @@ fn primitives_reject_alternate_spellings() {
 }
 
 #[test]
+fn data_source_requires_split_after_revision() {
+    let source = DataSource {
+        revision: [1; 32],
+        split: "train".into(),
+        content: [2; 32],
+        licence: None,
+        purposes: Set(vec![]),
+        locality: [3; 32],
+    };
+    let bytes = encode(&source, 256, 32).unwrap();
+    assert_eq!(DataSource::read(&bytes, 32).unwrap(), source);
+
+    let mut fields = Vec::<Box<[u8]>>::read(&bytes, 32).unwrap();
+    assert_eq!(fields[0].as_ref(), source.revision);
+    assert_eq!(fields.remove(1).as_ref(), b"train");
+    let old = encode(&fields, 256, 32).unwrap();
+    assert_eq!(DataSource::read(&old, 32), Err(Reason::Count));
+}
+
+#[test]
 fn local_data_bounds_are_symmetric() {
     let mut v = Validation {
         framed: 3,

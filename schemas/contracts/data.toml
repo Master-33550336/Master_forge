@@ -11,7 +11,7 @@ ContaminationRequest = "train_manifest:digest eval_set_refs:+digest normalizatio
 EvalReceiptRef = "receipt_id:digest eval_set_ref:digest verdict:digest issued_by:digest"
 
 [tuple]
-DataSource = "revision:digest content:digest licence:?digest purposes:%text locality:digest"
+DataSource = "revision:digest split:text content:digest licence:?digest purposes:%text locality:digest"
 Transform = "implementation:digest version:text settings:digest tokenizer_or_encoder:?digest"
 Shard = "content:digest representation:Representation elements:u64 spans:*RecordSpan"
 RecordSpan = "occurrence:Occurrence raw_start:u64 raw_end:u64 record_offset:u64 shard_offset:u64 length:u64"
