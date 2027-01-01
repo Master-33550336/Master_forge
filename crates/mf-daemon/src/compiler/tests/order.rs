@@ -13,7 +13,7 @@ fn scalar(dtype: DType) -> Port {
 
 // A branch produces one private draft. The true branch also has an unused
 // checked addition before the draft. A second state passes through unchanged.
-fn branching() -> se3::Program {
+pub(super) fn branching() -> se3::Program {
     let x = scalar(DType::I32);
     let state = Port {
         ty: Type::State(Box::new(x.ty.clone())),

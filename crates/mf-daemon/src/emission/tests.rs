@@ -167,3 +167,21 @@ fn scan_cost_counts_only_executed_rounds() {
         assert_eq!(report.entry().flops, Some(12 * len as u64));
     }
 }
+
+#[test]
+fn scan_preallocates_a_single_body_frame() {
+    use crate::compiler::{OrderMode, PoolLimits, plan_order, plan_state};
+    for n in [0, 1, 100] {
+        let d = two_tap(n, 4);
+        let order = plan_order(&d, OrderMode::Serial).unwrap();
+        let limits = PoolLimits {
+            alignment: 16,
+            capacity: 4096,
+            reserved: 0,
+        };
+        let memory = plan_state(order.root(), &order, 4096, limits).unwrap();
+        let frame = memory.entry().children[1].as_ref().unwrap();
+        assert_eq!(frame.end - frame.start, 64);
+        assert_eq!(memory.required, 32 * n as u64 + 32 + 64);
+    }
+}

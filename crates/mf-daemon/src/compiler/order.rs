@@ -89,14 +89,14 @@ impl<'a> OrderedRegion<'a> {
 }
 
 pub struct Order<'a> {
-    root: se3::Digest,
+    pub(super) facts: Facts<'a>,
     mode: OrderMode,
     regions: Vec<OrderedRegion<'a>>,
 }
 
 impl<'a> Order<'a> {
     pub fn root(&self) -> se3::Digest {
-        self.root
+        self.facts.root
     }
 
     pub fn entry(&self) -> &OrderedRegion<'a> {
@@ -178,7 +178,7 @@ pub fn plan_order(design: &se3::Program, mode: OrderMode) -> Result<Order<'_>, O
         })
         .collect();
     Ok(Order {
-        root: facts.root,
+        facts,
         mode,
         regions,
     })

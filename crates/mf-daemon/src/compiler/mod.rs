@@ -1,6 +1,8 @@
 //! Analysis and planning of checked designs.
 
 mod analysis;
+mod memory;
+pub use memory::{Frame, MemoryError, MemoryPlan, PoolLimits, plan_state};
 mod order;
 pub use order::{CommitPlan, Order, OrderError, OrderMode, OrderedRegion, Selector, plan_order};
 mod rewrite;
