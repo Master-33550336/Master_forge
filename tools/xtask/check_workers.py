@@ -1,5 +1,6 @@
 """Offline worker test discovery and Lean project checks for xtask."""
 import ast
+import asyncio
 from functools import wraps
 import inspect
 import os
@@ -41,99 +42,127 @@ def workers():
                 sys.exit(f"{root}: A coroutine was never awaited. Await it in an async test.")
 
 
-def check_declarations(path, module, covered):
-    # Guard against shadowed or unreachable definitions. Only the loader
-    # supplies test identities, including inherited and dynamic methods.
+def unsupported(path, line, reason):
+    sys.exit(f"unsupported test form: {path}:{line} {reason}")
+
+
+def declarations(path):
+    """List only direct test definitions, before importing the worker module."""
+    tree = ast.parse(path.read_bytes(), filename=str(path))
+    direct = {node: None for node in tree.body}
+    for cls in tree.body:
+        if isinstance(cls, ast.ClassDef):
+            direct.update((member, cls.name) for member in cls.body)
+    tests = {}
+    namespace = {"setattr", "locals", "globals", "vars"}
+
+    def refuse(node, reason):
+        unsupported(path, node.lineno, reason)
+
+    def binding(node, name):
+        if name.startswith("test_") or name in {"load_tests", "pytestmark"}:
+            refuse(node, f"{name} must not be bound here. Use a direct test definition.")
+
+    # Only a direct read may use a namespace mapping. A saved reference
+    # could replace declarations before the loader ever sees them.
+    reads = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in {"get", "keys", "values", "items"}:
+            reads.add(node.value)
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            reads.add(node.value)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"sorted", "len", "list", "tuple", "dict", "set"}:
+                reads.update(node.args)
+        # Detect pytest before importing the file, even if it isn't installed.
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [node.module] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
+            if any(name and name.split(".")[0] == "pytest" for name in names):
+                refuse(node, "pytest imports and markers are not supported.")
+
     class Visitor(ast.NodeVisitor):
-        owner = module
-        repeating = False
-
-        def visit_ClassDef(self, node):
-            outer = self.owner
-            self.owner = getattr(outer, node.name, None)
-            self.generic_visit(node)
-            self.owner = outer
-
-        def bind(self, owner, name, node):
+        def visit_FunctionDef(self, node):
+            # Function bodies have their own scope. Only the definition binds here.
+            name = node.name
+            if name == "load_tests":
+                refuse(node, "Remove custom load_tests.")
             if not name.startswith("test"):
                 return
-            key = (owner, name)
-            if self.repeating and key in covered:
-                sys.exit(f"{path}:{node.lineno}: {name} can be replaced in a loop. Bind it once.")
-            if key in seen:
-                sys.exit(f"{path}:{node.lineno}: {name} is shadowed. Give each test a unique name.")
-            seen.add(key)
-
-        def visit_Name(self, node):
-            if isinstance(node.ctx, ast.Store):
-                self.bind(self.owner, node.id, node)
-
-        def visit_alias(self, node):
-            self.bind(self.owner, node.asname or node.name.split(".")[0], node)
-
-        def visit_For(self, node):
-            outer = self.repeating
-            self.repeating = True
-            self.generic_visit(node)
-            self.repeating = outer
-
-        visit_While = visit_For
-
-        def visit_comprehension(self, node):
-            # The iteration variable is local to the comprehension.
-            self.visit(node.iter)
-            for condition in node.ifs:
-                self.visit(condition)
-
-        def visit_AnnAssign(self, node):
-            # A bare annotation supplies no value and does not bind the name.
-            if node.value is not None:
-                self.generic_visit(node)
-
-        def target(self, expr):
-            # Resolve dotted class names without evaluating user expressions.
-            if isinstance(expr, ast.Name):
-                return inspect.getattr_static(self.owner, expr.id, vars(module).get(expr.id))
-            if isinstance(expr, ast.Attribute):
-                return inspect.getattr_static(self.target(expr.value), expr.attr, None)
-
-        def attribute(self, expr, name, node):
-            owner = self.target(expr)
-            if owner is module or isinstance(owner, type):
-                if isinstance(name, str):
-                    self.bind(owner, name, node)
-                elif owner is module or any(cls is owner for cls, _ in covered):
-                    sys.exit(f"{path}:{node.lineno}: Use a literal name for setattr on test classes.")
-
-        def visit_Attribute(self, node):
-            if isinstance(node.ctx, ast.Store):
-                self.attribute(node.value, node.attr, node)
-            self.generic_visit(node)
-
-        def visit_Call(self, node):
-            if isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) == 3:
-                obj, name, _ = node.args
-                self.attribute(obj, name.value if isinstance(name, ast.Constant) else None, node)
-            self.generic_visit(node)
-
-        def visit_FunctionDef(self, node):
-            # The decorated result binds once. Local names belong to the body.
-            self.bind(self.owner, node.name, node)
-            if node.name.startswith("test") and (self.owner, node.name) not in covered:
-                sys.exit(f"{path}:{node.lineno}: {node.name} did not run. Use a unittest.TestCase method.")
+            if not name.startswith("test_"):
+                refuse(node, f"Rename {name} to start with test_.")
+            if node not in direct:
+                refuse(node, f"Define {name} directly in the module or top-level TestCase.")
+            owner = direct[node]
+            if (owner, name) in tests:
+                refuse(node, f"Duplicate {name}. Give each test a unique name.")
+            if owner is None and isinstance(node, ast.AsyncFunctionDef):
+                refuse(node, f"Put async {name} on an IsolatedAsyncioTestCase.")
+            args = node.args
+            positional = len(args.posonlyargs) + len(args.args)
+            if positional != int(owner is not None) or args.kwonlyargs or args.vararg or args.kwarg:
+                refuse(node, f"{name} takes only self on a TestCase and no arguments at module level. "
+                             "pytest fixtures are unsupported.")
+            tests[owner, name] = node
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
-    seen = set()
-    Visitor().visit(ast.parse(path.read_bytes(), filename=str(path)))
+        def visit_ClassDef(self, node):
+            binding(node, node.name)
+            if node not in tree.body and any(
+                getattr(base, "id", getattr(base, "attr", "")).endswith("TestCase")
+                for base in node.bases
+            ):
+                refuse(node, f"Move nested TestCase {node.name} to module scope.")
+            self.generic_visit(node)
+
+        def visit_alias(self, node):
+            binding(node, node.asname or node.name.split(".")[0])
+            if node.name in namespace or node.name == "*":
+                refuse(node, f"Remove dynamic namespace import {node.name}.")
+
+        def visit_Call(self, node):
+            if (node in reads and isinstance(node.func, ast.Name)
+                    and node.func.id in {"locals", "globals", "vars"}):
+                for arg in [*node.args, *node.keywords]:
+                    self.visit(arg)
+                return
+            self.generic_visit(node)
+
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load):
+                if node.id in namespace:
+                    refuse(node, f"Move {node.id} into a function. Define tests directly.")
+            else:
+                binding(node, node.id)
+
+        def visit_Attribute(self, node):
+            if isinstance(node.ctx, ast.Load):
+                if node.attr in namespace:
+                    refuse(node, f"Move {node.attr} into a function. Define tests directly.")
+            else:
+                binding(node, node.attr)
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return tests
 
 
-def track_method(test, path, pending):
-    name = test._testMethodName
-    method = getattr(test, name)
-    key = unittest.TestCase.id(test)
+def verify_definition(path, node, function, name):
+    # Compare the actual function, not __wrapped__. A wrapper can omit the body.
+    if getattr(function, "__unittest_skip__", False):
+        unsupported(path, node.lineno, f"{name} not checked: {function.__unittest_skip_why__}")
+    if getattr(function, "pytestmark", None) is not None:
+        unsupported(path, node.lineno, f"Remove pytest markers from {name}.")
+    first = (node.decorator_list or [node])[0].lineno
+    if (not inspect.isfunction(function) or function.__qualname__ != name
+            or Path(function.__code__.co_filename).absolute() != path
+            or function.__code__.co_firstlineno != first):
+        unsupported(path, node.lineno, f"{name} was replaced. Keep the original definition.")
+
+
+def tracked(method, key, path, pending, isolated=False):
     if key in pending:
-        sys.exit(f"{path}: {key} collected twice. Use distinct test names.")
+        unsupported(path, 1, f"{key} collected twice. Use distinct test names.")
     pending.add(key)
 
     def check(value):
@@ -146,8 +175,7 @@ def track_method(test, path, pending):
             )
         return value
 
-    # Preserve unittest's async dispatch and skip/expected-failure decorators.
-    if inspect.iscoroutinefunction(method) and isinstance(test, unittest.IsolatedAsyncioTestCase):
+    if inspect.iscoroutinefunction(method) and isolated:
         @wraps(method)
         async def run():
             pending.remove(key)
@@ -156,65 +184,81 @@ def track_method(test, path, pending):
         @wraps(method)
         def run():
             pending.remove(key)
+            if inspect.iscoroutinefunction(method):
+                return check(asyncio.run(method()))
             return check(method())
 
-    setattr(test, name, run)
+    return run
 
 
 def suite():
-    # Discovery only descends into packages. Start again at each directory
-    # separated from its parent by a missing __init__.py.
     files = test_files(Path.cwd())
     roots = {Path.cwd()}
+    sources = set(files)
     for path in files:
         root = path.parent
         while root != Path.cwd() and (root / "__init__.py").is_file():
+            sources.add(root / "__init__.py")
             root = root.parent
         roots.add(root)
 
+    expected = {path: declarations(path) for path in sorted(sources)}
     pending = set()
 
     class Loader(unittest.TestLoader):
+        def _match_path(self, path, full_path, pattern):
+            return Path(full_path) in files
+
         def loadTestsFromModule(self, module, *, pattern=None):
             path = Path(module.__file__).absolute()
-            if getattr(module, "load_tests", None) is not None:
-                sys.exit(f"{path}: Remove load_tests so every unittest case is collected.")
+            declared = expected[path] if path in expected else declarations(path)
+            if hasattr(module, "load_tests"):
+                unsupported(path, 1, "Remove custom load_tests.")
+
             tests = super().loadTestsFromModule(module, pattern=pattern)
-            covered = set()
+            collected = set()
             for cases in tests:
-                for test in cases:
-                    track_method(test, path, pending)
-                    # An inherited method covers the mixin that supplied it.
-                    for cls in type(test).__mro__:
-                        covered.add((cls, test._testMethodName))
-                        if test._testMethodName in vars(cls):
-                            break
+                for case in cases:
+                    cls = type(case)
+                    name = case._testMethodName
+                    key = (cls.__qualname__, name)
+                    label = ".".join(key)
+                    if key not in declared:
+                        unsupported(path, 1, f"Define {label} directly in a top-level TestCase.")
+                    function = vars(cls).get(name)
+                    verify_definition(path, declared[key], function, label)
+                    method = getattr(case, name)
+                    if (not inspect.ismethod(method) or method.__func__ is not function
+                            or method.__self__ is not case):
+                        unsupported(path, declared[key].lineno, f"{label} was replaced on the test instance.")
+                    run = tracked(method, unittest.TestCase.id(case), path, pending,
+                                  isinstance(case, unittest.IsolatedAsyncioTestCase))
+                    setattr(case, name, run)
+                    collected.add(key)
 
             for name, obj in vars(module).items():
-                if not isinstance(obj, type):
-                    if name.startswith("test") and callable(obj):
-                        sys.exit(f"{path}: {name} did not run. Use a unittest.TestCase method.")
-                    continue
-                if obj.__module__ != module.__name__ and not name.startswith("Test"):
-                    continue
-                standalone = name.startswith("Test") and not issubclass(obj, unittest.TestCase)
-                for method in self.getTestCaseNames(obj):
-                    if standalone or (obj, method) not in covered:
-                        sys.exit(f"{path}: {name}.{method} did not run. Use a unittest.TestCase method.")
-            if path in files or covered:
-                check_declarations(path, module, covered)
-            if covered:
+                if name.startswith("test") and callable(obj) and (None, name) not in declared:
+                    unsupported(path, 1, f"Define {name} directly in the module.")
+            for (owner, name), node in declared.items():
+                if owner is None:
+                    function = vars(module).get(name)
+                    verify_definition(path, node, function, name)
+                    method = tracked(function, f"{module.__name__}.{name}", path, pending)
+                    tests.addTest(unittest.FunctionTestCase(method))
+                elif (owner, name) not in collected:
+                    unsupported(path, node.lineno, f"{owner}.{name} was not collected. Use unittest.TestCase.")
+            if declared:
                 files.discard(path)
             return tests
 
     tests = unittest.TestSuite(Loader().discover(str(root)) for root in sorted(roots))
     result = unittest.TextTestRunner().run(tests)
     if not result.wasSuccessful() or result.skipped:
-        sys.exit("Worker test failed or skipped. Check the test output.")
+        sys.exit("Worker test failed or skipped. Skipped tests are not checked. Check the test output.")
     if pending:
         sys.exit(f"{min(pending)} did not run. Use the standard unittest runner.")
     if files:
-        sys.exit(f"Test file not discovered: {min(files)}. Supply a runnable unittest.TestCase.")
+        sys.exit(f"Test file not discovered: {min(files)}. Supply a runnable test.")
     if not result.testsRun:
         sys.exit("Test files found but no tests ran. Check the test packages.")
 

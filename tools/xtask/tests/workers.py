@@ -1,5 +1,6 @@
 """Run through Python unittest with the pinned Lean installation, offline."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,12 @@ class WorkerChecks(unittest.TestCase):
         )
         self.assertEqual(result.returncode == 0, success, result.stdout)
         self.assertIn(expected, result.stdout)
+        return result.stdout
+
+    def unsupported(self, path, reason=""):
+        output = self.check("workers", "unsupported test form:", False)
+        self.assertRegex(output, rf"unsupported test form: {re.escape(str(path))}:[1-9]\d* .+")
+        self.assertIn(reason, output)
 
     def test_empty_is_explicit(self):
         self.check("workers", "not checked: no tests yet", True)
@@ -111,17 +118,15 @@ class WorkerChecks(unittest.TestCase):
             "class Second(CheckResult, unittest.TestCase):\n"
             "    value = 2\n"
         )
-        for extra, reason in [
-            ("def load_tests(loader, tests, pattern):\n"
-             "    return loader.loadTestsFromTestCase(First)\n", "load_tests"),
-            ("    def run(self, result): return result\n", "Second.test_value"),
-            ("", "2 != 1"),
+        for extra in [
+            "def load_tests(loader, tests, pattern):\n    return loader.loadTestsFromTestCase(First)\n",
+            "    def run(self, result): return result\n", "",
         ]:
-            with self.subTest(reason=reason):
+            with self.subTest(extra=extra):
                 path.write_text(cases + extra)
-                self.check("workers", reason, False)
+                self.unsupported(path)
         path.write_text(cases.replace("value = 2", "value = 1"))
-        self.check("workers", "Ran 2 tests", True)
+        self.unsupported(path)
 
     def test_factory_binding_beside_a_passing_case(self):
         path = self.root / "workers/import/test_cases.py"
@@ -166,19 +171,17 @@ class WorkerChecks(unittest.TestCase):
         ]:
             with self.subTest(bindings=bindings):
                 path.write_text(source + bindings)
-                self.check("workers", "test_zero", False)
+                self.unsupported(path)
 
         path.write_text(source + bad + "name = 'test_zero'\nsetattr(TestTotals, name, check_sum(0, 0, 0))\n")
-        self.check("workers", "literal name for setattr", False)
-
-        # Different names must still invoke both factory results.
+        self.unsupported(path)
         path.write_text(source + bad.replace("test_zero", "test_first") + good)
-        self.check("workers", "0 != 1", False)
+        self.unsupported(path)
         path.write_text(
             source + "    test_zero: object\n" + good + good.replace("test_zero", "test_first")
             + "    values = [test_zero for test_zero in range(2)]\n"
         )
-        self.check("workers", "Ran 2 tests", True)
+        self.unsupported(path)
 
     def test_package_bindings_and_unrelated_data(self):
         package = self.root / "workers/data/checks"
@@ -200,7 +203,7 @@ class WorkerChecks(unittest.TestCase):
             "class Good(unittest.TestCase):\n    def test_one(self): self.assertEqual(Options.size, 1)\n"
         )
         init.write_text("")
-        self.check("workers", "Ran 1 test", True)
+        self.unsupported(package / "test_ok.py")
 
     def test_shadowed_and_uncollected_methods(self):
         path = self.root / "workers/data/test_bindings.py"
@@ -220,7 +223,7 @@ class WorkerChecks(unittest.TestCase):
         ]:
             with self.subTest(source=source):
                 path.write_text("import unittest\n" + source)
-                self.check("workers", "test_value", False)
+                self.unsupported(path)
 
     def test_async_body_must_run(self):
         path = self.root / "workers/data/test_async.py"
@@ -261,6 +264,156 @@ class WorkerChecks(unittest.TestCase):
             "    @unittest.skipUnless(True, 'available')\n"
             "    async def test_ok(self): self.assertTrue(True)\n"
         )
+        self.check("workers", "Ran 1 test", True)
+
+    def test_plain_functions_and_runtime_coverage(self):
+        path = self.root / "workers/import/other_test.py"
+        path.parent.mkdir(parents=True)
+        source = (
+            "import unittest\nclass Basic(unittest.TestCase):\n"
+            "    def test_ok(self): pass\n"
+            "def test_answer(): assert False, 'module function ran'\n"
+        )
+        path.write_text(source)
+        self.check("workers", "module function ran", False)
+        path.write_text(source.replace("assert False", "assert True"))
+        self.check("workers", "Ran 2 tests", True)
+        path.write_text(source.replace("class Basic(unittest.TestCase):",
+                                       "class Basic(unittest.TestCase):\n    def run(self, result): return result")
+                        .replace("assert False", "assert True"))
+        self.check("workers", "Basic.test_ok did not run", False)
+
+    def test_unsupported_worker_forms(self):
+        path = self.root / "workers/import/test_numbers.py"
+        path.parent.mkdir(parents=True)
+        (path.parent / "factory.py").write_text(
+            "def fails(self): self.fail()\ndef passes(self): pass\n"
+        )
+        common = (
+            "import unittest\n"
+            "def case(value):\n"
+            "    def test(self): self.assertTrue(value)\n"
+            "    return test\n"
+            "class Basic(unittest.TestCase):\n"
+            "    def test_ok(self): pass\n"
+        )
+        start = "class Totals(unittest.TestCase):\n"
+        nested = "class TestOuter:\n    class TestInner(unittest.TestCase):\n"
+        for source in [
+            nested + "        test_row = case(False)\n",
+            nested + "        from factory import fails as test_row\n",
+            nested + "        def test_row(self): self.fail()\n",
+            nested + "        test_row = case(False)\n        test_other = case(True)\n",
+            nested + "        test_row = case(False)\n        test_row = case(True)\nTotals = TestOuter.TestInner\n",
+            "class Outer:\n    if True:\n        class Nested(unittest.TestCase):\n            test_row = case(False)\n",
+            start + "    test_row = case(False)\n",
+            start + "    test_a = case(True)\n    test_b = case(True)\n",
+            start + "    test_sum: object\n",
+            start + "    test_sum: object = case(False)\n    test_sum: object = case(True)\n",
+            start + "    test_a = case(False)\n    from factory import passes as test_a\n",
+            start + "    from factory import fails as test_a\n    test_a = case(True)\n",
+            start + "    from factory import fails as test_a\n    from factory import passes as test_a\n",
+            start + "    for row in (False, True):\n        test_row = case(row)\n",
+            start + "    for row in (False, True):\n        def test_row(self, v=row): self.assertTrue(v)\n",
+            start + "    test_a = case(False)\n    if True: test_a = case(True)\n",
+            start + "    if True:\n        def test_a(self): self.fail()\n    def test_a(self): pass\n",
+            start + "    if True: test_a = case(True)\n    else: test_a = case(True)\n",
+            "for value in (False, True): Basic.test_result = case(value)\n",
+            "from builtins import setattr as attach\nfor v in (False, True): attach(Basic, 'test_a', case(v))\n",
+            "attach = setattr\nattach(Basic, 'test_ok', case(True))\n",
+            "globals()['test_x'] = lambda: None\n",
+            "vars()['test_x'] = lambda: None\n",
+            "def load_tests(loader, suite, pattern): return suite\n",
+            "if True:\n    def test_conditional(): pass\n",
+            "try:\n    def test_conditional(): pass\nfinally: pass\n",
+            "while False:\n    def test_conditional(): pass\n",
+            "def testFixture(): assert False\n",
+            "def test_fixture(tmp_path): pass\n",
+            "import pytest\n@pytest.mark.parametrize('n', [1])\ndef test_p(n): pass\n",
+            "from pytest import mark\n@mark.slow\ndef test_marked(): pass\n",
+            "import pytest as p\n",
+            "pytestmark = []\n",
+            "def test_same(): assert False\ndef test_same(): pass\n",
+            "from unittest.mock import patch\n" + start + "    @patch('sys.exit')\n    def test_patch(self, mock): pass\n",
+            "from functools import wraps\ndef wrap(fn):\n    @wraps(fn)\n    def ignore(self): pass\n    return ignore\n"
+            + start + "    @wrap\n    def test_item(self): self.fail()\n",
+        ]:
+            with self.subTest(source=source):
+                path.write_text(common + source)
+                self.unsupported(path)
+
+        for rows in ["[('zero', False), ('zero', True)]", "[('one', False), ('zero', True)]",
+                     "[('one', True), ('zero', True)]"]:
+            for source in [
+                start + f"    for name, value in {rows}:\n        locals()['test_'+name] = case(value)\n",
+                f"for name, value in {rows}: setattr(Basic, 'test_'+name, case(value))\n",
+            ]:
+                with self.subTest(source=source):
+                    path.write_text(common + source)
+                    self.unsupported(path)
+
+    def test_platform_branches_and_local_loops(self):
+        path = self.root / "workers/data/test_options.py"
+        path.parent.mkdir(parents=True)
+        header = "import sys, unittest\nclass Platform(unittest.TestCase):\n"
+        for other in ["else:", "if sys.platform == 'darwin':"]:
+            path.write_text(header + "    if sys.platform == 'darwin':\n"
+                            "        def test_path(self): self.assertEqual(sys.platform, 'darwin')\n"
+                            f"    {other}\n        def test_path(self): self.assertNotEqual(sys.platform, 'darwin')\n")
+            self.unsupported(path, "test_path")
+        loop = ("class Options: pass\n"
+                "for test_option in ['size', 'count']: setattr(Options, test_option, 1)\n"
+                "for test_option in ['other']: setattr(Options, test_option, 2)\n")
+        path.write_text(loop + header + "    def test_path(self): self.assertEqual(Options.size + Options.other, 3)\n")
+        self.unsupported(path)
+        path.write_text(header + "    def test_path(self):\n"
+                        + "".join("        " + line for line in loop.splitlines(True))
+                        + "        self.assertEqual(Options.size + Options.other, 3)\n")
+        self.check("workers", "Ran 1 test", True)
+
+    def test_direct_method_signature_and_read_only_setup(self):
+        path = self.root / "workers/data/test_methods.py"
+        path.parent.mkdir(parents=True)
+        header = "import unittest\nclass Cases(unittest.TestCase):\n"
+        with self.subTest("fixture"):
+            path.write_text(header + "    def test_value(self, tmp_path): pass\n")
+            self.unsupported(path, "test_value")
+        with self.subTest("read-only"):
+            path.write_text(
+                "origin = globals().get('__name__')\n" + header
+                + "    name = locals().get('__module__')\n"
+                "    async def test_value(self): self.assertEqual(self.name, origin)\n"
+                "attributes = sorted(vars(Cases))\n"
+            )
+            self.check("workers", "Ran 1 test", True)
+
+    def test_replacements_before_discovery(self):
+        path = self.root / "workers/data/test_lost.py"
+        path.parent.mkdir(parents=True)
+        for source in [
+            "scope = globals()\nscope['test_lost'] = lambda: False\ndef test_lost(): pass\n",
+            "import unittest\nclass Lost(unittest.TestCase):\n"
+            "    def __init__(self, name):\n"
+            "        super().__init__(name)\n"
+            "        self.test_lost = lambda: None\n"
+            "    def test_lost(self): self.fail()\n",
+        ]:
+            with self.subTest(source=source):
+                path.write_text(source)
+                self.unsupported(path)
+
+    def test_subtests_skip_and_generator_return(self):
+        path = self.root / "workers/data/test_cases.py"
+        path.parent.mkdir(parents=True)
+        header = "import unittest\nclass Basic(unittest.TestCase):\n"
+        path.write_text(header + "    @unittest.skip('unavailable')\n    def test_value(self): pass\n")
+        self.check("workers", "not checked", False)
+        path.write_text(header + "    def test_value(self): return (1/i for i in [0])\n")
+        self.check("workers", "generator", False)
+        loop = "    def test_value(self):\n        for i in range(3):\n            with self.subTest(i=i): self.assertLess(i, 2)\n"
+        path.write_text(header + loop)
+        self.check("workers", "2 not less than 2", False)
+        path.write_text(header + loop.replace("range(3)", "range(2)"))
         self.check("workers", "Ran 1 test", True)
 
     def test_proof_audit(self):
