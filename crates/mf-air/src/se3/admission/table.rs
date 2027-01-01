@@ -41,26 +41,30 @@ use Item::{Bool, Digit, Entry, Factors, List, NoValue, Number, Open, PartialList
 fn term(e: &Expr, args: impl Into<Rc<[Item]>>) -> Item {
     Term(std::mem::discriminant(e), args.into())
 }
-fn identical(a: &[Item], b: &[Item], cursor: &Cursor) -> Checked<bool> {
+fn identical(a: &[Item], b: &[Item], cursor: &mut Cursor) -> Checked<bool> {
     if a.len() != b.len() {
         return Ok(false);
     }
-    for (x, y) in a.iter().zip(b) {
-        if x.compare(y, cursor)? != Known(true) {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if cursor.within(RuleSite::Child(i), |c| x.compare(y, c))? != Known(true) {
             return Ok(false);
         }
     }
     Ok(true)
 }
-fn same_factors(a: &[Item], b: &[Item], cursor: &Cursor) -> Checked<bool> {
+fn same_factors(a: &[Item], b: &[Item], cursor: &mut Cursor) -> Checked<bool> {
     if a.len() != b.len() {
         return Ok(false);
     }
-    let mut right = b.iter().collect::<Vec<_>>();
-    for x in a {
+    // Keep original positions when a matched factor is swapped out.
+    let mut right = b.iter().enumerate().collect::<Vec<_>>();
+    for (left, x) in a.iter().enumerate() {
         let mut found = None;
-        for (i, y) in right.iter().enumerate() {
-            if x.compare(y, cursor)? == Known(true) {
+        for (i, &(j, y)) in right.iter().enumerate() {
+            if cursor.within(RuleSite::Member(left), |c| {
+                c.within(RuleSite::Member(j), |c| x.compare(y, c))
+            })? == Known(true)
+            {
                 found = Some(i);
                 break;
             }
@@ -93,7 +97,7 @@ impl Item {
             }
         }
     }
-    fn compare(&self, rhs: &Self, cursor: &Cursor) -> Checked<State<bool>> {
+    fn compare(&self, rhs: &Self, cursor: &mut Cursor) -> Checked<State<bool>> {
         if !self.has_value() || !rhs.has_value() {
             return Ok(State::NoValue);
         }
@@ -105,7 +109,11 @@ impl Item {
         Ok(match self {
             Number(a) => {
                 let Number(b) = rhs else { return mismatch() };
-                match cursor.checked("dimension comparison", a.compare(b))? {
+                match a.compare_indexed(b).map_err(|(i, e)| {
+                    cursor.within(RuleSite::Child(i), |c| {
+                        c.type_error("dimension comparison", e)
+                    })
+                })? {
                     True => Known(true),
                     False => Known(false),
                     Unknown => Undecided,
@@ -117,8 +125,8 @@ impl Item {
                     return Ok(Known(false));
                 }
                 let mut ans = Known(true);
-                for (x, y) in a.iter().zip(b) {
-                    match x.compare(y, cursor)? {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    match cursor.within(RuleSite::Member(i), |c| x.compare(y, c))? {
                         Known(false) => return Ok(Known(false)),
                         Known(true) => (),
                         Undecided => ans = Undecided,
@@ -163,8 +171,8 @@ impl Item {
             }
             Digit(a, b) => {
                 let Digit(c, d) = rhs else { return mismatch() };
-                let x = a.compare(c, cursor)?;
-                let y = b.compare(d, cursor)?;
+                let x = cursor.within(RuleSite::Child(0), |at| a.compare(c, at))?;
+                let y = cursor.within(RuleSite::Child(1), |at| b.compare(d, at))?;
                 if x == State::NoValue || y == State::NoValue {
                     State::NoValue
                 } else if x == Known(false) || y == Known(false) {
@@ -208,18 +216,37 @@ impl Item {
     }
 }
 impl Cursor {
-    fn product(&self, check: &'static str, values: &[Item]) -> Checked<Item> {
+    fn argument(
+        &mut self,
+        operation: &'static str,
+        index: usize,
+        item: &Item,
+    ) -> Checked<State<i64>> {
+        self.within(RuleSite::Check(operation), |c| {
+            c.within(RuleSite::Child(index), |c| item.integer(c))
+        })
+    }
+    fn product(
+        &mut self,
+        check: &'static str,
+        values: &[Item],
+        position: impl Fn(usize) -> RuleSite,
+    ) -> Checked<Item> {
         let mut factors = vec![];
+        let mut positions = vec![];
         let mut other = vec![];
-        for item in values {
+        for (i, item) in values.iter().enumerate() {
             let terms = match item {
                 Factors(f) => f.as_ref(),
                 NoValue | Open | Number(_) | List(_) | PartialList(_) | Bool(_) | Entry(_)
                 | Digit(..) | Term(..) => std::slice::from_ref(item),
             };
-            for v in terms {
+            for (j, v) in terms.iter().enumerate() {
                 match v {
-                    Number(x) => factors.push(x.clone()),
+                    Number(x) => {
+                        factors.push(x.clone());
+                        positions.push((i, matches!(item, Factors(_)).then_some(j)));
+                    }
                     Term(..) | Entry(_) | Open | NoValue => other.push(v.clone()),
                     Factors(_) | List(_) | PartialList(_) | Bool(_) | Digit(..) => {
                         return Err(self.invalid(check));
@@ -227,7 +254,16 @@ impl Cursor {
                 }
             }
         }
-        self.checked(check, Dim::check_product(&factors))?;
+        Dim::check_product_indexed(&factors).map_err(|(index, e)| {
+            let Some(k) = index else {
+                return self.type_error(check, e);
+            };
+            let (i, nested) = positions[k];
+            self.within(position(i), |c| match nested {
+                Some(j) => c.within(RuleSite::Member(j), |c| c.type_error(check, e)),
+                None => c.type_error(check, e),
+            })
+        })?;
         let value = dimension_product(factors, self, check)?;
         if other.contains(&NoValue) {
             return Ok(NoValue);
@@ -435,7 +471,7 @@ impl Eval<'_> {
             ),
             Expr::Range(x) => {
                 let end = self.child(x, 0)?;
-                let n = match end.integer(&self.meter.cursor)? {
+                let n = match self.meter.cursor.argument("range", 0, &end)? {
                     Known(n) => n,
                     Undecided => return Ok(term(e, [end])),
                     State::NoValue => return Ok(NoValue),
@@ -513,7 +549,7 @@ impl Eval<'_> {
                     *extra = values.len();
                 }
                 let index = self.child(i, 1)?;
-                let i = match index.integer(&self.meter.cursor)? {
+                let i = match self.meter.cursor.argument("index", 1, &index)? {
                     Known(i) => i,
                     Undecided => return Ok(term(e, [values, index])),
                     State::NoValue => return Ok(NoValue),
@@ -537,7 +573,9 @@ impl Eval<'_> {
                     *extra = extra
                         .checked_add(tail.len() as u64)
                         .ok_or_else(|| self.meter.cursor.limit("stride operations"))?;
-                    self.meter.cursor.product("stride", tail)?
+                    self.meter
+                        .cursor
+                        .product("stride", tail, |j| RuleSite::Member(i + 1 + j))?
                 } else {
                     item.clone()
                 }
@@ -554,11 +592,17 @@ impl Eval<'_> {
                 }
                 match e {
                     Expr::Count(_) => int(l.len() as i64),
-                    Expr::Product(_) => self.meter.cursor.product("product", l)?,
+                    Expr::Product(_) => {
+                        self.meter.cursor.product("product", l, RuleSite::Member)?
+                    }
                     _ => {
                         let mut seen = BTreeSet::new();
-                        for x in l {
-                            let i = match x.integer(&self.meter.cursor)? {
+                        for (index, x) in l.iter().enumerate() {
+                            let i = match self
+                                .meter
+                                .cursor
+                                .within(RuleSite::Member(index), |c| x.integer(c))?
+                            {
                                 Known(i) => i,
                                 State::NoValue => return Ok(NoValue),
                                 Undecided => return Ok(term(e, [values])),
@@ -581,7 +625,11 @@ impl Eval<'_> {
                 };
                 for (i, x) in entries.iter().enumerate() {
                     *extra = i as u64 + 1;
-                    match x.compare(&v, &self.meter.cursor)? {
+                    match self
+                        .meter
+                        .cursor
+                        .within(RuleSite::Member(i), |c| x.compare(&v, c))?
+                    {
                         Known(true) => return Ok(int(i as i64)),
                         Known(false) => (),
                         Undecided => return Ok(term(e, [l, v])),
@@ -599,11 +647,11 @@ impl Eval<'_> {
                 let a = self.child(a, 0)?;
                 let b = self.child(b, 1)?;
                 if matches!(e, Expr::Mul(..)) {
-                    return self.meter.cursor.product("mul", &[a, b]);
+                    return self.meter.cursor.product("mul", &[a, b], RuleSite::Child);
                 }
                 if let (Known(x), Known(y)) = (
-                    a.integer(&self.meter.cursor)?,
-                    b.integer(&self.meter.cursor)?,
+                    self.meter.cursor.argument("binary", 0, &a)?,
+                    self.meter.cursor.argument("binary", 1, &b)?,
                 ) {
                     let (value, check) = match e {
                         Expr::Add(..) => (x.checked_add(y), "add"),
@@ -625,7 +673,7 @@ impl Eval<'_> {
                 let left = self.child(a, 0)?;
                 let right = self.child(b, 1)?;
                 *extra = left.pairs(&right);
-                match left.compare(&right, &self.meter.cursor)? {
+                match left.compare(&right, &mut self.meter.cursor)? {
                     Undecided => term(e, [left, right]),
                     State::NoValue => NoValue,
                     Known(result) => Bool(result),
@@ -678,9 +726,9 @@ impl Eval<'_> {
             Expr::Bits(x, i, n) => {
                 let args = [self.child(x, 0)?, self.child(i, 1)?, self.child(n, 2)?];
                 let (Known(x), Known(i), Known(n)) = (
-                    args[0].integer(&self.meter.cursor)?,
-                    args[1].integer(&self.meter.cursor)?,
-                    args[2].integer(&self.meter.cursor)?,
+                    self.meter.cursor.argument("bits", 0, &args[0])?,
+                    self.meter.cursor.argument("bits", 1, &args[1])?,
+                    self.meter.cursor.argument("bits", 2, &args[2])?,
                 ) else {
                     return Ok(term(e, args));
                 };
@@ -700,8 +748,11 @@ impl Eval<'_> {
             Expr::Digit(a, b) => {
                 let x = self.child(a, 0)?;
                 let y = self.child(b, 1)?;
-                for (item, check) in [(&x, "digit extent"), (&y, "digit step")] {
-                    if let Known(v) = item.integer(&self.meter.cursor)?
+                for (i, (item, check)) in [(&x, "digit extent"), (&y, "digit step")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let Known(v) = self.meter.cursor.argument("digit", i, item)?
                         && v < 0
                     {
                         return Err(self.meter.cursor.invalid(check));
@@ -805,42 +856,57 @@ impl Cursor {
                         });
                         self.leave();
                     }
-                    self.product("view group", &extents)?
+                    self.product("view group", &extents, RuleSite::Member)?
                 }
             };
             axes.push(axis);
             self.leave();
         }
-        self.product("view shape", &axes)?;
+        self.product("view shape", &axes, RuleSite::Member)?;
         let Known(source) = shape.list(self)? else {
             return Ok(axes);
         };
-        let size = self.product("view source", source)?.integer(self)?;
-        let mut span = 0i128;
+        let size = self
+            .product("view source", source, RuleSite::Member)?
+            .integer(self)?;
+        // Section 6.6.1: a later zero or unresolved extent can rule out
+        // the entire offset pass, including the first digit's subtraction.
+        let mut offsets = vec![];
         let mut empty = false;
         for (i, group) in groups.iter().enumerate() {
             self.enter(RuleSite::Member(i));
             if let Known(digits) = group.list(self)? {
                 for (j, d) in digits.iter().enumerate() {
                     if let Digit(n, step) = d {
-                        self.enter(RuleSite::Member(j));
-                        let extent = n.integer(self)?;
-                        let stride = step.integer(self)?;
-                        self.leave();
-                        empty |= extent == Known(0);
-                        if let (Known(n), Known(step)) = (extent, stride) {
-                            debug_assert!(n > 0, "offset requires a nonempty view");
-                            span = span.saturating_add((i128::from(n) - 1) * i128::from(step));
-                        } else {
-                            known = false
+                        let extent =
+                            self.within(RuleSite::Member(j), |c| c.argument("digit", 0, n))?;
+                        match extent {
+                            Known(0) => empty = true,
+                            Known(n) => offsets.push((i, j, n, step)),
+                            Undecided | State::NoValue => known = false,
                         }
                     }
                 }
             }
             self.leave();
         }
+        if empty || !known {
+            return Ok(axes);
+        }
+        let mut span = 0i128;
+        for (i, j, n, step) in offsets {
+            let stride = self.within(RuleSite::Member(i), |c| {
+                c.within(RuleSite::Member(j), |c| c.argument("digit", 1, step))
+            })?;
+            match stride {
+                Known(step) => {
+                    debug_assert!(n > 0, "offset requires a nonempty view");
+                    span = span.saturating_add((i128::from(n) - 1) * i128::from(step));
+                }
+                Undecided | State::NoValue => known = false,
+            }
+        }
         if known
-            && !empty
             && let Known(n) = size
             && span >= i128::from(n)
         {
@@ -981,7 +1047,7 @@ impl Eval<'_> {
                     for (j, y) in shapes.iter().enumerate().skip(i + 1) {
                         self.meter.cursor.enter(RuleSite::Member(j));
                         self.meter.extra(x.pairs(y))?;
-                        if x.compare(y, &self.meter.cursor)? == Known(false) {
+                        if x.compare(y, &mut self.meter.cursor)? == Known(false) {
                             return Err(self.meter.cursor.shape("elementwise shape"));
                         }
                         self.meter.cursor.leave();
@@ -1068,7 +1134,7 @@ impl Eval<'_> {
                         let actual = shape(output, &self.meter.cursor)?;
                         self.meter.visit()?;
                         self.meter.extra(expected.pairs(&actual))?;
-                        match expected.compare(&actual, &self.meter.cursor)? {
+                        match expected.compare(&actual, &mut self.meter.cursor)? {
                             Known(true) => (),
                             Known(false) => {
                                 return Err(self.meter.cursor.shape("given shape"));

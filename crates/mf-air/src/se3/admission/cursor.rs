@@ -47,6 +47,14 @@ impl Cursor {
     pub(super) fn leave(&mut self) {
         self.0.pop();
     }
+    // A conversion may fail after all children have returned. Keep its
+    // operand on the path through the check, including recursive calls.
+    pub(super) fn within<T>(&mut self, site: RuleSite, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.enter(site);
+        let result = run(self);
+        self.leave();
+        result
+    }
     fn site(&self, site: RuleSite, e: Error) -> Located {
         let mut e = e.site(site);
         e.place.extend(self.0.iter().rev().copied());
@@ -85,7 +93,10 @@ impl Cursor {
         check: &'static str,
         value: std::result::Result<T, super::Refusal>,
     ) -> Checked<T> {
-        value.map_err(|e| self.failure(check, e.into()))
+        value.map_err(|e| self.type_error(check, e))
+    }
+    pub(super) fn type_error(&self, check: &'static str, e: super::Refusal) -> Located {
+        self.failure(check, e.into())
     }
     // Exhaustion belongs to the whole meaning, regardless of where the
     // last proof event was charged.
