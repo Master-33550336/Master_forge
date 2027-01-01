@@ -153,7 +153,7 @@ impl<'a> Growth<'a> {
     }
     /// Variable-length rows in an indexed table. Charge every tree for the
     /// full entry. During a batch even the last insert may split to the root.
-    pub(super) fn long_rows(&mut self, table: &str, count: u64, bytes: u64) -> Result<()> {
+    pub(crate) fn long_rows(&mut self, table: &str, count: u64, bytes: u64) -> Result<()> {
         #[cfg(test)]
         tests::growth::counted(table, count);
         let pages = count.saturating_mul(long(DEEPEST, bytes, self.page));

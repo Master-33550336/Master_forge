@@ -1,7 +1,11 @@
 //! The only way to the catalog and the store for a caller.
 mod access;
 pub(crate) mod control;
+mod intent;
 mod operation;
+mod views;
+pub use intent::{ReceiptLookup, StagedIntent};
+pub use views::{BoundedPage, EventRow, Events, PageRequest, Resync, View, ViewCursor};
 pub(crate) mod outcome;
 pub use crate::store::Purpose;
 use crate::{
@@ -26,6 +30,12 @@ pub enum Error {
     RecoveryOnly,
     /// The catalog file has no room for this write, which had no effect.
     CatalogFull(Purpose),
+    UnknownViewport,
+    PageTooSmall,
+    MissingProject,
+    InvalidLicense,
+    Unstaged,
+    ProjectMismatch,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +46,14 @@ impl std::fmt::Display for Error {
             Self::RecoveryOnly => {
                 "This scope waits for recovery. Until then work can only be stopped."
             }
+            Self::UnknownViewport => "Unknown viewport. Choose a registered view.",
+            Self::PageTooSmall => "Page limit too small. Increase max_items or max_bytes.",
+            Self::MissingProject => "Store project missing. Restore the original catalog.",
+            Self::InvalidLicense => "Invalid license ID. Supply the artifact license ID.",
+            Self::ProjectMismatch => {
+                "A different project is already here. Use the original domain and project."
+            }
+            Self::Unstaged => "Object missing or unverified. Stage the verified object first.",
             Self::CatalogFull(purpose) => return f.write_str(&catalog_full(*purpose).message),
         })
     }
@@ -219,6 +237,19 @@ fn reviewed(db: &Connection, p: &Review, c: Call) -> Result<bool> {
         Some(_) => Ok(true),
     }
 }
+fn decision_event(db: &Connection, key: i64, request: [u8; 16], binding: [u8; 32]) -> Result<()> {
+    let seq = crate::store::next_event(db, key)?;
+    if db.execute(
+        "INSERT INTO event VALUES(?1,?2,'local',?2,?3,'local','decision',?4,?4)
+         ON CONFLICT(project,origin,request) DO NOTHING",
+        params![key, seq, request, binding],
+    )? != 1
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 impl Broker {
     pub fn create(root: &Path, scope: Scope, config: Config, local: Local) -> Result<Self> {
         Self::connect(root, scope, config, local, true)
@@ -255,6 +286,18 @@ impl Broker {
             {
                 return Err(Error::Conflict);
             }
+            // A previous creation may have left the project but no writer scope.
+            let domain = scope.domain.raw() as i64;
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project WHERE domain<>? OR external<>?)",
+                params![domain, scope.project.raw() as i64],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::ProjectMismatch);
+            }
+            if crate::store::project_key(&tx, domain, scope.project)?.is_none() {
+                Store::insert_project(&tx, domain, scope.project)?;
+            }
             control.clean_staging()?;
             control.initialize(tx)?;
         } else if !store.db.query_row(
@@ -264,6 +307,15 @@ impl Broker {
             |r| r.get::<_, bool>(0),
         )? {
             return Err(Error::NotFound);
+        } else if crate::store::project_key(&store.db, scope.domain.raw() as i64, scope.project)?
+            .is_none()
+            && !store
+                .db
+                .query_row("SELECT EXISTS(SELECT 1 FROM prefix)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?
+        {
+            return Err(Error::MissingProject);
         } else if control.verify(&store.db).is_ok() {
             control.clean_staging()?;
         }
@@ -479,6 +531,14 @@ impl Broker {
             if content != review.binding {
                 return Err(Error::Conflict);
             }
+            let project = self.project(tx)?;
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM receipt WHERE project=? AND request=?)",
+                params![project, req],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Conflict);
+            }
             let mut receipt = DecisionReceipt {
                 request,
                 action,
@@ -517,6 +577,12 @@ impl Broker {
             )?;
             tx.execute("INSERT INTO delivery VALUES(last_insert_rowid())", [])?;
             if action == Action::Accept {
+                if let Some(key) = project {
+                    decision_event(tx, key, req, review.binding)?;
+                } else {
+                    // Creation publishes the just-inserted acceptance once.
+                    self.write_project(tx)?;
+                }
                 for (&id, (prior, object)) in &review.cells {
                     let generation = prior
                         .generation

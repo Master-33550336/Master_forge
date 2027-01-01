@@ -7,6 +7,7 @@ use mf_types::{
     Amount, ErrorCode, Intent, ObjectId, ProjectId, Reason, Receipt, RequestId, RevisionId, VERSION,
 };
 use prost::Message as _;
+mod canonical;
 pub mod record;
 mod scan;
 mod stream;
@@ -41,8 +42,10 @@ pub const JOBS: u32 = 7;
 pub const CHECKS: u32 = 8;
 /// Design proposals and the answers of the test transport.
 pub const DESIGNS: u32 = 9;
+/// Counted contract records with versioned names and exact family digests.
+pub const CONTRACTS: u32 = 10;
 pub const ALL: &[u32] = &[
-    SUBMIT, WATCH, VIEW, WORKER, SITE, LEDGER, JOBS, CHECKS, DESIGNS,
+    SUBMIT, WATCH, VIEW, WORKER, SITE, LEDGER, JOBS, CHECKS, DESIGNS, CONTRACTS,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +62,12 @@ pub struct ClientHello {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterRecord([u8; 68]);
 impl WriterRecord {
+    /// Check the layout and version. Only the broker can confirm the commit.
+    pub fn checked(raw: [u8; 68]) -> Result<Self, Reason> {
+        Receipt::read(&raw)?;
+        Ok(Self(raw))
+    }
+
     pub fn read(&self) -> Receipt<'_> {
         Receipt::read(&self.0).expect("validated on receipt")
     }
@@ -119,6 +128,8 @@ pub enum Message {
     Evidence(record::Evidence),
     Proposal(record::Proposal),
     ProposalAnswer(record::ProposalAnswer),
+    /// A complete mf_types::records::Record in its canonical representation.
+    Canonical(Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -126,6 +137,7 @@ pub struct Codec {
     bytes: usize,
     depth: usize,
     features: Vec<u32>,
+    worker: Option<mf_types::records::WorkerAgreement>,
 }
 fn unique(ids: &[u32]) -> Result<(), Reason> {
     if ids.len() > MAX_FEATURES {
@@ -158,6 +170,7 @@ impl Codec {
             bytes,
             depth,
             features: features.to_vec(),
+            worker: None,
         })
     }
     pub fn check_length(&self, len: usize) -> Result<(), Reason> {
@@ -223,6 +236,10 @@ impl Codec {
             }
             Obligation(_) | Contract(_) | Evidence(_) => (Some(CHECKS), 4),
             Proposal(_) | ProposalAnswer(_) => (Some(DESIGNS), 4),
+            Canonical(bytes) => {
+                self.check_canonical(bytes)?;
+                (Some(CONTRACTS), 2)
+            }
         };
         if depth > self.depth {
             return Err(Reason::Depth);
@@ -262,6 +279,27 @@ impl Codec {
     }
 }
 
+fn amount_parts(amount: Amount) -> (pb::Unit, i128, i32) {
+    let unit = match amount {
+        Amount::Bytes(_) => pb::Unit::Bytes,
+        Amount::Tokens(_) => pb::Unit::Tokens,
+        Amount::Joules(_) => pb::Unit::Joules,
+        Amount::Seconds(_) => pb::Unit::Seconds,
+    };
+    let (m, e) = amount.parts();
+    (unit, m, e)
+}
+
+/// Fixed-width submission fields for the writer's replay check.
+pub fn amount_bytes(amount: Amount) -> [u8; 24] {
+    let (unit, m, e) = amount_parts(amount);
+    let mut out = [0; 24];
+    out[..4].copy_from_slice(&(unit as u32).to_le_bytes());
+    out[4..20].copy_from_slice(&m.to_le_bytes());
+    out[20..].copy_from_slice(&e.to_le_bytes());
+    out
+}
+
 impl From<Message> for Body {
     fn from(msg: Message) -> Self {
         use Message::*;
@@ -271,13 +309,7 @@ impl From<Message> for Body {
             }
             Features(agreed) => Self::Features(pb::Features { agreed }),
             Submit(intent) => {
-                let unit = match intent.amount {
-                    Amount::Bytes(_) => pb::Unit::Bytes,
-                    Amount::Tokens(_) => pb::Unit::Tokens,
-                    Amount::Joules(_) => pb::Unit::Joules,
-                    Amount::Seconds(_) => pb::Unit::Seconds,
-                };
-                let (m, e) = intent.amount.parts();
+                let (unit, m, e) = amount_parts(intent.amount);
                 let amount = pb::Amount {
                     unit: Some(unit as i32),
                     mantissa: Some(m.to_le_bytes().to_vec()),
@@ -362,6 +394,7 @@ impl From<Message> for Body {
             Evidence(r) => Self::Evidence(r),
             Proposal(r) => Self::Proposal(r),
             ProposalAnswer(r) => Self::ProposalAnswer(r),
+            Canonical(bytes) => Self::Canonical(bytes),
         }
     }
 }
@@ -460,5 +493,6 @@ fn unpack(body: Body, request: RequestId) -> Result<Message, Reason> {
         Body::Evidence(r) => Evidence(r),
         Body::Proposal(r) => Proposal(r),
         Body::ProposalAnswer(r) => ProposalAnswer(r),
+        Body::Canonical(bytes) => Canonical(bytes),
     })
 }

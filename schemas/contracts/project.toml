@@ -1,0 +1,35 @@
+version = 1
+
+[record]
+OpenFolder = "directory:DirectoryGrant mode:OpenMode"
+ProjectView = "preview:Preview binding:?Binding diagnostics:*ReferenceProblem page:BoundedPage"
+Adopt = "preview:Preview consent:Consent"
+Binding = "project:Project directory:DirectoryGrant revision:u64 manifest:digest consent:digest"
+ExportManifest = "project:Project revision:u64"
+ProjectManifest = "uuid:uuid revision:u64 features:%text references:*ProjectReference environment:digest"
+Rebind = "project:Project directory:DirectoryGrant"
+RebindResult = "result:Rebinding"
+ViewCursor = "project:u64 incarnation:u64 after_seq:u64"
+PageRequest = "cursor:ViewCursor viewport:u64 page:u64 max_items:u64 max_bytes:u64"
+BoundedPage = "request:PageRequest objects:*digest watermark:u64 next:?u64"
+Resync = "snapshot:BoundedPage resume:ViewCursor"
+
+[tuple]
+Project = "catalog_id:u64 uuid:uuid"
+DirectoryGrant = "grant:handle identity:digest site:?digest"
+Preview = "directory:DirectoryGrant manifest:?digest proposed:Project changes:*text collisions:*text"
+Consent = "preview:digest grants:%handle create_manifest:bool"
+ProjectReference = "kind:text location:Locator expected_hash:digest length:u64"
+ReferenceProblem = "reference:ProjectReference issue:ReferenceIssue"
+
+[sum]
+OpenMode = "Existing Create"
+Locator = "Relative:text Object:digest StoreAlias:text"
+ReferenceIssue = "Missing Moved PermissionDenied Changed"
+Rebinding = "Bound:Binding Refused:text"
+
+# UUID travels with the manifest. Local IDs, grants and bookmarks do not.
+# Export returns the exact ProjectManifest bytes. Validate relative components,
+# consent, the retained directory and the expected revision before a change.
+# An expired cursor or another incarnation requires a snapshot and resume.
+# Bound pages by the request and current service limits before sending.

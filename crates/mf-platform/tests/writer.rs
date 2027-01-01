@@ -5268,3 +5268,610 @@ fn a_fence_ends_once_the_catalog_has_its_stop() {
         assert_eq!(b.cell(call(), 1), Ok(busy.cell));
     }
 }
+
+mod intents {
+    use super::*;
+    use mf_platform::store::RevisionType;
+    use mf_types::{Amount, Intent, RevisionId};
+
+    fn stage(b: &mut Broker, data: &[u8]) -> ObjectId {
+        let id = b
+            .stage_intent(call(), data, RevisionType::Report, "fixture")
+            .unwrap();
+        assert_eq!(id, ObjectType::BLOB.id_of(data));
+        id
+    }
+    fn command(object: ObjectId) -> Intent {
+        Intent {
+            project: ProjectId::from_raw(2),
+            request: RequestId::from_raw(u128::MAX - 42),
+            if_match: RevisionId::from_raw(0),
+            object,
+            amount: Amount::from_parts(3, 7, -3).unwrap(),
+        }
+    }
+    fn expected(i: Intent, revision: u64) -> [u8; 68] {
+        let mut out = vec![1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+        out.extend(i.request.raw().to_le_bytes());
+        out.extend(revision.to_le_bytes());
+        out.extend(i.object.as_bytes());
+        out.try_into().unwrap()
+    }
+    fn query(seq: u64) -> PageRequest {
+        PageRequest {
+            cursor: ViewCursor {
+                project: 2,
+                incarnation: 3,
+                after_seq: seq,
+            },
+            viewport: 0,
+            page: 0,
+            max_items: 2,
+            max_bytes: 65536,
+        }
+    }
+    fn accept(b: &mut Broker, n: u64, request: RequestId) -> Result<DecisionReceipt> {
+        let mut p = proposal(n, Cell::default(), n as u8);
+        p.cells = [(n, (Cell::default(), n.to_le_bytes().to_vec()))].into();
+        let review = b.review(call(), &p)?;
+        b.decide(call(), request, &review, Action::Accept)
+    }
+    #[test]
+    fn receipt_survives_restart_and_conflicts_leave_no_effect() {
+        let (dir, mut b) = setup();
+        let c = call();
+        let i = command(stage(&mut b, b"abc"));
+        let other = stage(&mut b, b"def");
+        drop(b);
+        let mut b = dir.open();
+        assert_eq!(b.receipt_of(c, i.project, i.request), Ok(None));
+        let bytes = expected(i, 1);
+        assert_eq!(b.commit_intent(c, &i), Ok(bytes));
+        assert_eq!(
+            b.recorded::<[u8; 68]>(b.position().unwrap().sequence),
+            Ok(Ok(bytes))
+        );
+        assert_eq!(b.commit_intent(c, &i), Ok(bytes));
+        drop(b);
+        let mut b = dir.open();
+        assert_eq!(b.receipt_of(c, i.project, i.request), Ok(Some(bytes)));
+        assert_eq!(b.commit_intent(c, &i), Ok(bytes));
+        for changed in [
+            Intent { object: other, ..i },
+            Intent {
+                object: ObjectId::from_bytes([0; 32]),
+                ..i
+            },
+            Intent {
+                if_match: RevisionId::from_raw(1),
+                ..i
+            },
+            Intent {
+                amount: Amount::from_parts(4, 7, -3).unwrap(),
+                ..i
+            },
+            Intent {
+                amount: Amount::from_parts(3, 9, -3).unwrap(),
+                ..i
+            },
+            Intent {
+                amount: Amount::from_parts(3, 7, -4).unwrap(),
+                ..i
+            },
+        ] {
+            assert_eq!(b.commit_intent(c, &changed), Err(Error::Conflict));
+        }
+        let stale = Intent {
+            request: RequestId::from_raw(2),
+            ..i
+        };
+        assert_eq!(b.commit_intent(c, &stale), Err(Error::Conflict));
+        assert_eq!(b.receipt_of(c, i.project, stale.request), Ok(None));
+        let next = Intent {
+            if_match: RevisionId::from_raw(1),
+            ..stale
+        };
+        assert_eq!(b.commit_intent(c, &next), Ok(expected(next, 2)));
+        assert_eq!(b.commit_intent(c, &i), Ok(bytes));
+        let Events::Page { watermark, items } = b.events(c, i.project, 3, 0, 100).unwrap() else {
+            panic!()
+        };
+        assert_eq!((watermark, items.len()), (2, 2));
+        let db = rusqlite::Connection::open(dir.0.join("catalog/catalog.sqlite")).unwrap();
+        let payload: Vec<u8> = db
+            .query_row("SELECT payload FROM event WHERE seq=1", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            payload.ends_with(
+                &[
+                    &3u32.to_le_bytes()[..],
+                    &7i128.to_le_bytes(),
+                    &(-3i32).to_le_bytes()
+                ]
+                .concat()
+            )
+        );
+    }
+    #[test]
+    fn staged_metadata_and_rights() {
+        let (_dir, mut b) = setup();
+        let writer = Call { grant: 8, ..call() };
+        b.grant(writer, permit(&[Right::WriteNew])).unwrap();
+        let reader = Call { grant: 9, ..call() };
+        b.grant(reader, permit(&[Right::Read])).unwrap();
+        let kind = RevisionType::Report;
+        let data = b"record";
+        let i = command(ObjectType::BLOB.id_of(data));
+        assert_eq!(b.commit_intent(call(), &i), Err(Error::Unstaged));
+        assert_eq!(
+            b.stage_intent(reader, data, kind, "fixture"),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            b.stage_intent(writer, data, kind, "  "),
+            Err(Error::InvalidLicense)
+        );
+        assert_eq!(
+            b.stage_intent(writer, data, RevisionType::Architecture, "fixture"),
+            Err(Error::Conflict)
+        );
+        for _ in 0..2 {
+            assert_eq!(b.stage_intent(writer, data, kind, "fixture"), Ok(i.object));
+        }
+        assert_eq!(
+            b.stage_intent(writer, data, kind, "other"),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            b.stage_intent(writer, data, RevisionType::Config, "fixture"),
+            Err(Error::Conflict)
+        );
+        assert_eq!(b.commit_intent(reader, &i), Err(Error::NotFound));
+        assert_eq!(b.commit_intent(writer, &i), Ok(expected(i, 1)));
+        assert_eq!(
+            b.receipt_of(reader, i.project, i.request),
+            Ok(Some(expected(i, 1)))
+        );
+        assert_eq!(b.commit_intent(writer, &i), Err(Error::NotFound));
+        b.revoke(writer.grant).unwrap();
+        assert_eq!(b.commit_intent(writer, &i), Err(Error::NotFound));
+    }
+    #[test]
+    fn scope_before_lookup_or_resync() {
+        let (_dir, mut b) = setup();
+        let i = command(stage(&mut b, b"record"));
+        b.commit_intent(call(), &i).unwrap();
+        for (c, project) in [
+            (call(), ProjectId::from_raw(1)),
+            (Call { grant: 8, ..call() }, i.project),
+        ] {
+            let mut q = query(0);
+            q.cursor.project = project.raw();
+            q.viewport = 99;
+            assert_eq!(b.receipt_of(c, project, i.request), Err(Error::NotFound));
+            assert_eq!(b.events(c, project, 99, 0, 1), Err(Error::NotFound));
+            assert_eq!(b.view(c, q), Err(Error::NotFound));
+            assert_eq!(
+                b.commit_intent(c, &Intent { project, ..i }),
+                Err(Error::NotFound)
+            );
+        }
+    }
+    #[test]
+    fn delivery_order_is_independent_of_revision() {
+        let (_dir, mut b) = setup();
+        let c = call();
+        let i = command(stage(&mut b, b"abc"));
+        let req = RequestId::from_raw(1);
+        accept(&mut b, 1, req).unwrap();
+        assert_eq!(
+            b.commit_intent(c, &Intent { request: req, ..i }),
+            Err(Error::Conflict)
+        );
+        assert_eq!(b.commit_intent(c, &i), Ok(expected(i, 1)));
+        assert_eq!(accept(&mut b, 2, i.request), Err(Error::Conflict));
+        assert_eq!(b.cell(c, 2), Ok(Cell::default()));
+        accept(&mut b, 3, RequestId::from_raw(3)).unwrap();
+        let mut after = 0;
+        for (n, kind) in [(1, "decision"), (2, "revision"), (3, "decision")] {
+            let page = b.events(c, i.project, 3, after, 1).unwrap();
+            assert_eq!(
+                b.recorded::<Events>(b.position().unwrap().sequence),
+                Ok(Ok(page.clone()))
+            );
+            let Events::Page { watermark, items } = page else {
+                panic!()
+            };
+            assert_eq!((watermark, items.len()), (n, 1));
+            assert_eq!((items[0].seq, items[0].origin_seq), (n, n));
+            assert_eq!(
+                (items[0].origin.as_str(), items[0].kind.as_str()),
+                ("local", kind)
+            );
+            after = watermark;
+        }
+        for (after, max) in [(3, 2), (0, 0)] {
+            assert_eq!(
+                b.events(c, i.project, 3, after, max),
+                Ok(Events::Page {
+                    watermark: after,
+                    items: vec![]
+                })
+            );
+        }
+        assert_eq!(
+            b.events(c, i.project, 4, 1, 2),
+            Ok(Events::Resync { incarnation: 3 })
+        );
+    }
+    #[test]
+    fn bounded_snapshot_and_resume() {
+        let (_dir, mut b) = setup();
+        let c = call();
+        for n in 1..=5 {
+            accept(&mut b, n, RequestId::from_raw(n.into())).unwrap();
+        }
+        let ids: Vec<_> = b
+            .list(c)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|o| *o.as_bytes())
+            .collect();
+        let q = query(5);
+        assert_eq!(
+            b.view(c, PageRequest { viewport: 1, ..q }),
+            Err(Error::UnknownViewport)
+        );
+        for page in 0..3 {
+            let req = PageRequest { page, ..q };
+            let answer = b.view(c, req).unwrap();
+            assert_eq!(
+                b.recorded::<View>(b.position().unwrap().sequence),
+                Ok(Ok(answer.clone()))
+            );
+            let View::Page(p) = answer else { panic!() };
+            assert_eq!(p.request, req);
+            assert_eq!(p.watermark, 5);
+            assert_eq!(p.next, (page < 2).then_some(page + 1));
+            assert_eq!(p.objects, ids.chunks(2).nth(page as usize).unwrap());
+        }
+        // Frame header, field 30 and length, versioned page with next, one digest.
+        let narrow = PageRequest {
+            max_bytes: 20 + 2 + 2 + 282 + 40,
+            ..q
+        };
+        let View::Page(p) = b.view(c, narrow).unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.objects, ids[..1]);
+        assert_eq!(p.next, Some(1));
+        assert_eq!(
+            b.view(
+                c,
+                PageRequest {
+                    max_bytes: narrow.max_bytes - 1,
+                    ..q
+                }
+            ),
+            Err(Error::PageTooSmall)
+        );
+        assert_eq!(
+            b.view(c, PageRequest { max_items: 0, ..q }),
+            Err(Error::PageTooSmall)
+        );
+        let View::Page(p) = b
+            .view(
+                c,
+                PageRequest {
+                    page: u64::MAX,
+                    ..q
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(p.objects.is_empty() && p.next.is_none());
+        let mut wrong = q;
+        wrong.cursor.incarnation = 2;
+        for stale in [
+            wrong,
+            PageRequest {
+                page: 1,
+                ..query(4)
+            },
+        ] {
+            let View::Resync(r) = b.view(c, stale).unwrap() else {
+                panic!()
+            };
+            assert_eq!(r.resume, q.cursor);
+            assert_eq!(r.snapshot.objects, ids[..2]);
+            assert_eq!(r.snapshot.request, q);
+            assert_eq!(r.snapshot.next, Some(1));
+        }
+    }
+    #[test]
+    fn legacy_stage_advances_the_cursor_once() {
+        let d = first_version();
+        let mut b = d.open();
+        let c = call();
+        let View::Page(before) = b.view(c, query(0)).unwrap() else {
+            panic!()
+        };
+        assert!(before.objects.is_empty());
+        stage(&mut b, &[43]);
+        drop(b);
+        let mut b = d.open();
+        let View::Resync(r) = b.view(c, query(0)).unwrap() else {
+            panic!("first staging exposed an old cell without moving the cursor")
+        };
+        assert_eq!(r.resume, query(1).cursor);
+        assert_eq!(
+            r.snapshot.objects,
+            [*ObjectType::BLOB.id_of(&[42]).as_bytes()]
+        );
+        stage(&mut b, &[43]);
+        stage(&mut b, b"other");
+        assert_eq!(b.view(c, query(1)), Ok(View::Page(r.snapshot)));
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        let binding = db
+            .query_row("SELECT binding FROM decision WHERE seq=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            b.events(c, d.scope().project, 3, 0, 10),
+            Ok(Events::Page {
+                watermark: 1,
+                items: vec![EventRow {
+                    seq: 1,
+                    origin: "local".into(),
+                    origin_seq: 1,
+                    kind: "decision".into(),
+                    payload: binding,
+                }],
+            })
+        );
+    }
+
+    const ACTIONS: [Action; 4] = [
+        Action::Reject,
+        Action::Modify,
+        Action::Cancel,
+        Action::Accept,
+    ];
+
+    #[test]
+    fn legacy_request_stays_taken_even_without_an_event() {
+        for accept_first in [false, true] {
+            let d = first_version();
+            let mut b = d.open();
+            let c = call();
+            let prior = b.cell(c, 1).unwrap();
+            let review = b.review(c, &proposal(2, prior, 43)).unwrap();
+            let request = RequestId::from_raw(1);
+            for action in ACTIONS {
+                assert_eq!(b.decide(c, request, &review, action), Err(Error::Conflict));
+            }
+            if accept_first {
+                // A new acceptance publishes the listing. The old request still
+                // has no event, even though the project now exists.
+                b.decide(c, RequestId::from_raw(2), &review, Action::Accept)
+                    .unwrap();
+            }
+            let i = Intent {
+                request,
+                ..command(stage(&mut b, b"new"))
+            };
+            if accept_first {
+                let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM event WHERE request=?",
+                        [request.raw().to_le_bytes()],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    0
+                );
+            }
+            let before = b.events(c, i.project, 3, 0, 10).unwrap();
+            assert_eq!(b.commit_intent(c, &i), Err(Error::Conflict));
+            assert_eq!(b.receipt_of(c, i.project, request), Ok(None));
+            assert_eq!(b.events(c, i.project, 3, 0, 10), Ok(before));
+            let fresh = command(i.object);
+            assert_eq!(b.commit_intent(c, &fresh), Ok(expected(fresh, 1)));
+        }
+    }
+
+    #[test]
+    fn request_collision_after_commit_leaves_the_proposal_pending() {
+        for action in ACTIONS {
+            let (_d, mut b) = setup();
+            let c = call();
+            let i = command(stage(&mut b, b"new"));
+            let review = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+            let bytes = b.commit_intent(c, &i).unwrap();
+            assert_eq!(
+                b.decide(c, i.request, &review, action),
+                Err(Error::Conflict),
+                "{action:?}"
+            );
+            assert_eq!(b.cell(c, 1), Ok(Cell::default()));
+            assert_eq!(b.commit_intent(c, &i), Ok(bytes));
+            b.decide(c, RequestId::from_raw(2), &review, action)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn request_collision_after_decision_leaves_the_head_unchanged() {
+        for action in ACTIONS {
+            let (_d, mut b) = setup();
+            let c = call();
+            let i = command(stage(&mut b, b"new"));
+            let review = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+            let first = b.decide(c, i.request, &review, action).unwrap();
+            for other in ACTIONS {
+                if other != action {
+                    assert_eq!(b.decide(c, i.request, &review, other), Err(Error::Conflict));
+                }
+            }
+            assert_eq!(b.commit_intent(c, &i), Err(Error::Conflict), "{action:?}");
+            assert_eq!(b.receipt_of(c, i.project, i.request), Ok(None));
+            assert_eq!(b.decide(c, i.request, &review, action), Ok(first));
+            let fresh = Intent {
+                request: RequestId::from_raw(2),
+                ..i
+            };
+            assert_eq!(b.commit_intent(c, &fresh), Ok(expected(fresh, 1)));
+        }
+    }
+
+    #[test]
+    fn legacy_reads_keep_the_verified_prefix() {
+        let d = first_version();
+        let before = first_entries(&d);
+        let b = d.open();
+        let tip = before.0.last().unwrap();
+        assert_eq!(b.position().unwrap().digest, tip.3);
+        let View::Page(p) = b.view(call(), query(0)).unwrap() else {
+            panic!()
+        };
+        assert!(p.objects.is_empty());
+        assert_eq!(
+            b.events(call(), d.scope().project, 3, 0, 1),
+            Ok(Events::Page {
+                watermark: 0,
+                items: vec![]
+            })
+        );
+        assert_eq!(first_entries(&d), before);
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM project", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_missing_project_is_not_a_legacy_catalog() {
+        let (dir, b) = setup();
+        drop(b);
+        let db = rusqlite::Connection::open(dir.0.join("catalog/catalog.sqlite")).unwrap();
+        db.execute("DELETE FROM project", []).unwrap();
+        drop(db);
+        assert_eq!(dir.connect(false).err(), Some(Error::MissingProject));
+    }
+    #[test]
+    fn unverified_staged_bytes_cannot_commit() {
+        let (dir, mut b) = setup();
+        let i = command(stage(&mut b, b"abc"));
+        let id = i.object.to_hex();
+        let folder = dir.0.join("catalog/domains/1/b3-v1/objects");
+        fs::write(folder.join(&id[..2]).join(&id), b"xyz").unwrap();
+        assert_eq!(b.commit_intent(call(), &i), Err(Error::Unstaged));
+        let db = rusqlite::Connection::open(dir.0.join("catalog/catalog.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM receipt", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn snapshot_frame_budget_preserves_page_stride() {
+        let (_d, mut b) = setup();
+        let c = call();
+        for n in 1..=3 {
+            accept(&mut b, n, RequestId::from_raw(n.into())).unwrap();
+        }
+        let mut q = query(0);
+        q.max_bytes = 24 + 116 + 282 + 40;
+        let View::Resync(r) = b.view(c, q).unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.snapshot.objects.len(), 1);
+        let next = PageRequest {
+            page: r.snapshot.next.unwrap(),
+            ..r.snapshot.request
+        };
+        let View::Page(p) = b.view(c, next).unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.objects[0], *b.list(c).unwrap().entries[1].as_bytes());
+        q.max_bytes -= 1;
+        assert_eq!(b.view(c, q), Err(Error::PageTooSmall));
+    }
+
+    #[test]
+    fn absolute_page_limit_and_empty_tail() {
+        let mut dir = Dir::new();
+        dir.2 = 1 << 28;
+        let (_d, mut b) = setup_at(dir);
+        let c = call();
+        let mut p = proposal(1, Cell::default(), 0);
+        p.cells = (0..=mf_wire::MAX_OBJECTS as u64)
+            .map(|n| (n, (Cell::default(), n.to_le_bytes().to_vec())))
+            .collect();
+        let r = b.review(c, &p).unwrap();
+        b.decide(c, RequestId::from_raw(1), &r, Action::Accept)
+            .unwrap();
+        let req = PageRequest {
+            max_items: u64::MAX,
+            max_bytes: u64::MAX,
+            ..query(1)
+        };
+        let View::Page(page) = b.view(c, req).unwrap() else {
+            panic!()
+        };
+        assert_eq!(page.objects.len(), mf_wire::MAX_OBJECTS);
+        assert_eq!(page.next, Some(1));
+        let View::Page(tail) = b.view(c, PageRequest { page: 1, ..req }).unwrap() else {
+            panic!()
+        };
+        assert_eq!((tail.objects.len(), tail.next), (1, None));
+        let View::Page(empty) = b.view(c, PageRequest { page: 2, ..req }).unwrap() else {
+            panic!()
+        };
+        assert_eq!((empty.objects.len(), empty.next), (0, None));
+    }
+
+    #[test]
+    fn interrupted_creation_requires_the_same_domain_and_project() {
+        for wrong_domain in [false, true] {
+            let d = Dir::new();
+            drop(d.open());
+            let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+            db.execute_batch("DELETE FROM chain; DELETE FROM writer_scope;")
+                .unwrap();
+            fs::remove_file(control_file(&d)).unwrap();
+            let mut other = d.scope();
+            if wrong_domain {
+                other.domain = DomainId::from_raw(2)
+            } else {
+                other.project = ProjectId::from_raw(3)
+            }
+            let error = d
+                .connect_as(true, other, d.local())
+                .err()
+                .expect("refuse a different project");
+            assert_eq!(error, Error::ProjectMismatch);
+            assert!(error.to_string().contains("different project"), "{error}");
+            for (table, expected) in [
+                ("domain", 1),
+                ("project", 1),
+                ("writer_scope", 0),
+                ("chain", 0),
+            ] {
+                let n: i64 = db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(n, expected);
+            }
+            assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+            d.connect(true).unwrap();
+        }
+    }
+}

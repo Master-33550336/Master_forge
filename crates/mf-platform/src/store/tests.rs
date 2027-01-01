@@ -16,6 +16,7 @@ macro_rules! require_local_store {
 }
 mod crash;
 pub(super) mod growth;
+mod intents;
 pub(super) mod room;
 use super::*;
 use std::fs;
@@ -145,6 +146,10 @@ fn killed_file() {
                 .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
                 .unwrap();
             panic!("commit missed cut");
+        }
+        if matches!(action.as_str(), "stage intent" | "intent") {
+            intents::child(&root, &action);
+            panic!("intent missed cut");
         }
         if action == "grant" {
             room::child(&root);
