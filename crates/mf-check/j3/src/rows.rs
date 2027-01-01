@@ -289,7 +289,8 @@ impl Whole {
                         && (t.dims.iter().rev().zip(table.iter().rev()))
                             .all(|(a, n)| *a == int(1) || a == n);
                     let sliced = broadcast && t.dims.len() == 2 && t.dims[0] != int(1);
-                    let indivisible = if sliced {
+                    // A tensor without values fits, however wide it is.
+                    let indivisible = if sliced && t.size() > 0 {
                         elements(&t.dims[1..])
                     } else {
                         t.size()

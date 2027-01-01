@@ -5,7 +5,7 @@ use forge_decision_j3::{
     rows::{CutError, Kind, Whole},
     wire::LIMIT,
 };
-use std::ops::Range;
+use std::{ops::Range, slice::from_ref};
 
 fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
     [&[tag][..], &(body.len() as u64).to_be_bytes(), body].concat()
@@ -481,10 +481,28 @@ fn only_ordered_whole_rows_that_fit_are_a_cut() {
         assert_eq!(whole.evaluate(cuts), Err(CutError::Coverage), "{cuts:?}");
     }
     assert_eq!(whole.evaluate(&[0..5, 5..8]), Err(CutError::Size));
-    assert_eq!(whole.evaluate(&[0..8]), Err(CutError::Size));
+    assert_eq!(whole.evaluate(from_ref(&(0..8))), Err(CutError::Size));
     let a = whole.evaluate(&[0..4, 4..8]).unwrap();
     assert_eq!(a.outcomes[0].status, "Pass");
     assert_eq!(whole.evaluate(&[0..1, 1..4, 4..8]), Ok(a));
+}
+
+#[test]
+fn an_output_without_rows_has_no_size() {
+    let wide = 1 << 63;
+    let none = floats(&[0, wide], &[]);
+    let record = |k: &[(&'static str, Vec<u8>)]| {
+        let allow = [("allow", none.clone())];
+        map(&[&allow[..], k, &[("ref_logits", none.clone())]].concat())
+    };
+    for (kind, shape, rec) in [
+        (kind(&["argmax"]), &[0][..], record(&[])),
+        (kind(&["topk"]), &[0, wide], record(&[("k", int(wide))])),
+    ] {
+        let (d, y) = (declaration("int32", shape, None), ids(shape, &[]));
+        let seen = same(kind, &d, &[&rec], &y, &y);
+        assert_eq!(seen[0].reason, "NoObservations");
+    }
 }
 
 /// 21 rows over 50,257 words. The second program reads every row itself.
@@ -590,7 +608,7 @@ fn an_output_above_the_limit_is_decided_from_all_rows() {
             assert_eq!((o.status, o.reason.as_str()), want, "{cuts:?}");
             assert_eq!((&e.shared, &e.own), (&shared, &own));
         }
-        assert_eq!(whole.evaluate(&[0..21]), Err(CutError::Size));
+        assert_eq!(whole.evaluate(from_ref(&(0..21))), Err(CutError::Size));
     }
 }
 

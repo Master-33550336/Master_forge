@@ -9,4 +9,5 @@ pub use forge_decision::*;
 pub mod boolean;
 /// Replaces the fold of J1. Keys, requests and receipts stay the types of J1.
 pub mod gate;
+pub mod seal;
 pub mod snapshot;

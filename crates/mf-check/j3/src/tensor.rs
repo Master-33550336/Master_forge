@@ -79,7 +79,8 @@ impl Tensor {
 
     /// Whole units `from..to` along the first axis.
     pub fn slice(&self, from: usize, to: usize) -> V {
-        let unit = elements(&self.dims[1..]) * width(&self.dtype);
+        // A tensor without rows may declare a row of any width.
+        let unit = elements(&self.dims[1..]).saturating_mul(width(&self.dtype));
         let mut dims = self.dims.clone();
         dims[0] = int(to - from);
         self.with(&dims, &self.data[from * unit..to * unit])

@@ -371,6 +371,7 @@ pub fn consume<'a>(receipts: &'a [NumericReceipt], required: &Requirements) -> D
 
 mod api;
 mod binding;
+mod builds;
 mod evaluate;
 mod position;
 mod revision;
@@ -470,6 +471,16 @@ pub fn check_rows(
     let (key, context) = binding::key(policy, work, run);
     let rows = V::List(rows);
     let V::List(all) = &rows else { unreachable!() };
+    let invalid = |_| {
+        refusal(
+            12,
+            "The group could not be sealed. Check its typed evidence and output names.",
+        )
+    };
+    // J1 hashes the group again for every output. Later builds do it once.
+    let group = (revision > Revision::J1 && !all.is_empty())
+        .then(|| j2::seal::Group::new(&context, &rows).map_err(invalid))
+        .transpose()?;
     let mut next = all.iter();
     let mut required = Requirements {
         revision,
@@ -543,13 +554,11 @@ pub fn check_rows(
             }
             Output::Continuous(spec) => {
                 let slots = binding::slots(spec, e);
-                let invalid = |_| {
-                    refusal(
-                        12,
-                        "The group could not be sealed. Check its typed evidence and output names.",
-                    )
-                };
-                let committed = c::seal(&context, &rows, name, &slots).map_err(invalid)?;
+                let committed = match &group {
+                    Some(g) => g.seal(name, &slots),
+                    None => c::seal(&context, &rows, name, &slots),
+                }
+                .map_err(invalid)?;
                 required.outputs.push((name.into(), "continuous".into()));
                 for check in &spec.checks {
                     required.items.push(gate::Request {
@@ -568,10 +577,8 @@ pub fn check_rows(
                     evidence: e,
                     work,
                 };
-                let (locals, dispositions, warning, positions) = cmp.locals(
-                    next.next().expect("one row per continuous output"),
-                    &committed.0,
-                );
+                let row = next.next().expect("one row per continuous output");
+                let (locals, dispositions, warning, positions) = cmp.locals(row, &committed.0);
                 let message = warning.then(|| {
                     format!(
                         "{name} replay matches but the bound was exceeded. \
@@ -586,7 +593,11 @@ pub fn check_rows(
                     evidence: &slots,
                     key: key.clone(),
                 };
-                receipts.extend(obs.emit(locals).map_err(invalid)?.into_iter().map(|r| {
+                let emitted = match &group {
+                    Some(g) => g.emit(row, name, &slots, key.clone(), locals),
+                    None => obs.emit(locals),
+                };
+                receipts.extend(emitted.map_err(invalid)?.into_iter().map(|r| {
                     let warning = if r.check == gate::CR[0] {
                         message.clone()
                     } else {

@@ -17,14 +17,15 @@ pub enum Revision {
 impl Revision {
     const ALL: [Self; 3] = [Self::J1, Self::J2, Self::J3];
 
-    /// Identity of this build, from the pinned files of its library and of
-    /// every library below it. Equal answers never make two builds the same.
+    /// Identity of this build: its library, every library below it and the
+    /// front of this checker. Equal answers never make two builds the same.
     pub fn digest(self) -> &'static str {
-        match self {
-            Self::J1 => "58164bd5c754eeaf8057a8884f49828206b07a05c824f1763ee2447e46630a05",
-            Self::J2 => "e64437c75ca7d9be65aa74a4840e685c386d318be8344524c4911e8c86fb8d98",
-            Self::J3 => "01b7084c6d01e82d5205a8f3b10ac19306f513fdad6e3dbfec5d97909bad4499",
-        }
+        builds::BUILDS[self as usize]
+    }
+
+    /// Identity of the judge library alone, with every library below it.
+    pub fn library(self) -> &'static str {
+        builds::LIBRARIES[self as usize]
     }
 
     /// The text for [`Run::evaluator`] of a group that this build decides.

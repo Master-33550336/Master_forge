@@ -3,11 +3,15 @@
 //! Only `bool@1` can pass a `boolean` output, and it counts for no other kind.
 //! Selection, conflicts, precedence and reasons are those of J1. The kind comes
 //! from the declared outputs of the design, never from a policy.
+//!
+//! Requests of one group compare the same commitments in the same delivery.
+//! That comparison is done once. The order of members, the errors that all
+//! share and the disputed evidence of each output are the same as before.
 use crate::{C, S};
 pub use forge_decision::gate::{
     Binding, CR, DEPS, Decision, Key, Receipt, Request, Snapshot, Vote, label,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MISS: &str = "MissingRequiredEvidence";
 const TORN: &str = "ConflictingReceipts";
@@ -54,57 +58,94 @@ fn valid(b: &Binding) -> bool {
             .all(|s| s.len() == 64 && s.as_bytes().iter().all(u8::is_ascii_hexdigit))
 }
 fn selected(r: &Receipt, q: &Request) -> bool {
-    r.current != Some(false) && r.key == q.key && r.o == q.o
+    r.current != Some(false) && r.o == q.o && r.key == q.key
 }
-fn continuous<'a>(q: &Request, qs: &[Request], rs: &[&'a Receipt]) -> Result<bool, Decision<'a>> {
-    let Some((root, slots)) = q.committed.as_ref().filter(|b| valid(b)) else {
-        return Err(bare(MISS));
-    };
-    if !q.group.contains(&q.o) {
-        return Err(bare(MISS));
+/// What every request of one key, group and root would find alike in the same
+/// delivery: the coverage of its members and the bindings of their receipts.
+/// The disputed evidence of one output is not shared and never stored here.
+struct Shared<'a> {
+    of: &'a Request,
+    root: &'a str,
+    fault: Option<&'static str>,
+}
+impl<'a> Shared<'a> {
+    fn new(of: &'a Request, root: &'a str, qs: &[Request], rs: &[&Receipt]) -> Self {
+        let fault = Self::fault(of, root, qs, rs).err();
+        Self { of, root, fault }
     }
-    for o in &q.group {
-        let mut coverage = false;
-        for other in qs.iter().filter(|t| t.o == *o && t.key == q.key) {
-            coverage = true;
-            let Some(b) = other.committed.as_ref().filter(|b| valid(b)) else {
-                return Err(bare(MISS));
-            };
-            if q.group != other.group || b.0 != *root {
-                return Err(bare(TORN));
+    fn fault(
+        of: &Request,
+        root: &str,
+        qs: &[Request],
+        rs: &[&Receipt],
+    ) -> Result<(), &'static str> {
+        let mut asked = BTreeMap::<&str, Vec<&Request>>::new();
+        for t in qs.iter().filter(|t| t.key == of.key) {
+            asked.entry(&t.o).or_default().push(t);
+        }
+        // The first defect in member order decides, as it did for each
+        // request alone.
+        for o in &of.group {
+            for other in asked.get(o.as_str()).ok_or(MISS)? {
+                let b = other.committed.as_ref().filter(|b| valid(b)).ok_or(MISS)?;
+                if of.group != other.group || b.0 != *root {
+                    return Err(TORN);
+                }
             }
         }
-        if !coverage {
-            return Err(bare(MISS));
+        let members: BTreeSet<_> = of.group.iter().collect();
+        for r in rs {
+            if r.current == Some(false) || !members.contains(&r.o) || r.key != of.key {
+                continue;
+            }
+            let b = r.binding.as_ref().filter(|b| valid(b)).ok_or(MISS)?;
+            if b.0 != *root {
+                return Err(TORN);
+            }
         }
+        Ok(())
     }
-    let mut disputed = false;
-    for r in rs
-        .iter()
-        .filter(|r| r.current != Some(false) && r.key == q.key && q.group.contains(&r.o))
-    {
-        let Some(b) = r.binding.as_ref().filter(|b| valid(b)) else {
-            return Err(bare(MISS));
-        };
-        if b.0 != *root {
-            return Err(bare(TORN));
-        }
-        if r.o == q.o
-            && let Some(i) = CR.iter().position(|&p| p == q.check)
-        {
-            disputed |= DEPS[i].iter().any(|&j| slots[j] != b.1[j]);
-        }
-    }
-    Ok(disputed)
 }
-fn decide<'a>(q: &Request, qs: &[Request], rs: &[&'a Receipt], cont: bool) -> Decision<'a> {
+fn continuous<'a>(
+    q: &'a Request,
+    qs: &[Request],
+    rs: &[&Receipt],
+    same: &[&Receipt],
+    known: &mut Vec<Shared<'a>>,
+) -> Result<bool, &'static str> {
+    let (root, slots) = q.committed.as_ref().filter(|b| valid(b)).ok_or(MISS)?;
+    if !q.group.contains(&q.o) {
+        return Err(MISS);
+    }
+    let found = known
+        .iter()
+        .position(|s| s.root == root && s.of.group == q.group && s.of.key == q.key);
+    let at = found.unwrap_or_else(|| {
+        known.push(Shared::new(q, root, qs, rs));
+        known.len() - 1
+    });
+    if let Some(why) = known[at].fault {
+        return Err(why);
+    }
+    let Some(i) = CR.iter().position(|&p| p == q.check) else {
+        return Ok(false);
+    };
+    Ok((same.iter().filter_map(|r| r.binding.as_ref()))
+        .any(|b| DEPS[i].iter().any(|&j| slots[j] != b.1[j])))
+}
+fn decide<'a, 'q>(
+    q: &'q Request,
+    qs: &[Request],
+    rs: &[&'a Receipt],
+    known: Option<&mut Vec<Shared<'q>>>,
+) -> Decision<'a> {
     let same: Vec<_> = rs.iter().copied().filter(|r| selected(r, q)).collect();
     let mut disputed = BTreeSet::new();
     let mut slot = false;
-    if cont {
-        slot = match continuous(q, qs, rs) {
+    if let Some(known) = known {
+        slot = match continuous(q, qs, rs, &same, known) {
             Ok(v) => v,
-            Err(e) => return e,
+            Err(why) => return bare(why),
         };
     } else {
         let mut root = None;
@@ -203,15 +244,13 @@ pub fn consume<'a>(
     if invalid {
         return ("Unknown", vec![bare("no calibrated policy for scope")]);
     }
+    // For this delivery only. Nothing is kept for another one.
+    let mut known = vec![];
     let results: Vec<_> = qs
         .iter()
         .map(|q| {
-            decide(
-                q,
-                qs,
-                rs,
-                outputs.iter().any(|(o, k)| o == &q.o && k == "continuous"),
-            )
+            let continuous = outputs.iter().any(|(o, k)| o == &q.o && k == "continuous");
+            decide(q, qs, rs, continuous.then_some(&mut known))
         })
         .collect();
     (fold(results.iter().map(|d| d.vote.0)), results)
