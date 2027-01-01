@@ -72,6 +72,26 @@ pub enum AxisOrigin {
     Known(Vec<(usize, usize)>),
     Unknown,
 }
+
+// Keep a region and its producer ledger paired when slicing ports or
+// visiting siblings. Standalone boundary checks have no ledger.
+struct Child<'a> {
+    boundary: &'a Boundary,
+    sources: Option<&'a Producers>,
+}
+
+impl<'a> Child<'a> {
+    fn boundaries(children: &'a [Boundary]) -> Vec<Self> {
+        children
+            .iter()
+            .map(|boundary| Self {
+                boundary,
+                sources: None,
+            })
+            .collect()
+    }
+}
+
 impl Control {
     pub fn check_writing(
         &self,
@@ -119,7 +139,20 @@ impl Control {
         children: &[Boundary],
         literal: Option<i128>,
     ) -> Result<Checks> {
-        let checks = self.check_ports(args, results, children, literal, None)?;
+        self.check_in(args, results, children, literal, None)
+    }
+    /// Check a standalone visit with the caller's length declarations.
+    pub fn check_in(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[Boundary],
+        literal: Option<i128>,
+        caller: Option<&Scope>,
+    ) -> Result<Checks> {
+        let checks =
+            self.check_ports(args, results, &Child::boundaries(children), literal, caller)?;
+        checks.check_index()?;
         checks.constants.check()?;
         checks.constants.tokens()?;
         Ok(checks)
@@ -134,13 +167,55 @@ impl Control {
         literal: Option<i128>,
         caller: &Scope,
     ) -> Result<Checks> {
-        self.check_ports(args, results, children, literal, Some(caller))
+        self.check_ports(
+            args,
+            results,
+            &Child::boundaries(children),
+            literal,
+            Some(caller),
+        )
+    }
+    /// Use a checked region, including guards on private and unused rows.
+    /// A boundary alone describes the ports but not their computations.
+    pub fn check_row_with_sources(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[&RowSources<'_>],
+        literal: Option<i128>,
+        caller: &Scope,
+    ) -> Result<Checks> {
+        let checked = children
+            .iter()
+            .map(|rows| {
+                rows.finish()?;
+                Ok((rows.boundary.ok_or(UNBOUND)?, &rows.producers))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.check_regions(args, results, &checked, literal, caller)
+    }
+    pub(crate) fn check_regions(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[(&Boundary, &Producers)],
+        literal: Option<i128>,
+        caller: &Scope,
+    ) -> Result<Checks> {
+        let regions = children
+            .iter()
+            .map(|&(boundary, sources)| Child {
+                boundary,
+                sources: Some(sources),
+            })
+            .collect::<Vec<_>>();
+        self.check_ports(args, results, &regions, literal, Some(caller))
     }
     fn check_ports(
         &self,
         args: &[Type],
         results: &[Type],
-        children: &[Boundary],
+        children: &[Child<'_>],
         literal: Option<i128>,
         caller: Option<&Scope>,
     ) -> Result<Checks> {
@@ -151,9 +226,8 @@ impl Control {
         let mut out = Checks::default();
         match (self, children) {
             (Call, [child]) => {
-                let check = child.bind_ports(args, results)?;
                 out.call = true;
-                out.children.push(check);
+                out.admit_child(child, args, results, caller)?;
             }
             (Cond | Switch, branches)
                 if !branches.is_empty() && (*self == Switch || branches.len() == 2) =>
@@ -180,8 +254,7 @@ impl Control {
                     return Err(SHAPE);
                 }
                 for child in branches {
-                    let checks = child.bind_ports(rest, results)?;
-                    out.children.push(checks);
+                    out.admit_child(child, rest, results, None)?;
                 }
                 out.stops = *self == Switch;
             }
@@ -209,7 +282,8 @@ impl Control {
                     .filter(|x| !matches!(x, Type::State(_) | Type::Key(..) | Type::Token(_)))
                     .cloned()
                     .collect::<Vec<_>>();
-                if matches!(test.yields.as_slice(),[Type::Tensor(p,_)] if p.unit.is_some()) {
+                if matches!(test.boundary.yields.as_slice(),[Type::Tensor(p,_)] if p.unit.is_some())
+                {
                     return Err(UNIT);
                 }
                 let boolean = Type::Tensor(
@@ -220,8 +294,8 @@ impl Control {
                     },
                     vec![],
                 );
-                out.children.push(test.bind_ports(&ordinary, &[boolean])?);
-                out.children.push(body.bind_ports(args, results)?);
+                out.admit_child(test, &ordinary, &[boolean], None)?;
+                out.admit_child(body, args, results, None)?;
                 out.stops = true;
             }
             _ => return Err(COUNT),
@@ -235,13 +309,22 @@ impl Control {
         for child in &out.children {
             child.sources()?;
             out.required.extend_from_slice(&child.required);
+            if *self != Call
+                && let Some(e) = &child.export_error
+            {
+                return Err(e.clone());
+            }
         }
-        if let Some(scope) = caller {
-            scope.check_sources(args, results, &[], &out)?;
+        // Preserve the order of port and source errors before checking
+        // ranges. The child bindings already include their own aliases.
+        for (i, child) in children.iter().enumerate() {
+            if let Some(sources) = child.sources {
+                out.child_sources(i, sources)?;
+            }
         }
-        if *self == Switch && literal.is_some_and(|i| i < 0 || i >= children.len() as i128) {
-            return Err(Refusal::new("SwitchIndexOutside", "index"));
-        }
+        // A row checks source availability before its constant index.
+        out.invalid_index =
+            *self == Switch && literal.is_some_and(|i| i < 0 || i >= children.len() as i128);
         Ok(out)
     }
 }
@@ -282,11 +365,47 @@ impl Constants {
     }
 }
 impl Checks {
+    pub(super) fn check_index(&self) -> Result<()> {
+        if self.invalid_index {
+            return Err(Refusal::new("SwitchIndexOutside", "index"));
+        }
+        Ok(())
+    }
+
+    fn admit_child(
+        &mut self,
+        child: &Child<'_>,
+        args: &[Type],
+        results: &[Type],
+        caller: Option<&Scope>,
+    ) -> Result<()> {
+        let check = child
+            .boundary
+            .bind_child(args, results, caller, child.sources)?;
+        if self.call {
+            self.fresh.clone_from(&check.fresh);
+            self.local.clone_from(&check.local);
+            for &k in &check.local {
+                if let Length::Fresh(range) = &child.boundary.scope.lengths[index(k)?] {
+                    for end in range.ends() {
+                        for v in end.variables()? {
+                            if check.local.contains(&v) {
+                                self.precedes.push((v, k));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.children.push(check);
+        Ok(())
+    }
+
     fn rounds(
         &mut self,
         args: &[Type],
         results: &[Type],
-        body: &Boundary,
+        body: &Child<'_>,
         carries: u64,
         sequences: u64,
         axis: u8,
@@ -317,8 +436,6 @@ impl Checks {
             same(x, y, self)?;
         }
         self.constants.record(&args[end..]);
-        let checks = body.bind_ports(&params, &yields)?;
-        self.children.push(checks);
-        Ok(())
+        self.admit_child(body, &params, &yields, None)
     }
 }

@@ -335,11 +335,12 @@ impl From<Refusal> for Stop {
 }
 mod binding;
 mod sources;
+pub(crate) use sources::Producers;
 pub use sources::RowSources;
 mod composition;
 mod dimensions;
-pub use binding::Checks;
 pub(crate) use binding::Occurrences;
+pub use binding::{Checks, VisitLengths};
 pub use composition::{Decision, Outcome, Unknown};
 
 /// A record error, as distinct from a fault at a reached row.

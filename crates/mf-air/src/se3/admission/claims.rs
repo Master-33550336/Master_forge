@@ -132,6 +132,47 @@ fn source_error(k: usize, sites: &[Source], reason: &'static str) -> Error {
     }
     .into()
 }
+fn check_sources(sig: &Signature, registered: Option<&[u8]>) -> Result<()> {
+    // Decode the stored signature only if this use needs a computation.
+    // A caller cannot register a producer by supplying its own declaration.
+    let registered_lengths = registered
+        .filter(|_| {
+            sig.lengths
+                .iter()
+                .flatten()
+                .any(|s| matches!(s, Source::Fresh(_)))
+        })
+        .map(|m| decode::signature(field(m, 4)).lengths);
+    for (k, sources) in sig.lengths.iter().enumerate() {
+        if sources.is_empty() {
+            return Err(source_error(k, sources, "unbound length"));
+        }
+        for source in sources {
+            let found = match source {
+                Source::Operand { port, path } => {
+                    matches!(sig.operands.get(*port as usize),Some(OperandRule::One(p)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
+                }
+                Source::Result { port, path } => {
+                    matches!(sig.results.get(*port as usize),Some(ResultRule::One(p)|ResultRule::Repeat(p,_)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
+                }
+                Source::Setting(i) => {
+                    sig.settings.get(*i as usize) == Some(&SettingType::Length(k as u64))
+                }
+                Source::Fresh(_) => registered_lengths
+                    .as_ref()
+                    .and_then(|lengths| lengths.get(k))
+                    .is_some_and(|sites| sites.as_slice() == std::slice::from_ref(source)),
+            };
+            if !found {
+                return Err(source_error(k, sources, "unbound length"));
+            }
+        }
+    }
+    if let Some((k, sites)) = sig.lengths.iter().enumerate().find(|(_, v)| v.len() > 1) {
+        return Err(source_error(k, sites, "multiple length sources"));
+    }
+    Ok(())
+}
 pub(super) fn definition(m: &[u8]) -> Result<Signature> {
     let rule = field(m, 6);
     let meaning_field = field(m, 13);
@@ -210,36 +251,12 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
         ports::check(p, ports::Place::Formal, &boundary)?;
     }
     numbering?;
-    for (k, sources) in sig.lengths.iter().enumerate() {
-        if sources.is_empty() {
-            return Err(source_error(k, sources, "unbound length"));
-        }
-        for source in sources {
-            let found = match source {
-                Source::Operand { port, path } => {
-                    matches!(sig.operands.get(*port as usize),Some(OperandRule::One(p)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
-                }
-                Source::Result { port, path } => {
-                    matches!(sig.results.get(*port as usize),Some(ResultRule::One(p)|ResultRule::Repeat(p,_)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
-                }
-                Source::Setting(i) => {
-                    sig.settings.get(*i as usize) == Some(&SettingType::Length(k as u64))
-                }
-                // Version 1 has no registered fresh producer (§5.5).
-                Source::Fresh(_) => false,
-            };
-            if !found {
-                return Err(source_error(k, sources, "unbound length"));
-            }
-        }
-    }
-    if let Some((k, sites)) = sig.lengths.iter().enumerate().find(|(_, v)| v.len() > 1) {
-        return Err(source_error(k, sites, "multiple length sources"));
-    }
+    let registered = meaning(&name).map(|record| record.bytes());
+    check_sources(&sig, registered)?;
     boundary.scope.validate(&[])?;
     // Only built-in rules have a registration proof. Do not run a caller's
     // expressions, even to work out how many results a rule would emit.
-    let registered = meaning(&name).ok_or_else(unsupported)?.bytes();
+    let registered = registered.ok_or_else(unsupported)?;
     rules::check(m, &sig, registered)?;
     let mut deps = vec![];
     let mut add = |kind, digest: &[u8]| {
@@ -493,13 +510,63 @@ mod mutations {
             ],
         );
         let row = sum(1, &[&zero, &zero, &tuple(&[&zero])]);
-        for producer in [builtin, row] {
+        for (producer, expected) in [
+            (
+                builtin,
+                Fresh::Builtin {
+                    computation: "count".into(),
+                    inputs: vec![0],
+                    range: Range {
+                        low: Dim::Literal(0),
+                        high: None,
+                    },
+                    guard: Guard::WithinRange,
+                    fault: Fault::ShapeMismatch,
+                    site: 0,
+                },
+            ),
+            (
+                row,
+                Fresh::Row {
+                    row: 0,
+                    result: 0,
+                    path: vec![0],
+                },
+            ),
+        ] {
             let fresh = sum(3, &[&producer]);
             // An unavailable source also precedes a duplicate-source error.
             for sites in [tuple(&[&fresh]), tuple(&[first, &fresh])] {
                 let declarations = field_changed(lengths, 0, &sites);
                 let bad = field_changed(m, 4, &field_changed(sig, 4, &declarations));
-                refusal(&bad, "ShapeMismatch", "unbound length");
+                // The bytes are structural. Phase 4 checks availability
+                // against the registered meaning, before source count.
+                Value::read("meaning", &bad).unwrap();
+                let decoded = decode::signature(field(&bad, 4));
+                assert_eq!(
+                    decoded.lengths[0].last(),
+                    Some(&Source::Fresh(expected.clone()))
+                );
+                let e = definition(&bad).unwrap_err();
+                assert_eq!((e.name, e.reason), ("ShapeMismatch", "unbound length"));
+                let detail = e.source.unwrap();
+                assert_eq!(detail.binder, Some(0));
+                assert_eq!(detail.sites, decoded.lengths[0]);
+                if decoded.lengths[0].len() == 1 {
+                    // Exercise the same comparison with a matching declaration
+                    // without installing a new operation in this profile.
+                    check_sources(&decoded, Some(&bad)).unwrap();
+                    let mut different = decoded.clone();
+                    match &mut different.lengths[0][0] {
+                        Source::Fresh(Fresh::Builtin { site, .. }) => *site = 1,
+                        Source::Fresh(Fresh::Row { row, .. }) => *row = 1,
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(
+                        check_sources(&different, Some(&bad)).unwrap_err().reason,
+                        "unbound length"
+                    );
+                }
             }
         }
     }
@@ -729,5 +796,182 @@ mod mutations {
             "DefinitionInvalid",
             "rule",
         );
+    }
+    #[test]
+    fn registered_body_source_reaches_the_row_check() {
+        let mut m = meaning("core.tensor/matmul@1").unwrap().bytes().to_vec();
+        let z = 0u64.to_le_bytes();
+        let y = Port {
+            ty: Type::Tensor(
+                Precision {
+                    element: Element::Concrete(DType::I32),
+                    unit: None,
+                    floor: None,
+                },
+                vec![Axis {
+                    dim: Dim::Length(0),
+                    role: AxisRole::None,
+                }],
+            ),
+            role: Role::Value,
+            name: None,
+        };
+        let result = sum(0, &[&boundary::Projection::default().port(&y).unwrap()]);
+        let source = sum(3, &[&sum(1, &[&z, &z, &tuple(&[&z])])]);
+        let empty = tuple(&[]);
+        let sig = tuple(&[
+            &empty,
+            &empty,
+            &tuple(&[&result]),
+            &empty,
+            &tuple(&[&tuple(&[&source])]),
+            &empty,
+            &sum(0, &[&z]),
+        ]);
+        m = field_changed(&m, 4, &sig);
+        m = field_changed(&m, 10, &unit(0));
+        m = field_changed(&m, 14, &unit(0));
+        Value::read("meaning", &m).unwrap();
+        let sig = decode::signature(&sig);
+        check_sources(&sig, Some(&m)).unwrap();
+        let range = Range {
+            low: Dim::Literal(0),
+            high: Some(Dim::Literal(4)),
+        };
+        let ys = vec![y.ty];
+        let b = Boundary {
+            scope: Scope {
+                lengths: vec![Length::Fresh(range.clone())],
+                constraints: vec![],
+            },
+            yields: ys.clone(),
+            ..Default::default()
+        };
+        let mut op = sig.clone();
+        op.lengths = vec![vec![Source::Fresh(Fresh::Builtin {
+            computation: "count".into(),
+            inputs: vec![],
+            range,
+            guard: Guard::WithinRange,
+            fault: Fault::IndexOutside,
+            site: 0,
+        })]];
+        let mut rows = b.scope.rows().unwrap();
+        rows.admit(&[], &ys, &[], &op.bind(&[], &ys, &[], &b.scope).unwrap())
+            .unwrap();
+        rows.finish().unwrap();
+        sig.bind_body_with_entry(&[], &ys, &[], &b.scope, &[], &rows)
+            .unwrap();
+        let mut summary = region::Summary::default();
+        summary.boundary = b.clone();
+        summary.producers = rows.into_producers();
+        let row = operation::Row {
+            m: &m,
+            sig: &sig,
+            settings: &[],
+            children: vec![],
+            body: Some(&summary),
+        };
+        row.counts(0, 1).unwrap();
+        let (checks, stops) = row.check(&[], &ys, &b, None).unwrap();
+        assert!(stops.any());
+        assert_eq!(checks.fresh, [(0, 0)]);
+    }
+
+    fn check_internal_range(name: &str, rank: usize, nested: bool) {
+        let m = meaning(name).unwrap().bytes();
+        let sig = decode::signature(field(m, 4));
+        let ty = |dims: Vec<Dim>| {
+            Type::Tensor(
+                Precision {
+                    element: Element::Concrete(DType::I32),
+                    unit: None,
+                    floor: None,
+                },
+                dims.into_iter()
+                    .map(|dim| Axis {
+                        dim,
+                        role: AxisRole::None,
+                    })
+                    .collect(),
+            )
+        };
+        let mut summary = region::Summary::default();
+        let b = &mut summary.boundary;
+        b.parameters.push(ty(vec![Dim::Length(0)]));
+        b.yields = b.parameters.clone();
+        b.scope.lengths = vec![
+            Length::Open(None),
+            Length::Fresh(Range {
+                low: Dim::Literal(2),
+                high: Some(Dim::Length(0)),
+            }),
+        ];
+        let rows = if nested {
+            let child = b.clone();
+            b.scope.lengths.truncate(1);
+            let mut rows = b.scope.rows().unwrap();
+            let c = Control::Call
+                .check_row(&b.parameters, &b.yields, &[child], None, &b.scope)
+                .unwrap();
+            rows.admit(&b.parameters, &b.yields, &[], &c).unwrap();
+            rows
+        } else {
+            let ys = [ty(vec![Dim::Length(1)])];
+            let mut rows = b.scope.rows().unwrap();
+            let c = Control::Call
+                .check_row(
+                    &[],
+                    &ys,
+                    &[Boundary {
+                        yields: vec![ty(vec![Dim::Length(0)])],
+                        scope: Scope {
+                            lengths: vec![Length::Fresh(Range {
+                                low: Dim::Literal(0),
+                                high: None,
+                            })],
+                            constraints: vec![],
+                        },
+                        ..Default::default()
+                    }],
+                    None,
+                    &b.scope,
+                )
+                .unwrap();
+            rows.admit(&[], &ys, &[], &c).unwrap();
+            rows
+        };
+        rows.finish().unwrap();
+        summary.producers = rows.into_producers();
+        let row = operation::Row {
+            m,
+            sig: &sig,
+            settings: &[],
+            children: vec![],
+            body: Some(&summary),
+        };
+        for n in [2, 1] {
+            let mut dims = vec![Dim::Literal(1); rank];
+            dims[rank - 1] = Dim::Literal(n);
+            let args = [ty(dims)];
+            let check = row.check(&args, &args, &Boundary::default(), None);
+            if n == 2 {
+                check.unwrap();
+            } else {
+                assert_eq!(check.err().map(|e| e.reason), Some("empty range"));
+            }
+        }
+    }
+    #[test]
+    fn elementwise_body_uses_the_aligned_product_for_internal_ranges() {
+        for nested in [false, true] {
+            check_internal_range("core.tensor/stop_gradient@1", 2, nested);
+        }
+    }
+    #[test]
+    fn table_body_uses_the_emitted_view_for_internal_ranges() {
+        for nested in [false, true] {
+            check_internal_range("core.tensor/reshape@1", 2, nested);
+        }
     }
 }

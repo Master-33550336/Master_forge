@@ -332,7 +332,7 @@ fn cell_linked(region: &Region, live: &[bool]) -> Option<usize> {
 }
 /// Whether the operation can fail on some values of its operand types.
 fn can_fail(n: &Node, args: &[&Type]) -> Result<bool> {
-    let integer = |ty: &Type| Ok(!super::numbers::floating(ty.array()?.0));
+    let integer = |ty: &Type| -> Result<bool> { Ok(!super::numbers::floating(ty.array()?.0)) };
     Ok(match (n.op.as_str(), args) {
         ("add" | "sub" | "mul" | "neg" | "square", [a, ..]) => integer(a)?,
         // An integer in between needs no more digits than the largest one.
