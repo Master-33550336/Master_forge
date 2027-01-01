@@ -131,6 +131,7 @@ fn shape(t: &Type) -> Result<Item> {
     Ok(List(axes.iter().map(|a| Number(a.dim.clone())).collect()))
 }
 struct Eval<'a> {
+    body: Option<(&'a region::Summary, &'a mut Checks)>,
     meter: Meter,
     settings: &'a [Option<Setting>],
     locals: Vec<Item>,
@@ -447,6 +448,7 @@ fn check_count(count: i64) -> Result<usize> {
 }
 pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
     let mut eval = Eval {
+        body: None,
         meter: Meter::default(),
         settings,
         locals: vec![],
@@ -457,7 +459,8 @@ pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
     check_count(count)
 }
 
-fn view(groups: &Item, shape: &Item) -> Result<()> {
+fn view(groups: &Item, shape: &Item) -> Result<Vec<Item>> {
+    let mut axes = vec![];
     let mut span = 0i128;
     let mut empty = false;
     let mut known = true;
@@ -478,7 +481,7 @@ fn view(groups: &Item, shape: &Item) -> Result<()> {
                 _ => known = false,
             }
         }
-        product(&extents)?;
+        axes.push(product(&extents)?);
     }
     if !empty
         && known
@@ -487,7 +490,7 @@ fn view(groups: &Item, shape: &Item) -> Result<()> {
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(axes)
 }
 fn frame<'a>(
     inputs: &[Type],
@@ -495,6 +498,7 @@ fn frame<'a>(
     settings: &'a [Option<Setting>],
 ) -> Result<Eval<'a>> {
     Ok(Eval {
+        body: None,
         meter: Meter::initial(inputs, outputs, settings)?,
         locals: vec![],
         settings,
@@ -514,8 +518,17 @@ fn frame<'a>(
 
 // Called after signature binding and constraints. Each row has new counters,
 // including the two count checks and the separate reduction, if any.
-pub(super) fn expand(row: &operation::Row<'_>, inputs: &[Type], outputs: &[Type]) -> Result<bool> {
+pub(super) fn expand(
+    row: &operation::Row<'_>,
+    inputs: &[Type],
+    outputs: &[Type],
+    checks: &mut Checks,
+) -> Result<bool> {
     let mut state = frame(inputs, outputs, row.settings)?;
+    state.body = row
+        .body
+        .filter(|b| b.producers.has_ranges())
+        .map(|body| (body, checks));
     if let [ResultRule::Repeat(_, count)] = row.sig.results.as_slice() {
         state.repeat(count, outputs.len())?;
     }
@@ -667,7 +680,8 @@ impl Eval<'_> {
                             self.meter.hold(8)?;
                             self.locals.push(int(r as i64))
                         }
-                        for (kind, data, expr) in &args {
+                        let mut views = BTreeMap::new();
+                        for (i, (kind, data, expr)) in args.iter().enumerate() {
                             self.meter.visit()?;
                             let value = self.eval(expr)?;
                             if *kind == 0 {
@@ -681,7 +695,10 @@ impl Eval<'_> {
                                     for group in groups {
                                         self.meter.extra(group.len())?;
                                     }
-                                    view(&value, source)?;
+                                    let axes = view(&value, source)?;
+                                    if self.body.is_some() {
+                                        views.insert(i, axes);
+                                    }
                                 }
                             } else {
                                 stop |= match value.integer()? {
@@ -695,6 +712,25 @@ impl Eval<'_> {
                                     },
                                 };
                             }
+                        }
+                        if let Some((body, checks)) = &mut self.body {
+                            let ys = if count.is_some() {
+                                &outputs[r..=r]
+                            } else {
+                                outputs
+                            };
+                            body.producers.check_use(
+                                checks,
+                                Some(&body.boundary),
+                                ys,
+                                |i, path| {
+                                    let [axis] = path else { return None };
+                                    match views.get(&i)?.get(*axis as usize)? {
+                                        Number(d) => Some(d.clone()),
+                                        _ => None,
+                                    }
+                                },
+                            )?;
                         }
                         self.meter.visit()?;
                         self.meter.live = base;
@@ -780,6 +816,7 @@ mod tests {
     }
     fn closed() -> Eval<'static> {
         Eval {
+            body: None,
             meter: Meter::default(),
             settings: &[],
             operands: vec![],
@@ -830,7 +867,11 @@ mod tests {
             let groups = List(vec![List(vec![env.eval(&e).unwrap()])]);
             assert_eq!(
                 view(&groups, &source),
-                if step == 2 { Err(invalid()) } else { Ok(()) }
+                if step == 2 {
+                    Err(invalid())
+                } else {
+                    Ok(vec![int(2)])
+                }
             );
         }
     }
@@ -932,7 +973,11 @@ mod tests {
                 let value = closed().eval(&expr).unwrap();
                 assert_eq!(
                     view(&value, &source),
-                    if s == 1 { Ok(()) } else { Err(invalid()) }
+                    if s == 1 {
+                        Ok(vec![int(2)])
+                    } else {
+                        Err(invalid())
+                    }
                 );
             }
         }

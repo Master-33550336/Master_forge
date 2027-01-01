@@ -157,7 +157,8 @@ def depths(files):
         ('expr',['equal',['int',0],['int',1]],lambda v:['not',v]),
         ('expr_type',['int'],lambda v:['list',v])]:
         v = base
-        for depth in range(3 if typ=='expr' else 2,66):
+        # §13.4 counts the dimension in divisible and the integers in equal.
+        for depth in range(3 if typ in ('expr','constraint') else 2,66):
             v = wrap(v)
             if depth>=64:
                 files['depth'].append(dict(depth=depth,**value(typ,v),
@@ -363,6 +364,10 @@ def positives(files):
             use = 'region before program checks'
         data = dict(id=name, use=use, root=g.root, view=g.view, stored=key.hex(), rows=len(g.rows),
                     objects=sorted(store.objects), ends=store.ends)
+        if name in ('scan-observes','while-observes'):
+            # The observer is a fixture outside the registered meanings.
+            data.update(expected=R.operation,phase=R.operation.phase)
+            files['definition-tests'].append(dict(id=name,source='graphs',expected='accept'))
         if len(g.rows)<=16:
             x = exchange(g)
             data.update(exchange=raw('exchange',x).hex(),entries=len(x[-1]))

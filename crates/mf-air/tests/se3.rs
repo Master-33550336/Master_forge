@@ -2020,3 +2020,556 @@ fn region_reader_stops_before_the_program_check() {
         }
     );
 }
+
+#[test]
+fn state_read_compares_each_result_with_its_part_in_order() {
+    let precision = t(&[&s(0, &[&e(1)]), &s(1, &[&e(1)]), &e(0)]);
+    let tensor = |role| s(0, &[&precision, &t(&[&t(&[&s(1, &[&n(1)]), &e(role)])])]);
+    let (time, batch, plain) = (tensor(2), tensor(3), tensor(1));
+    let pair = s(4, &[&t(&[&time, &plain])]);
+    let state = t(&[&s(3, &[&pair]), &s(5, &[&e(0), &n(1)]), &e(0)]);
+    let p = Record::encode(Tag::Parameter, &[&n(0), &state]).unwrap();
+    let input = t(&[&e(1), p.digest(), &n(0)]);
+    let m = se3::meaning("core.ctrl/state_read@1").unwrap();
+    let read = |first: &[u8], second: &[u8]| {
+        let value = |ty: &[u8]| t(&[ty, &e(0), &e(0)]);
+        let row = Record::encode(
+            Tag::Node,
+            &[
+                m.digest(),
+                &t(&[&value(first), &value(second)]),
+                &t(&[&n(0), &e(0)]),
+                &n(0),
+                &t(&[&input]),
+            ],
+        )
+        .unwrap();
+        let exit = t(&[&value(first), &t(&[&e(2), row.digest(), &n(0)])]);
+        let root = Record::encode(
+            Tag::Region,
+            &[
+                &t(&[&state]),
+                &t(&[&n(0), &n(0)]),
+                &t(&[&t(&[&n(0), &n(1)])]),
+                &t(&[&e(0)]),
+                &t(&[&e(3)]),
+                &t(&[&t(&[&e(0), &e(0)]), &n(0)]),
+                &t(&[&exit, &t(&[&state, &input])]),
+            ],
+        )
+        .unwrap();
+        let bytes = se3::assemble(*root.digest(), &[m.clone(), p.clone(), row, root])
+            .unwrap()
+            .encode();
+        let result = se3::read_program(&bytes, &[pin()]).map(|_| ());
+        assert_eq!(
+            se3::read_regions(&bytes, &[pin()], &Default::default()).map(|_| ()),
+            result
+        );
+        result.map_err(|e| (e.name, e.reason))
+    };
+    let wrapped = s(3, &[&plain]);
+    let mismatch = Err(("ShapeMismatch", "shape"));
+    read(&time, &plain).unwrap();
+    assert_eq!(read(&batch, &plain), mismatch);
+    assert_eq!(read(&batch, &wrapped), mismatch);
+    assert_eq!(read(&time, &wrapped), Err(("StateMisused", "state")));
+}
+
+// One variable shared by every operand and result. Build the strict chain
+// independently of the writer so a wrong token decision is observable.
+fn element_rows(rows: &[(&str, bool)]) -> Vec<u8> {
+    let x = port(&s(1, &[&n(0)]), &e(0));
+    let token = t(&[&s(2, &[&e(0)]), &e(0), &e(0)]);
+    let mut params = vec![x.as_slice()];
+    let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+    let input = t(&[&e(1), p.digest(), &n(0)]);
+    let q = Record::encode(Tag::Parameter, &[&n(1), &token]).unwrap();
+    let mut chain = t(&[&e(1), q.digest(), &n(0)]);
+    let mut records = vec![p, q];
+    let mut exits = vec![];
+    for &(op, strict) in rows {
+        let m = se3::meaning(op).unwrap();
+        let mut args = vec![input.as_slice(); if op == "core.scalar/sqrt@1" { 1 } else { 2 }];
+        let mut results = vec![x.as_slice()];
+        if strict {
+            args.push(&chain);
+            results.push(&token);
+        }
+        let row = Record::encode(
+            Tag::Node,
+            &[
+                m.digest(),
+                &t(&results),
+                &t(&[&n(0), &e(0)]),
+                &n(0),
+                &t(&args),
+            ],
+        )
+        .unwrap();
+        exits.push(t(&[&x, &t(&[&e(2), row.digest(), &n(0)])]));
+        if strict {
+            chain = t(&[&e(2), row.digest(), &n(1)]);
+        }
+        records.push(row);
+    }
+    if rows.iter().any(|r| r.1) {
+        params.push(&token);
+        exits.push(t(&[&token, &chain]));
+    }
+    let root = Record::encode(
+        Tag::Region,
+        &[
+            &t(&params),
+            &t(&[&n(0), &n(0)]),
+            &n(0),
+            &n(0),
+            &n(0),
+            &t(&[&t(&vec![e(0).as_slice(); exits.len()]), &n(0)]),
+            &t(&exits.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+        ],
+    )
+    .unwrap();
+    let id = *root.digest();
+    records.push(root);
+    se3::assemble(id, &records).unwrap().encode()
+}
+
+#[test]
+fn element_choices_must_satisfy_every_row_before_the_strict_chain() {
+    let sqrt = ("core.scalar/sqrt@1", false);
+    let modulo = ("core.scalar/mod@1", true);
+    let add = ("core.scalar/add@1", true);
+    let control = element_rows(&[add, modulo]);
+    assert_eq!(
+        se3::read_program(&control, &[pin()]).unwrap_err().reason,
+        "open program"
+    );
+    for rows in [[sqrt, modulo], [modulo, sqrt], [sqrt, (modulo.0, false)]] {
+        let bytes = element_rows(&rows);
+        let error = se3::read_program(&bytes, &[pin()]).unwrap_err();
+        assert_eq!((error.name, error.reason), ("Unsupported", "element type"));
+        assert_eq!(
+            se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap_err(),
+            error
+        );
+    }
+}
+
+#[test]
+fn element_choices_can_make_an_earlier_add_non_stopping() {
+    let bytes = element_rows(&[("core.scalar/add@1", false), ("core.scalar/sqrt@1", false)]);
+    let checked = se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap();
+    assert!(!checked.values().next().unwrap().can_stop);
+}
+
+#[test]
+fn element_choices_include_unused_rows_and_recheck_after_pruning() {
+    let x = variable_port(0);
+    let mut r = identity(x.clone());
+    for op in ["core.scalar/mod@1", "core.scalar/sqrt@1"] {
+        r.rows.push(se3::Node {
+            operation: op.into(),
+            inputs: vec![se3::Input::Parameter(0); if r.rows.is_empty() { 2 } else { 1 }],
+            results: vec![x.clone()],
+            ..Default::default()
+        });
+    }
+    r.yields[0].1 = se3::Input::Result(0, 0);
+    let mut program = se3::Program { regions: vec![r] };
+    refuse(&program, "Unsupported", "element type");
+    program.regions[0].rows[0].operation = "core.scalar/add@1".into();
+    refuse(&program, "DefinitionInvalid", "binders");
+}
+
+fn variable_port(i: u64) -> mf_air::v3_types::Port {
+    use mf_air::v3_types::*;
+    let mut x = scalar(DType::F32);
+    let Type::Tensor(p, _) = &mut x.ty else {
+        unreachable!()
+    };
+    p.element = Element::Variable(i);
+    x
+}
+
+#[test]
+fn element_choices_concrete_signature_ports_narrow_operands_and_results() {
+    let op = "core.scalar/wrapping_add@1";
+    let bytes = element_rows(&[(op, false)]);
+    let error = se3::read_program(&bytes, &[pin()]).unwrap_err();
+    assert_eq!((error.name, error.reason), ("Unsupported", "open program"));
+    se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap();
+    for rows in [
+        [(op, false), ("core.scalar/sqrt@1", false)],
+        [("core.scalar/sqrt@1", false), (op, false)],
+    ] {
+        let error = se3::read_program(&element_rows(&rows), &[pin()]).unwrap_err();
+        assert_eq!((error.name, error.reason), ("Unsupported", "element type"));
+    }
+}
+fn selector_program(op: &str) -> se3::Program {
+    use mf_air::v3_types::*;
+    let data = scalar(DType::F32);
+    let mut r = identity(data.clone());
+    r.parameters.push(variable_port(0));
+    r.rows.push(se3::Node {
+        operation: op.into(),
+        inputs: vec![se3::Input::Parameter(1), se3::Input::Parameter(0)],
+        results: vec![data.clone()],
+        children: vec![0, 0],
+        ..Default::default()
+    });
+    r.yields[0].1 = se3::Input::Result(0, 0);
+    se3::Program {
+        regions: vec![identity(data), r],
+    }
+}
+
+#[test]
+fn element_choices_cond_selector() {
+    check_selector("core.ctrl/cond@1", mf_air::v3_types::Control::Cond);
+}
+#[test]
+fn element_choices_switch_selector() {
+    check_selector("core.ctrl/switch@1", mf_air::v3_types::Control::Switch);
+}
+fn check_selector(op: &str, control: mf_air::v3_types::Control) {
+    use mf_air::v3_types::*;
+    let mut program = selector_program(op);
+    let param = scalar(DType::F32).ty;
+    let ports = std::slice::from_ref(&param);
+    let child = Boundary {
+        parameters: ports.to_vec(),
+        yields: ports.to_vec(),
+        ..Default::default()
+    };
+    let err = control
+        .check(
+            &[variable_port(0).ty, param.clone()],
+            ports,
+            &[child.clone(), child],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!((err.kind, err.reason), ("Unsupported", "element type"));
+    refuse(&program, "Unsupported", "open program");
+    program.regions[1].rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![se3::Input::Parameter(1)],
+        results: vec![variable_port(0)],
+        ..Default::default()
+    });
+    refuse(&program, "Unsupported", "element type");
+    // Whole-region element admission follows the last row.
+    program.regions[1].rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        ..Default::default()
+    });
+    refuse(&program, "PortMismatch", "count");
+}
+
+#[test]
+fn element_choices_of_an_unselected_child_restrict_its_caller() {
+    use se3::Input::{Parameter, Result};
+    let x = variable_port(0);
+    let mut branch = identity(x.clone());
+    branch.rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![Parameter(0)],
+        results: vec![x.clone()],
+        ..Default::default()
+    });
+    branch.yields[0].1 = Result(0, 0);
+    let mut parent = identity(x.clone());
+    parent.parameters.push(scalar(mf_air::DType::Bool));
+    parent.rows.push(se3::Node {
+        operation: "core.ctrl/cond@1".into(),
+        inputs: vec![Parameter(1), Parameter(0)],
+        children: vec![0, 1],
+        results: vec![x.clone()],
+        ..Default::default()
+    });
+    parent.rows.push(se3::Node {
+        operation: "core.scalar/mod@1".into(),
+        inputs: vec![Result(0, 0), Parameter(0)],
+        results: vec![x.clone()],
+        ..Default::default()
+    });
+    parent.yields[0].1 = Result(1, 0);
+    let mut program = se3::Program {
+        regions: vec![identity(x), branch, parent],
+    };
+    refuse(&program, "Unsupported", "element type");
+    program.regions[2].rows[0].children.reverse();
+    refuse(&program, "Unsupported", "element type");
+    program.regions[2].rows[1].operation = "core.scalar/add@1".into();
+    refuse(&program, "Unsupported", "open program");
+}
+
+// The row itself can bind the two slots. Only later rows make their
+// equality impossible. All three constraints belong to the same region.
+fn check_part_equality(op: &str) {
+    use mf_air::v3_types::*;
+    use se3::Input::Parameter;
+    let x = variable_port(0);
+    let y = variable_port(1);
+    let vector = |mut p: Port, n| {
+        let Type::Tensor(_, axes) = &mut p.ty else {
+            unreachable!()
+        };
+        axes.push(Axis {
+            dim: Dim::Literal(n),
+            role: AxisRole::None,
+        });
+        p
+    };
+    let state = |p: &Port| Port {
+        ty: Type::State(Box::new(p.ty.clone())),
+        ..p.clone()
+    };
+    let mut r = identity(x.clone());
+    r.parameters.push(y.clone());
+    let (inputs, result) = match op {
+        "core.tensor/stack@1" => (vec![Parameter(0), Parameter(1)], vector(y.clone(), 2)),
+        "core.tensor/index@1" => {
+            r.parameters
+                .extend([vector(x.clone(), 2), scalar(DType::I64)]);
+            (vec![Parameter(2), Parameter(3)], y.clone())
+        }
+        "core.ctrl/state_read@1" => {
+            r.parameters.push(state(&x));
+            (vec![Parameter(2)], y.clone())
+        }
+        "core.ctrl/state_out@1" => {
+            r.parameters.push(state(&x));
+            (vec![Parameter(2), Parameter(1)], state(&y))
+        }
+        _ => unreachable!(),
+    };
+    r.rows.push(se3::Node {
+        operation: op.into(),
+        inputs,
+        results: vec![result],
+        ..Default::default()
+    });
+    let mut program = se3::Program { regions: vec![r] };
+    refuse(&program, "Unsupported", "open program");
+    let rows = &mut program.regions[0].rows;
+    rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![Parameter(0)],
+        results: vec![x],
+        ..Default::default()
+    });
+    rows.push(se3::Node {
+        operation: "core.scalar/mod@1".into(),
+        inputs: vec![Parameter(1); 2],
+        results: vec![y],
+        ..Default::default()
+    });
+    refuse(&program, "Unsupported", "element type");
+}
+#[test]
+fn element_equality_stack() {
+    check_part_equality("core.tensor/stack@1")
+}
+#[test]
+fn element_equality_index() {
+    check_part_equality("core.tensor/index@1")
+}
+#[test]
+fn element_equality_state_read() {
+    check_part_equality("core.ctrl/state_read@1")
+}
+#[test]
+fn element_equality_state_out() {
+    check_part_equality("core.ctrl/state_out@1")
+}
+
+#[test]
+fn element_equality_scan_carry() {
+    use mf_air::v3_types::*;
+    use se3::Input::{Parameter, Result};
+    let x = variable_port(0);
+    let y = variable_port(1);
+    let mut child = identity(x.clone());
+    child.parameters.push(y.clone());
+    child.yields[0] = (y.clone(), Parameter(1));
+    let mut parent = identity(x.clone());
+    let mut seq = y.clone();
+    let Type::Tensor(_, axes) = &mut seq.ty else {
+        unreachable!()
+    };
+    axes.push(Axis {
+        dim: Dim::Literal(1),
+        role: AxisRole::None,
+    });
+    parent.parameters.push(seq);
+    let one = Some(Setting::Number(DType::U64, 1u64.to_le_bytes().to_vec()));
+    parent.rows.push(se3::Node {
+        operation: "core.ctrl/scan@1".into(),
+        children: vec![0],
+        inputs: vec![Parameter(0), Parameter(1)],
+        results: vec![y.clone()],
+        attributes: Attributes {
+            settings: vec![
+                one.clone(),
+                one,
+                Some(Setting::Number(DType::U8, vec![0])),
+                Some(Setting::Number(DType::Bool, vec![0])),
+            ],
+            instance: None,
+        },
+    });
+    parent.rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![Parameter(0)],
+        results: vec![x],
+        ..Default::default()
+    });
+    parent.rows.push(se3::Node {
+        operation: "core.scalar/mod@1".into(),
+        inputs: vec![Result(0, 0); 2],
+        results: vec![y],
+        ..Default::default()
+    });
+    refuse(
+        &se3::Program {
+            regions: vec![child, parent],
+        },
+        "Unsupported",
+        "element type",
+    );
+}
+#[test]
+fn submitted_children_keep_constraints_after_digest_sharing() {
+    use mf_air::DType::*;
+    use se3::Input::*;
+    for op in ["cond", "switch", "call"] {
+        for order in [[0, 1], [1, 0]] {
+            for dtype in [I64, F32] {
+                let e = variable_port(0);
+                let mut limited = identity(e.clone());
+                limited.rows.push(se3::Node {
+                    operation: "core.scalar/sqrt@1".into(),
+                    inputs: vec![Parameter(0)],
+                    results: vec![e.clone()],
+                    ..Default::default()
+                });
+                let data = scalar(dtype);
+                let mut parent = identity(data.clone());
+                if op == "call" {
+                    for (i, k) in order.into_iter().enumerate() {
+                        parent.rows.push(se3::Node {
+                            operation: "core.ctrl/call@1".into(),
+                            inputs: vec![if i == 0 { Parameter(0) } else { Result(0, 0) }],
+                            children: vec![k],
+                            results: vec![data.clone()],
+                            ..Default::default()
+                        });
+                    }
+                    parent.yields[0].1 = Result(1, 0);
+                } else {
+                    parent
+                        .parameters
+                        .push(scalar(if op == "cond" { Bool } else { I64 }));
+                    parent.rows.push(se3::Node {
+                        operation: format!("core.ctrl/{op}@1"),
+                        inputs: vec![Parameter(1), Parameter(0)],
+                        children: order.to_vec(),
+                        results: vec![data],
+                        ..Default::default()
+                    });
+                    parent.yields[0].1 = Result(0, 0);
+                }
+                let program = se3::Program {
+                    regions: vec![limited, identity(e), parent],
+                };
+                let err = checked(&program).unwrap_err();
+                let want = if dtype == I64 {
+                    "element type"
+                } else {
+                    "open program"
+                };
+                assert_eq!(
+                    (err.name, err.reason),
+                    ("Unsupported", want),
+                    "{op} {order:?} {dtype:?}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn submitted_matmul_is_total_after_float_narrowing() {
+    for is_var in [false, true] {
+        for strict in [false, true] {
+            let element = if is_var {
+                s(1, &[&n(0)])
+            } else {
+                s(0, &[&e(1)])
+            };
+            let axis = t(&[&s(1, &[&n(1)]), &e(1)]);
+            let x = t(&[
+                &s(0, &[&t(&[&element, &e(0), &e(0)]), &t(&[&axis, &axis])]),
+                &e(0),
+                &e(0),
+            ]);
+            let token = t(&[&s(2, &[&e(0)]), &e(0), &e(0)]);
+            let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+            let q = Record::encode(Tag::Parameter, &[&n(1), &token]).unwrap();
+            let input = t(&[&e(1), p.digest(), &n(0)]);
+            let chain = t(&[&e(1), q.digest(), &n(0)]);
+            let mut operands = vec![input.as_slice(); 3];
+            let mut ports = vec![x.as_slice()];
+            if strict {
+                operands.push(&chain);
+                ports.push(&token);
+            }
+            let matmul = se3::meaning("core.tensor/matmul@1").unwrap();
+            let sqrt = se3::meaning("core.tensor/sqrt@1").unwrap();
+            let attrs = t(&[&n(0), &e(0)]);
+            let m = Record::encode(
+                Tag::Node,
+                &[matmul.digest(), &t(&ports), &attrs, &n(0), &t(&operands)],
+            )
+            .unwrap();
+            let y = t(&[&e(2), m.digest(), &n(0)]);
+            let z = Record::encode(
+                Tag::Node,
+                &[sqrt.digest(), &t(&[&x]), &attrs, &n(0), &t(&[&y])],
+            )
+            .unwrap();
+            let mut exits = vec![t(&[&x, &t(&[&e(2), z.digest(), &n(0)])])];
+            if strict {
+                exits.push(t(&[&token, &t(&[&e(2), m.digest(), &n(1)])]));
+            }
+            let r = Record::encode(
+                Tag::Region,
+                &[
+                    &t(&ports),
+                    &t(&[&n(0), &n(0)]),
+                    &n(0),
+                    &n(0),
+                    &n(0),
+                    &t(&[&t(&vec![e(0).as_slice(); exits.len()]), &n(0)]),
+                    &t(&exits.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+                ],
+            )
+            .unwrap();
+            let id = *r.digest();
+            let bytes = se3::assemble(id, &[r, p, q, m, z, matmul.clone(), sqrt.clone()])
+                .unwrap()
+                .encode();
+            let mut rights = se3::Approvals::default();
+            rights.promises.insert(*matmul.digest());
+            let check = se3::read_regions(&bytes, &[pin()], &rights).map(|a| a[&id].can_stop);
+            if strict {
+                let err = check.unwrap_err();
+                assert_eq!((err.name, err.reason), ("OrderMismatch", "strict"));
+            } else {
+                assert_eq!(check, Ok(false));
+            }
+        }
+    }
+}

@@ -8,9 +8,11 @@ use ports::{Place, strict};
 #[derive(Default, Clone)]
 pub(super) struct Summary {
     pub boundary: Boundary,
+    pub producers: Producers,
     pub strict: bool,
     pub token: bool,
     pub stops: Stops,
+    pub choices: operation::Choices,
     pub nondeterministic: bool,
     pub key_ops: bool,
     pub polymorphic: bool,
@@ -90,12 +92,12 @@ pub(super) fn header<'a>(
     Ok(b.scope.rows_with_entry(&b.entry)?)
 }
 
-pub(super) fn check(
+pub(super) fn check<'a>(
     r: Digest,
     nodes: &[Digest],
     entries: &Table<'_>,
     sigs: &BTreeMap<Digest, Signature>,
-    checked: &BTreeMap<Digest, Summary>,
+    checked: impl Fn(Option<(usize, usize)>, &Digest) -> &'a Summary,
     root: bool,
     reading: Option<&Exchange<'_>>,
 ) -> Result<Summary> {
@@ -121,6 +123,7 @@ pub(super) fn check(
     let mut values = Values::default();
     let mut next = None;
     let mut bad_order = false;
+    let mut strict_rows = vec![];
     let mut numbering = numbers::Order::default();
     for (i, p) in ps.iter().enumerate() {
         ports::check(p, if root { Place::Input } else { Place::Row }, b)
@@ -145,7 +148,7 @@ pub(super) fn check(
         items(field(interface, 0)).count(),
     )?;
     let mut variables = BTreeSet::new();
-    for d in nodes {
+    for (i, d) in nodes.iter().enumerate() {
         let k = (Tag::Node, *d);
         let node = entries[&k];
         let id = digest(field(node, 1));
@@ -156,7 +159,8 @@ pub(super) fn check(
         let name = text(field(m, 2));
         let sig = &sigs[&id];
         let children = items(field(node, 4))
-            .map(|r| &checked[&digest(r)])
+            .enumerate()
+            .map(|(j, r)| checked(Some((i, j)), &digest(r)))
             .collect::<Vec<_>>();
         for child in &children {
             summary.depth = summary.depth.max(child.depth + 1);
@@ -177,7 +181,7 @@ pub(super) fn check(
         )
         .map_err(|e| at(e, field(node, 3)))?;
         let semantics = field(m, 13);
-        let body = (tag(semantics) == 2).then(|| &checked[&digest(arg(semantics, 0))]);
+        let body = (tag(semantics) == 2).then(|| checked(None, &digest(arg(semantics, 0))));
         let row = Row {
             m,
             sig,
@@ -225,7 +229,7 @@ pub(super) fn check(
             None
         };
         let (checks, stop) = row
-            .check(&args, &results, b, literal)
+            .check(&args, &results, b, literal, &mut summary.choices)
             .map_err(|e| at(e, node))?;
         sources
             .admit(&args, &results, &settings, &checks)
@@ -235,12 +239,9 @@ pub(super) fn check(
         let effects = field(m, 8);
         let nondeterministic = field(effects, 2) == [0];
         summary.nondeterministic |= nondeterministic;
-        let required = stop.any()
-            || nondeterministic
+        let forced_strict = nondeterministic
             || items(field(effects, 0)).next().is_some()
             || row.children.iter().any(|c| c.token);
-        summary.stops.merge(&stop);
-        summary.strict |= required;
         let mut outgoing = None;
         for (i, p) in outputs.iter().enumerate() {
             let id = (k, i as u64);
@@ -263,8 +264,9 @@ pub(super) fn check(
             }
             values.put(id, p, value);
         }
-        bad_order |= required != incoming.is_some() || required != outgoing.is_some();
-        if required {
+        strict_rows.push((stop, forced_strict, incoming.is_some()));
+        bad_order |= incoming.is_some() != outgoing.is_some();
+        if incoming.is_some() {
             bad_order |= incoming != next;
             next = outgoing
         }
@@ -295,6 +297,7 @@ pub(super) fn check(
     }
     ports::state_links(field(bytes, 3), &ps, &ys)?;
     values.check(&sources)?;
+    summary.producers = sources.into_producers();
     let mut n = 0;
     for p in b
         .parameters
@@ -314,7 +317,15 @@ pub(super) fn check(
     if variables.iter().any(|&k| k >= n) {
         return Err(element());
     }
+    summary.choices.check()?;
     summary.polymorphic |= n != 0;
+    for (mut stop, forced, has_token) in strict_rows {
+        stop.restrict(&summary.choices);
+        let required = forced || stop.any();
+        summary.strict |= required;
+        summary.stops.merge(&stop);
+        bad_order |= required != has_token;
+    }
     if summary.depth > crate::MAX_REGION_DEPTH {
         return Err(error("LimitExceeded", "nesting"));
     }

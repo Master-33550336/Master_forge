@@ -1,0 +1,4 @@
+{"expected":"accept","id":"scan-observes","source":"graphs"}
+{"expected":"accept","id":"while-observes","source":"graphs"}
+{"expected":"NotApproved/promise","id":"unapproved-promise","inspect":"accept","phase":6,"rights":[],"source":"refusals"}
+{"expected":"NotApproved/key","id":"key-right","inspect":"accept","phase":6,"rights":[],"source":"refusals"}
