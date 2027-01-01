@@ -349,6 +349,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-data"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
 name = "mf-evaluator"
 version = "0.1.0"
 dependencies = [
@@ -368,12 +377,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-import"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
 name = "mf-os"
 version = "0.1.0"
 dependencies = [
  "libc",
  "mf-types",
  "rustix",
+]
+
+[[package]]
+name = "mf-phone-diagnostic"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
 ]
 
 [[package]]
@@ -385,6 +412,24 @@ dependencies = [
  "mf-types",
  "mf-wire",
  "rusqlite",
+]
+
+[[package]]
+name = "mf-proof"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
+name = "mf-proof-judge"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
 ]
 
 [[package]]
@@ -416,10 +461,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-solver"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
 name = "mf-types"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde_json",
 ]
 
 [[package]]

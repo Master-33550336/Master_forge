@@ -1,0 +1,12 @@
+version = 1
+
+[record]
+WorkerOffer = "offered:%Codec required:%Codec"
+WorkerAgreement = "agreed:%Codec"
+
+[tuple]
+Codec = "name:text schema:digest"
+
+# Names include @1. Each name has one digest. Required is a subset of offered.
+# Refuse an unknown required codec, a stale digest and unsolicited agreement.
+# Bind the agreement to the session. Re-negotiate on reconnect.

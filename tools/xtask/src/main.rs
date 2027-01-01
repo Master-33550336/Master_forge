@@ -5,6 +5,8 @@
 //! `cargo xtask rules`  format, licences and the edge table (one system is enough)
 //! `cargo xtask test`   compiled parts, lints, build and tests (run on every system)
 //! `cargo xtask python` the tests of the Python SDK with its two helper programs
+//! `cargo xtask workers` Python tests of the import and data workers
+//! `cargo xtask lean`    proof build and axiom check
 //! `cargo xtask edges`  the edge table and the compiled parts only
 //! `cargo xtask licences`  source and third-party use checks only
 //! `cargo xtask wire`   check regeneration separately using protoc
@@ -32,13 +34,14 @@ fn main() -> ExitCode {
         ["rules"] => rules(&root),
         ["test"] => test(&root),
         ["python"] => python(&root),
+        ["workers"] | ["lean"] => worker_check(&root, names[0]),
         ["edges"] => graph_step(&root).and_then(|()| compiled_step(&root)),
         ["licences"] => licences_step(&root),
         ["wire"] | ["wire", "--write"] => {
             wire::run(&root, names.len() == 2).map_err(|e| vec![e.to_string()])
         }
         _ => Err(vec![
-            "usage: cargo xtask ci | rules | test | python | edges | licences | wire [--write]"
+            "usage: cargo xtask ci | rules | test | python | workers | lean | edges | licences | wire [--write]"
                 .to_string(),
         ]),
     };
@@ -86,7 +89,33 @@ fn run(root: &Path, name: &str, args: &[&str]) -> Result<(), Vec<String>> {
 fn ci(root: &Path) -> Result<(), Vec<String>> {
     rules(root)?;
     test(root)?;
-    python(root)
+    python(root)?;
+    worker_check(root, "workers")?;
+    worker_check(root, "lean")
+}
+
+fn worker_check(root: &Path, area: &str) -> Result<(), Vec<String>> {
+    for program in ["python3", "python"] {
+        match Command::new(program)
+            .current_dir(root)
+            .args(["-B", "tools/xtask/check_workers.py", area])
+            .status()
+        {
+            Ok(s) if s.success() => return Ok(()),
+            Ok(s) => {
+                return Err(vec![format!(
+                    "{area} check failed ({s}). See the output above."
+                )]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(vec![format!(
+                    "Cannot start {program} for {area}. Check the Python installation. {e}"
+                )]);
+            }
+        }
+    }
+    Err(vec![format!("Install Python 3 to check {area}.")])
 }
 
 /// Runs every test below `sdk/python/tests`. Fails on an old Python and also

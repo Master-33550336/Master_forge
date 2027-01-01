@@ -1,0 +1,16 @@
+version = 1
+
+[record]
+CutManifest = "policy:PolicyBinding run:digest attempt:u64 output:text ranges:*RowRange"
+
+[tuple]
+RowRange = "start:u64 end:u64"
+
+# Decode: half-open ranges begin at zero, increase and meet without gaps
+# or overlap. The empty list preserves an empty declaration.
+# One manifest per entry, outside the logical key. Rebuild the ranges from
+# pinned captures in original coordinates. Match policy ID, version, hash,
+# run, attempt, output and full coverage. Refuse swapped or missing parts.
+# Never split a vocabulary, draw unit or joint condition. Each actual bounded
+# tensor fits 2^20 elements. Keep continuous axes independent of row cuts.
+# No part verdicts. Finish once per original output and requested check.
