@@ -15,6 +15,11 @@ const CLAIMS_SCHEMA: [u8; 32] = [
     26, 32, 3, 15, 23, 202, 99, 207, 48, 204, 32, 21,
 ];
 
+const COMPARISON_SCHEMA: [u8; 32] = [
+    234, 224, 168, 33, 131, 53, 226, 61, 112, 230, 46, 16, 24, 13, 139, 169, 250, 24, 72, 153, 220,
+    31, 224, 150, 115, 19, 57, 79, 207, 230, 130, 102,
+];
+
 const COMPILE_SCHEMA: [u8; 32] = [
     106, 100, 172, 119, 18, 199, 178, 39, 253, 200, 171, 44, 139, 140, 236, 6, 128, 254, 125, 1,
     12, 232, 117, 64, 194, 244, 196, 188, 137, 109, 227, 4,
@@ -119,6 +124,15 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/claims.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        COMPARISON_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/comparison.toml"),
+            include_bytes!("../../../../schemas/contracts/program.toml"),
         ],
     );
 

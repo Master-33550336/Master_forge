@@ -57,6 +57,13 @@ def local_checks(t, v):
         require(v['disposition'] == ['Quarantined'], 'quarantine disposition')
         require(v['reason'] in REASONS['Quarantined'], 'quarantine reason')
         require(v['raw_end'] - v['raw_start'] == len(bytes.fromhex(v['raw'][2:])), 'raw span')
+    if t == 'ComparisonRequest':
+        require(v['generator_version'] != 0, 'zero generator version')
+        pairs = [(c['case'], c['repeat']) for c in v['cases']]
+        require(pairs == sorted(set(pairs)), 'case order')
+    if t == 'ComparisonWorkload':
+        keys = [item['key'].encode() for item in v['population']]
+        require(keys == sorted(set(keys)), 'population order')
     if t == 'CutManifest':
         end = 0
         for span in v['ranges']:
@@ -185,6 +192,10 @@ def check_refusals(negative):
                 required.add(prefix + 'literal')
             if any(c.isdigit() for c in value):
                 required.add(prefix + 'digit')
+    required.update('ComparisonRequest.' + label for label in (
+        'local.generator_zero', 'ComparisonRequest.cases.duplicate',
+        'ComparisonRequest.cases.case_order', 'ComparisonRequest.cases.repeat_order',
+        'ComparisonWorkload.population.duplicate', 'ComparisonWorkload.population.descending'))
     targets = set()
     for t, kind in KINDS.items():
         if kind == 'record':
