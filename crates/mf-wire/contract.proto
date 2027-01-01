@@ -35,6 +35,8 @@ message Frame {
     Evidence evidence = 27;
     Proposal proposal = 28;
     ProposalAnswer proposal_answer = 29;
+    // Feature 10. One complete versioned record from schemas/contracts.
+    bytes canonical = 30;
   }
 }
 message ClientHello { repeated uint32 offered = 1; repeated uint32 required = 2; }
