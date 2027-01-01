@@ -67,7 +67,7 @@ def materialize(group, v):
             ['gives', ['shape', 0]], ['emit', None, []]]]]
         return raw('meaning', m), types([p[0], tensor('f32', 4)]), types([p[0], p[0]])
     if group == 'result-role':
-        return raw('port', port(p[0], v['result 0 role']))
+        return (raw('port', port(p[0], v['result 0 role'])),)
     if group == 'reference':
         return raw('port', p), v['operand 0 reference port of 1']
     return tuple(v[k] for k in GROUPS[group])

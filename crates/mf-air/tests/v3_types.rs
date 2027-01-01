@@ -2977,3 +2977,40 @@ fn private_aliases_keep_equality_and_guard_order_in_every_child() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn two_prefix_calls_cannot_supply_one_fresh_result_length() {
+    let arg = tensor(DType::I32, &[]);
+    let vector = tensor(DType::I32, &[Length(0)]);
+    let child = Boundary {
+        parameters: vec![arg.clone()],
+        yields: vec![vector.clone()],
+        ..fresh_child(vec![])
+    };
+    let caller = child.scope.clone();
+    let mut rows = caller.rows().unwrap();
+    let args = [arg];
+    let results = [vector];
+    let call = || {
+        Control::Call
+            .check_row(&args, &results, std::slice::from_ref(&child), None, &caller)
+            .unwrap()
+    };
+    rows.admit(&args, &results, &[], &call()).unwrap();
+    let e = rows.admit(&args, &results, &[], &call()).unwrap_err();
+    assert_eq!(
+        (e.kind, e.reason),
+        ("ShapeMismatch", "multiple length sources")
+    );
+    assert_eq!(e.binder, Some(0));
+    assert_eq!(
+        e.sites,
+        (0..2)
+            .map(|row| Source::Fresh(Fresh::Row {
+                row,
+                result: 0,
+                path: vec![0]
+            }))
+            .collect::<Vec<_>>()
+    );
+}

@@ -313,3 +313,18 @@ mod tests {
         assert_eq!(env.ty(&local()), Err(invalid()));
     }
 }
+
+#[cfg(test)]
+pub(super) fn replay_one_local(slot: u64) -> Result<()> {
+    let m = meaning("core.tensor/reshape@1").unwrap();
+    let sig = decode::signature(field(m.bytes(), 4));
+    let mut env = Environment {
+        signature: &sig,
+        defaults: vec![],
+        operands: vec![true],
+        locals: vec![Int],
+        outputs: true,
+    };
+    env.expect(&Expr::Local(0), Int).unwrap();
+    env.expect(&Expr::Local(slot), Int)
+}

@@ -156,6 +156,10 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
         ..Default::default()
     };
     match site {
+        "definition" => {
+            claims::definition(&value("meaning", args[0]))?;
+        }
+        "local-slot" => rules::replay_one_local(args[0].parse().unwrap())?,
         "lookup" => {
             let p = Port {
                 ty: Type::Key("threefry2x32".into(), 1),
@@ -213,7 +217,12 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
             if site == "counts" {
                 row.counts(args[2].parse().unwrap(), args[3].parse().unwrap())?;
             } else {
-                table::expand(&row, &types(args[1]), &types(args[2]))?;
+                table::expand(
+                    &row,
+                    &types(args[1]),
+                    &types(args[2]),
+                    &mut Checks::default(),
+                )?;
             }
         }
         "sources" => {
@@ -248,13 +257,17 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
             } else {
                 (Control::Call, vec![child])
             };
-            control.check_row(
-                &types(args[0]),
-                &types(args[1]),
+            let caller = Scope::default();
+            let inputs = types(args[0]);
+            let outputs = types(args[1]);
+            let checks = control.check_row(
+                &inputs,
+                &outputs,
                 &branches,
                 Some(args[6].parse().unwrap()),
-                &Scope::default(),
+                &caller,
             )?;
+            caller.rows()?.admit(&inputs, &outputs, &[], &checks)?;
         }
         "number" => {
             let s = decode::setting(&value("setting", args[0]));
