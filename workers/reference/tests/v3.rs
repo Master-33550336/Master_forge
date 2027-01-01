@@ -925,3 +925,56 @@ fn expression_yield_never_inverts_the_declared_width() {
         assert_eq!(r.is_ok(), n == Some(2));
     }
 }
+
+#[test]
+fn dynamic_call_publishes_only_after_both_results_match() {
+    let mut b = child(vec![], vec![vector(Dim::Length(0)); 2]);
+    b.scope.lengths = vec![Length::Fresh(range(4))];
+    let caller = Scope {
+        lengths: vec![Length::Fresh(range(4)), Length::Fresh(range(3))],
+        ..Default::default()
+    };
+    let op = TypedControl {
+        op: Control::Call,
+        inputs: &[],
+        outputs: &[vector(Dim::Length(0)), vector(Dim::Length(1))],
+        children: &[b],
+    };
+    let checks = indices()
+        .bind(&[ty(&[]), ty(&[])], op.outputs, &[], &caller)
+        .unwrap();
+    for (n, wrong) in [(2, false), (3, true), (4, false), (3, false)] {
+        let mut allocations = 0;
+        let result = op.call_in(&caller, &[], &[], |_, published| {
+            let producer = run_producer(
+                &checks,
+                &[ints(&[], &[0]), ints(&[], &[n])],
+                &[],
+                &[],
+                |_, xs| {
+                    let [Number::Int(k)] = *xs[0].data else {
+                        panic!()
+                    };
+                    i64::try_from(k).map_err(|_| Error::IntegerOverflow)
+                },
+            )?;
+            let value = producer.produced(0).unwrap();
+            published.push((0, value));
+            allocations += 1;
+            let k = value as usize;
+            let data = (0..k as i128).collect::<Vec<_>>();
+            let ys = ints(&[k], &data);
+            Ok(vec![ys.clone(), if wrong { ints(&[1], &[0]) } else { ys }])
+        });
+        if n == 4 {
+            assert_eq!(allocations, 0);
+            assert_eq!(result.unwrap_err(), Error::IndexOutside);
+        } else if wrong {
+            assert_eq!(result.unwrap_err(), Error::ShapeMismatch);
+        } else {
+            let (ys, bindings) = result.unwrap();
+            assert_eq!(ys[0].data, ys[1].data);
+            assert_eq!(bindings.extent(&Dim::Length(1)), Ok(Some(n as i64)));
+        }
+    }
+}

@@ -2054,3 +2054,57 @@ fn result_dependency_must_exist_on_entry_in_either_order() {
         rows.finish().unwrap();
     }
 }
+
+#[test]
+fn every_shared_call_form_has_one_source_after_admission() {
+    for (a, b, count) in [
+        (0, 0, 1),
+        (3, 3, 0),
+        (0, 3, 1),
+        (3, 0, 1),
+        (0, 1, 2),
+        (1, 0, 2),
+    ] {
+        let outputs = [a, b].map(|k| array(&[if k == 3 { Literal(3) } else { Length(k) }]));
+        let caller = Scope {
+            lengths: vec![Declaration::Fresh(fresh_range(4)); count],
+            ..Default::default()
+        };
+        let c = Control::Call
+            .check_row(
+                &[],
+                &outputs,
+                &[fresh_child(vec![Length(0); 2])],
+                None,
+                &caller,
+            )
+            .unwrap();
+        let mut rows = caller.rows().unwrap();
+        rows.admit(&[], &outputs, &[], &c).unwrap();
+        rows.finish().unwrap();
+        assert_eq!(c.fresh.len(), count);
+        assert_eq!(c.run_with_fresh(&[], &[(0, 3)]), Ok(()));
+    }
+}
+
+#[test]
+fn duplicate_producers_report_both_sites() {
+    let caller = fresh_child(vec![]).scope;
+    let mut rows = caller.rows().unwrap();
+    let ys = [array(&[Length(0)])];
+    let c = producing_signature().bind(&[], &ys, &[], &caller).unwrap();
+    rows.admit(&[], &ys, &[], &c).unwrap();
+    let e = rows.admit(&[], &ys, &[], &c).unwrap_err();
+    assert_eq!(e.binder, Some(0));
+    assert_eq!(e.reason, "multiple length sources");
+    assert_eq!(
+        e.sites,
+        (0..2)
+            .map(|row| Source::Fresh(Fresh::Row {
+                row,
+                result: 0,
+                path: vec![0]
+            }))
+            .collect::<Vec<_>>()
+    );
+}
