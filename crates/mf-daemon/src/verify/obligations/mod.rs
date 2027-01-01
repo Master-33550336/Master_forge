@@ -629,7 +629,9 @@ pub fn obligations(
     let mut seen = BTreeSet::new();
     let mut work = vec![(root, false, 0, ObjectType::BLOB.id_of(b"root-context/1"))];
     let mut results = BTreeMap::<String, Summary>::new();
+    let mut unbound = false;
     while let Some((n, ready, depth, context)) = work.pop() {
+        unbound |= n.site.is_some() && n.air.is_none();
         if ready {
             let children = n.children.iter().map(|c| results[&c.id].clone()).collect();
             results.insert(
@@ -666,6 +668,17 @@ pub fn obligations(
             format!("{}/sign_off", root.id),
             sign_off,
         )?;
+    }
+    // A shared occurrence can be reached through more than one use. Until
+    // the whole context has ordered identities, keep the questions only.
+    if unbound {
+        g.keys.clear();
+        g.subjects.clear();
+        for o in g.checks.values_mut() {
+            o.route = Route::Unresolved;
+            o.diagnostic.get_or_insert("UnsupportedProfile");
+            o.premises = false;
+        }
     }
     Ok(g)
 }

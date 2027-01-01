@@ -4,6 +4,9 @@ use super::*;
 pub(super) fn path(parent: ObjectId, n: &Node, edge: usize) -> ObjectId {
     let mut r = Record::new("incoming-edge/1");
     r.field(parent.as_bytes());
+    if let Some(digest) = n.air {
+        r.field(digest.as_bytes());
+    }
     r.field(&n.id);
     r.field((edge as u64).to_le_bytes());
     kind(&mut r, n.kind);

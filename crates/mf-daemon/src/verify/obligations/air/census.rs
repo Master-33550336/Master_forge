@@ -2,7 +2,7 @@
 use super::*;
 use mf_air::{Arena, Control, Op, Role, registry};
 
-fn census(reader: &Reader, attached: bool) {
+fn census(reader: &Reader, attached: bool, frame: &str, usage: usize, affine: bool) {
     let n = from_air(reader).unwrap();
     let mut db = Contracts::default();
     if attached {
@@ -21,7 +21,9 @@ fn census(reader: &Reader, attached: bool) {
     }
     let g = obligations(&n, &db, Preset::Balanced).unwrap();
     let mut uses = 0;
-    for (id, line) in reader.text().lines().skip(1).enumerate() {
+    let text = reader.text();
+    let mut rows = Vec::new();
+    for (id, line) in text.lines().skip(1).enumerate() {
         let (head, args) = line.rsplit_once(" (").unwrap();
         let args = args.split_once(')').unwrap().0;
         let regions = head
@@ -42,6 +44,7 @@ fn census(reader: &Reader, attached: bool) {
             uses += 1;
         }
         let op = head.split('"').nth(1);
+        rows.push((op, links));
         let duties: &[&str] = match op {
             Some("cond") => &["termination_test"],
             Some("while") => &["termination_test", "termination_step"],
@@ -63,6 +66,31 @@ fn census(reader: &Reader, attached: bool) {
         g.checks.keys().filter(|k| k.contains("/use.")).count(),
         uses
     );
+    // Follow the outer frame through its body to the consumer. In a scan
+    // the carry precedes any stacked value.
+    let (_, frame_links) = rows
+        .iter()
+        .rev()
+        .find(|(op, _)| *op == Some(frame))
+        .unwrap();
+    let output = *rows[frame_links[0]].1.last().unwrap();
+    let (op, links) = &rows[output];
+    let operands = if affine {
+        assert_eq!(*op, Some("proj"));
+        let (op, tuple) = &rows[links[0]];
+        assert_eq!(*op, Some("tuple"));
+        assert_eq!(tuple.iter().filter(|&&id| id == tuple[0]).count(), 1);
+        &tuple[1..]
+    } else {
+        assert_eq!(*op, Some(if usage == 0 { "neg" } else { "add" }));
+        &links[..]
+    };
+    if usage == 0 {
+        assert_eq!(operands.len(), usize::from(!affine));
+    } else {
+        assert_eq!(operands.len(), 2);
+        assert_eq!(operands[0] == operands[1], usage == 2);
+    }
     assert!(!g.checks.keys().any(|k| k.ends_with("/ContractMissing")));
 }
 
@@ -231,16 +259,34 @@ fn inventory_by_use_contract_and_region() {
                     x = b.op(Op::builtin("param", v.clone(), 0), &[]);
                     t = v.clone();
                 }
-                if t == v {
+                let affine = matches!(t, Type::Token(_) | Type::Key(..));
+                if affine {
+                    // Consume the resource exactly once. The neighbouring
+                    // unrestricted ports may be distinct or shared.
+                    let mut fields = vec![t.clone()];
+                    let mut args = vec![x];
+                    if usage != 0 {
+                        let a = b.op(Op::builtin("const", v.clone(), 0), &[]);
+                        let other = if usage == 2 {
+                            a
+                        } else {
+                            b.op(Op::builtin("const", v.clone(), 1), &[])
+                        };
+                        args.extend([a, other]);
+                        fields.extend([v.clone(), v.clone()]);
+                    }
+                    let tuple = b.op(Op::builtin("tuple", Type::Tuple(fields), 0), &args);
+                    x = b.op(Op::builtin("proj", t.clone(), 0), &[tuple]);
+                } else {
                     let mut args = vec![x];
                     if usage == 1 {
-                        args.push(b.op(Op::builtin("const", v.clone(), 1), &[]));
+                        args.push(b.op(Op::builtin("const", t.clone(), 1), &[]));
                     }
                     if usage == 2 {
                         args.push(x);
                     }
                     x = b.op(
-                        Op::builtin(if usage == 0 { "neg" } else { "add" }, v.clone(), 0),
+                        Op::builtin(if usage == 0 { "neg" } else { "add" }, t.clone(), 0),
                         &args,
                     );
                 }
@@ -281,6 +327,18 @@ fn inventory_by_use_contract_and_region() {
                         }
                     }
                 }
+                if affine && usage == 2 {
+                    let duplicate = b.region(&params, &[x, x]);
+                    assert!(
+                        matches!(
+                            Arena::default().intern(&b, duplicate),
+                            Err(mf_air::Error::Invalid(
+                                "consume a key, token or state once per path"
+                            ))
+                        ),
+                        "{name} {frame}"
+                    );
+                }
                 let r = b.region(&params, &yields);
                 let mut children = vec![r];
                 if frame == "cond" {
@@ -304,7 +362,7 @@ fn inventory_by_use_contract_and_region() {
                     let id = result
                         .as_ref()
                         .unwrap_or_else(|e| panic!("{name} {frame} {usage}: {e:?}"));
-                    census(&arena.read(*id).unwrap(), attached);
+                    census(&arena.read(*id).unwrap(), attached, frame, usage, affine);
                 }
             }
         }
