@@ -2638,3 +2638,77 @@ fn a_wrapper_cannot_order_independent_call_results() {
         assert_eq!(c.run_with_fresh(&[], &[(0, 2), (1, 2)]), Ok(()));
     }
 }
+
+#[test]
+fn a_call_keeps_the_body_guard_and_its_site_edges() {
+    let scope = two_names();
+    let ys = [array(&[Length(0)]), array(&[Length(1)])];
+    let b = Boundary {
+        scope: scope.clone(),
+        yields: ys.to_vec(),
+        ..Default::default()
+    };
+    let mut inner = wrapper(&[], &ys, 2);
+    for k in 0..2 {
+        inner.lengths[k] = vec![Source::Fresh(Fresh::Builtin {
+            computation: "count".into(),
+            inputs: vec![],
+            range: Range {
+                low: Literal(2),
+                high: Some(Literal(2)),
+            },
+            guard: Guard::WithinRange,
+            fault: if k == 0 {
+                Fault::NotExact
+            } else {
+                Fault::IndexOutside
+            },
+            site: 1 - k as u64,
+        })];
+    }
+    let mut child = b.rows().unwrap();
+    let original = inner.bind(&[], &ys, &[], &scope).unwrap();
+    child.admit(&[], &ys, &[], &original).unwrap();
+    child.finish().unwrap();
+    let checked = Control::Call
+        .check_row(&[], &ys, std::slice::from_ref(&b), None, &scope)
+        .unwrap();
+    assert_eq!(
+        checked.run_with_fresh(&[], &[(0, 1), (1, 1)]),
+        Err(Stop::Fault(Fault::IndexOutside))
+    );
+    let mut body = b.rows().unwrap();
+    body.admit(&[], &ys, &[], &checked).unwrap();
+    let sig = wrapper(&[], &ys, 2);
+    let via = sig.bind_body(&[], &ys, &[], &scope, &body).unwrap();
+    for pair in [[(0, 1), (1, 1)], [(0, 1), (1, 2)], [(0, 2), (1, 2)]] {
+        assert_eq!(
+            via.run_with_fresh(&[], &pair),
+            original.run_with_fresh(&[], &pair)
+        );
+    }
+    // The declared sites require 1 before 0. An outer dependency in the
+    // other direction contradicts that order even after two exports.
+    let reverse = sibling_scope();
+    let wrong = sig.bind_body(&[], &ys, &[], &reverse, &body).unwrap();
+    unbound(reverse.rows().unwrap().admit(&[], &ys, &[], &wrong));
+}
+#[test]
+fn a_body_open_range_needs_a_real_port() {
+    let b = Boundary {
+        parameters: vec![array(&[Length(0)])],
+        scope: Scope {
+            lengths: vec![Declaration::Open(None), Declaration::Fresh(at_least_two(0))],
+            constraints: vec![],
+        },
+        yields: vec![array(&[Length(1)])],
+        entry: vec![],
+    };
+    let mut body = b.rows().unwrap();
+    let c = producing_signature()
+        .bind(&[], &b.yields, &[], &b.scope)
+        .unwrap();
+    body.admit(&[], &b.yields, &[], &c).unwrap();
+    let ys = [array(&[Length(0)])];
+    unbound(wrapper(&[], &ys, 1).bind_body(&[], &ys, &[], &two_names(), &body));
+}
