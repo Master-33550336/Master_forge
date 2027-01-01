@@ -210,3 +210,46 @@ fn generated_count_lists_cover_the_declared_setting_range() {
     let (e, _) = refusal(&record(255), false, false);
     assert_eq!((e.name, e.reason), ("LimitExceeded", "count or length"));
 }
+
+#[test]
+fn reached_bit_slices_have_distinct_definition_refusals() {
+    for (x, i, n, expected) in [
+        (1, 64, 1, "BitStartOutside"),
+        (1, 64, 0, "BitStartOutside"),
+        (1, 63, 2, "BitCountOutside"),
+        (1, 0, 65, "BitCountOutside"),
+        (-1, -1, -1, "NegativeBitField"),
+        (1, -1, -1, "NegativeBitStart"),
+        (1, 0, -1, "NegativeBitCount"),
+        (1, 63, 1, "Unsupported"),
+        (1, 63, 0, "Unsupported"),
+        (1, 0, 64, "Unsupported"),
+        (63, 1, 1, "Unsupported"),
+        (63, 2, 1, "Unsupported"),
+    ] {
+        let expr = sum(26, &[&int(x), &int(i), &int(n)]);
+        let m = table(&sum(1, &[&unit(4), &expr]), &unit(0));
+        assert_eq!(refusal(&m, false, false).0.name, expected, "{x} {i} {n}");
+    }
+}
+#[test]
+fn fixed_data_arity_precedes_dependencies() {
+    let m = meaning("core.tensor/reshape@1").unwrap().bytes();
+    let sig = field(m, 4);
+    let one = field(field(sig, 2), 0);
+    let bad = change(
+        &change(m, 4, &change(sig, 2, &tuple(&[one, one]))),
+        16,
+        &tuple(&[]),
+    );
+    let (e, _) = refusal(&bad, false, false);
+    assert_eq!((e.name, e.reason), ("PortMismatch", "count"));
+}
+#[test]
+fn arity_needs_a_closed_count() {
+    let open = Some(Setting::Length(Dim::Length(0)));
+    assert_eq!(
+        table::arity(&Expr::Setting(0), &[open]),
+        Err(error("PortMismatch", "open count"))
+    );
+}
