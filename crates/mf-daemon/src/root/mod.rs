@@ -120,7 +120,8 @@ impl Control for Service {
     {
         unavailable(request)
     }
-    // JOIN: opening project bindings and view cursors.
+    // JOIN: decision 286. Pull Broker::events one row at a time after
+    // the last delivered sequence. Resync requires a fresh project view.
     type WatchStream = tokio_stream::Empty<Result<Frame, Status>>;
     fn watch<'s, 'a>(&'s self, request: Request<Frame>) -> Reply<'a, Self::WatchStream>
     where
@@ -129,6 +130,8 @@ impl Control for Service {
     {
         unavailable(request)
     }
+    // JOIN: decision 286. Broker::view supplies the objects and watermark
+    // from one authorized page, bounded by the negotiated frame budget.
     fn get_view<'s, 'a>(&'s self, request: Request<Frame>) -> Reply<'a>
     where
         's: 'a,
@@ -155,7 +158,10 @@ async fn serve(folder: &Path, limits: Limits) -> io::Result<()> {
     let service = ControlServer::new(Service { codec })
         .max_decoding_message_size(max)
         .max_encoding_message_size(max);
-    let (_endpoint, incoming) = socket::listen(folder, limits)?;
+    let _account = socket::account_lock()?;
+    let (_endpoint, incoming) = socket::listen(folder, limits).await?;
+    // JOIN: decision 284. Resolve retries through receipt_of after restart.
+    // Work and reservations outlive this socket. Never clear them on start.
     let stop = poll_fn(move |cx| {
         if terminate.poll_recv(cx).is_ready() || interrupt.poll_recv(cx).is_ready() {
             Poll::Ready(())

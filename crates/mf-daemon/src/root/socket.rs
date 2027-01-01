@@ -3,7 +3,7 @@ use super::Session;
 use mf_wire::service::{Limits, SOCKET, peer_allowed};
 use std::{
     fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -21,17 +21,39 @@ use tonic::transport::server::Connected;
 pub(super) struct Endpoint {
     path: PathBuf,
     inode: u64,
+    _directory: fs::File,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.inode)
+        {
             let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-pub(super) fn listen(
+// A service started from a different data path still belongs to the same
+// account. Lock the directory handle without creating files in the home.
+pub(super) fn account_lock() -> io::Result<fs::File> {
+    let home = std::env::home_dir().ok_or_else(|| {
+        io::Error::other(
+            "No home directory. Check the account settings before starting the service",
+        )
+    })?;
+    let file = fs::File::open(home)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.uid() != UnixStream::pair()?.0.peer_cred()?.uid() {
+        return Err(io::Error::other(
+            "Use the home directory owned by this account",
+        ));
+    }
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}
+
+pub(super) async fn listen(
     folder: &Path,
     limits: Limits,
 ) -> io::Result<(Endpoint, impl Stream<Item = io::Result<Connection>>)> {
@@ -44,10 +66,32 @@ pub(super) fn listen(
         ));
     }
     let path = folder.join(SOCKET);
-    // Binding exclusively also refuses an existing unrelated file.
+    let directory = fs::File::open(folder)?;
+    let opened = directory.metadata()?;
+    if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+        return Err(io::Error::other("Directory changed. Select it again"));
+    }
+    directory.try_lock().map_err(io::Error::from)?;
+    // A crash releases both locks but leaves the socket name. Only a
+    // refused connection to the same private socket proves it is stale.
+    if let Ok(old) = fs::symlink_metadata(&path)
+        && old.file_type().is_socket()
+        && old.uid() == uid
+    {
+        match tokio::time::timeout(limits.deadline(), UnixStream::connect(&path)).await {
+            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                let now = fs::symlink_metadata(&path)?;
+                if now.file_type().is_socket() && (now.dev(), now.ino()) == (old.dev(), old.ino()) {
+                    fs::remove_file(&path)?;
+                }
+            }
+            _ => return Err(io::ErrorKind::AddrInUse.into()),
+        }
+    }
     let listener = UnixListener::bind(&path)?;
     let endpoint = Endpoint {
         inode: fs::symlink_metadata(&path)?.ino(),
+        _directory: directory,
         path,
     };
     fs::set_permissions(&endpoint.path, fs::Permissions::from_mode(0o600))?;
@@ -144,7 +188,7 @@ mod tests {
                 clients: 1,
                 ..Limits::default()
             };
-            let (endpoint, mut incoming) = listen(&root, limits).unwrap();
+            let (endpoint, mut incoming) = listen(&root, limits).await.unwrap();
             for negotiated in [true, false] {
                 let _peer = UnixStream::connect(&endpoint.path).await.unwrap();
                 let mut connection = incoming.next().await.unwrap().unwrap();
@@ -182,30 +226,35 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let _enter = runtime.enter();
-        let root = Path::new("../../target").join(format!("service-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let name = root.join(SOCKET);
-        let alias = root.join("alias");
-        let limits = Limits::default();
-        symlink(".", &alias).unwrap();
-        assert!(listen(&alias, limits).is_err());
-        fs::remove_file(&alias).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(listen(&root, limits).is_err());
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&name, b"keep").unwrap();
-        assert!(listen(&root, limits).is_err());
-        assert_eq!(fs::read(&name).unwrap(), b"keep");
-        fs::remove_file(&name).unwrap();
-        let listener = listen(&root, limits).unwrap();
-        let metadata = fs::symlink_metadata(&name).unwrap();
-        assert!(metadata.file_type().is_socket());
-        assert_eq!(metadata.mode() & 0o777, 0o600);
-        assert!(listen(&root, limits).is_err());
-        assert_eq!(fs::metadata(&name).unwrap().ino(), metadata.ino());
-        drop(listener);
-        assert!(!name.exists());
-        fs::remove_dir(root).unwrap();
+        runtime.block_on(async {
+            let root = Path::new("../../target").join(format!("service-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let name = root.join(SOCKET);
+            let alias = root.join("alias");
+            let limits = Limits::default();
+            symlink(".", &alias).unwrap();
+            assert!(listen(&alias, limits).await.is_err());
+            fs::remove_file(&alias).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(listen(&root, limits).await.is_err());
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&name, b"keep").unwrap();
+            assert!(listen(&root, limits).await.is_err());
+            assert_eq!(fs::read(&name).unwrap(), b"keep");
+            fs::remove_file(&name).unwrap();
+            let unrelated = UnixListener::bind(&name).unwrap();
+            assert!(listen(&root, limits).await.is_err());
+            assert!(name.exists());
+            drop(unrelated);
+            let listener = listen(&root, limits).await.unwrap();
+            let metadata = fs::symlink_metadata(&name).unwrap();
+            assert!(metadata.file_type().is_socket());
+            assert_eq!(metadata.mode() & 0o777, 0o600);
+            assert!(listen(&root, limits).await.is_err());
+            assert_eq!(fs::metadata(&name).unwrap().ino(), metadata.ino());
+            drop(listener);
+            assert!(!name.exists());
+            fs::remove_dir(root).unwrap();
+        });
     }
 }

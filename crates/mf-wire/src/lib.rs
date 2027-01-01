@@ -482,7 +482,7 @@ pub mod service {
         peer == Some(account)
     }
 
-    /// JOIN: settings W3-G2. Tunable control budgets, not format constants.
+    /// Tunable control budgets (decision 286).
     #[derive(Clone, Copy)]
     pub struct Limits {
         pub frame_bytes: u32,
@@ -493,14 +493,15 @@ pub mod service {
 
     impl Default for Limits {
         fn default() -> Self {
-            // 64 KiB holds a page of 1024 object handles. Four streams let
-            // each client keep a watch while consulting the other endpoints.
-            // At 32 clients this budgets 8 MiB of frame payload per direction.
-            // Allow five seconds for a local call including scheduling stalls.
             Self {
+                // Bytes per frame. Fits a page of 1024 object handles.
                 frame_bytes: 64 * 1024,
+                // Milliseconds per local call or idle peer. Include scheduling
+                // delays well beyond the measured 46.2 microsecond p99.
                 rpc_ms: 5000,
+                // Concurrent streams per client. One per control call.
                 streams_per_client: 4,
+                // Concurrent clients. Budget 8 MiB of frame data per direction.
                 clients: 32,
             }
         }

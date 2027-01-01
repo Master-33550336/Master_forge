@@ -1,23 +1,37 @@
 //! Command-line adapter for the local service.
+mod start;
 use std::{ffi::OsString, path::PathBuf};
 
-fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool), &'static str> {
-    let usage = "Expected a command and a private service directory. Usage: mf negotiate DATA_DIRECTORY [--json]";
+fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool, bool), &'static str> {
+    let usage = "Expected a command and a private service directory. Usage: mf start|negotiate DATA_DIRECTORY [--json]";
     let mut args = args.into_iter();
     let (Some(command), Some(folder), option, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
         return Err(usage);
     };
-    if command != "negotiate" || folder.is_empty() || option.as_ref().is_some_and(|o| o != "--json")
+    if (command != "negotiate" && command != "start")
+        || folder.is_empty()
+        || option.as_ref().is_some_and(|o| o != "--json")
     {
         return Err(usage);
     }
-    Ok((folder.into(), option.is_some()))
+    Ok((folder.into(), option.is_some(), command == "start"))
 }
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
-    let (folder, json) = parse(args)?;
+    let (folder, json, launch) = parse(args)?;
+    if launch {
+        let pid = start::start(&folder).map_err(|error| {
+            let message = format!("Service startup failed. {error}. Check the service installation and data directory.");
+            if json { serde_json::json!({"error":message}).to_string() } else { message }
+        })?;
+        return Ok(if json {
+            serde_json::json!({"pid":pid}).to_string()
+        } else {
+            format!("Service ready (PID {pid})")
+        });
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -60,7 +74,7 @@ mod tests {
         ] {
             assert!(parse(args.into_iter().map(std::ffi::OsString::from)).is_err());
         }
-        let (_, json) =
+        let (_, json, _) =
             parse(["negotiate", "data", "--json"].map(std::ffi::OsString::from)).unwrap();
         assert!(json);
     }
