@@ -798,11 +798,27 @@ mod tests {
         open.remove(&profile());
         assert_eq!(check_cycle(&open, profile()), Ok(()));
     }
+    fn strict_port() -> Data {
+        let ty = [2u32.to_le_bytes().as_slice(), &tuple(&[&[0; 12]])].concat();
+        tuple(&[&ty, &[0; 12], &[0; 12]])
+    }
+    #[test]
+    fn strict_exit_targets() {
+        let (_, mut r) = super::super::tests::chain(4, 0);
+        let token = strict_port();
+        r.parameters.push(token.clone());
+        r.rows[3].results.push(token.clone());
+        // Gap 4 maps shared slot 0 to the final row. Only port 1 is strict.
+        let exit = |key, port, schema| WireLink { key, port, schema }.resolve(&r, &[3], true);
+        assert_eq!(exit(11, Some(1), token.clone()), Err(STRICT));
+        assert_eq!(exit(4, None, r.rows[3].results[0].clone()), Err(LINK));
+        assert_eq!(exit(13, Some(1), token.clone()), Err(LINK)); // absent slot 1
+        assert_eq!(exit(5, Some(1), token), Err(STRICT));
+    }
     #[test]
     fn strict_operand_targets() {
         let (_, mut r) = super::super::tests::chain(1, 0);
-        let ty = [2u32.to_le_bytes().as_slice(), &tuple(&[&[0; 12]])].concat();
-        let token = tuple(&[&ty, &[0; 12], &[0; 12]]);
+        let token = strict_port();
         r.parameters.push(token.clone());
         r.rows[0].results.push(token.clone());
         let operand = |key, port, schema| WireLink { key, port, schema };
