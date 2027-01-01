@@ -10,8 +10,8 @@ pub use mf_wire::record::Call;
 use mf_wire::{
     Codec, Frame, Message, StreamError,
     record::{
-        Assignment, CallKind, Capture, Charge, Chunk, ExecReport, Final, Heartbeat, NamedObject,
-        Outcome, Value, backend_fault,
+        CallKind, Capture, Charge, Chunk, ExecReport, Final, Heartbeat, NamedObject, Outcome,
+        Value, backend_fault,
     },
 };
 use std::{
@@ -45,6 +45,17 @@ pub trait Worker {
     const ARTIFACT: ObjectType;
     fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String>;
     fn run(&mut self, call: &Call, repeat: u32) -> Result<Answer, String>;
+    /// The loop scopes this reader to one repeat. An input must match
+    /// both its assigned name and the object ID expected by the design.
+    /// Workers without additional inputs keep their usual run method.
+    fn run_with_inputs(
+        &mut self,
+        call: &Call,
+        repeat: u32,
+        _read: &dyn Fn(&str, ObjectId) -> io::Result<Vec<u8>>,
+    ) -> Result<Answer, String> {
+        self.run(call, repeat)
+    }
     fn unload(&mut self);
     fn used(&self) -> Vec<Charge> {
         vec![]
@@ -118,20 +129,22 @@ fn middle_and_p95(mut times: Vec<Duration>) -> Option<(u64, u64)> {
     Some((low.checked_add(high)?, nanoseconds(times[rank - 1])?))
 }
 
-fn object(dir: &Path, a: &Assignment, kind: ObjectType, id: &[u8]) -> io::Result<Vec<u8>> {
+fn object(dir: &Path, input: &NamedObject, kind: ObjectType) -> io::Result<Vec<u8>> {
     let denied = io::ErrorKind::PermissionDenied;
-    let input = a.inputs.iter().find(|i| i.object() == id).ok_or(denied)?;
-    let id = ObjectId::from_bytes(id.try_into().map_err(|_| denied)?);
+    let id = ObjectId::from_bytes(input.object().try_into().map_err(|_| denied)?);
     let path = dir.join(id.to_hex());
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_file() || meta.len() != input.length() {
         return Err(denied.into());
     }
+    let size = usize::try_from(input.length()).map_err(|_| denied)?;
     let mut bytes = vec![];
-    File::open(path)?
-        .take(input.length())
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != input.length() || kind.id_of(&bytes) != id {
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    bytes.resize(size, 0);
+    File::open(path)?.read_exact(&mut bytes)?;
+    if kind.id_of(&bytes) != id {
         return Err(denied.into());
     }
     Ok(bytes)
@@ -151,6 +164,19 @@ pub fn serve<W: Worker>(
     }) = codec.receive(input)?
     else {
         return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+    };
+    let read_blob = |name: &str, expected: ObjectId| {
+        let denied = io::ErrorKind::PermissionDenied;
+        let memory = a
+            .limits
+            .iter()
+            .find(|c| c.meter() == mf_wire::record::Meter::MemoryBytes)
+            .ok_or(denied)?;
+        let input = a.inputs.iter().find(|i| i.name() == name).ok_or(denied)?;
+        if input.object() != expected.as_bytes() || input.length() > memory.amount() {
+            return Err(denied.into());
+        }
+        object(dir, input, ObjectType::BLOB)
     };
     let mut seq = 1;
     let mut next = 1;
@@ -200,7 +226,10 @@ pub fn serve<W: Worker>(
                 if loaded.is_some() {
                     break refuse("AlreadyLoaded");
                 }
-                let Ok(bytes) = object(dir, &a, W::ARTIFACT, c.artifact()) else {
+                let Some(input) = a.inputs.iter().find(|i| i.object() == c.artifact()) else {
+                    break refuse("Input unavailable or changed");
+                };
+                let Ok(bytes) = object(dir, input, W::ARTIFACT) else {
                     break refuse("Input unavailable or changed");
                 };
                 let names = match worker.load(&bytes) {
@@ -246,7 +275,7 @@ pub fn serve<W: Worker>(
                     let mut capture = empty();
                     let mut blobs = vec![];
                     let start = Instant::now();
-                    let result = worker.run(&c, repeat);
+                    let result = worker.run_with_inputs(&c, repeat, &read_blob);
                     let end = Instant::now();
                     wall = end - begin;
                     match result {
