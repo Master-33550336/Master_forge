@@ -108,7 +108,9 @@ fn strict() -> Port {
 #[derive(Default)]
 struct Builder {
     records: BTreeMap<Key, Record>,
-    boundaries: BTreeMap<Digest, region::Summary>,
+    // Two submissions can become identical after pruning. Each may also
+    // be used both with and without a forced passthrough token.
+    submitted: BTreeMap<(usize, Digest), region::Summary>,
     retained: BTreeMap<Digest, region::Summary>,
     signatures: BTreeMap<Digest, Signature>,
     ids: BTreeMap<usize, Digest>,
@@ -129,10 +131,10 @@ impl Builder {
         let semantics = field(m, 13);
         if tag(semantics) == 2 {
             let body = digest(arg(semantics, 0));
-            if !self.boundaries.contains_key(&body) {
+            if !self.retained.contains_key(&body) {
                 let tree = assemble(body, &[])?;
                 let summaries = regions(&tree, false)?;
-                self.boundaries.extend(summaries);
+                self.retained.extend(summaries);
             }
         }
         self.signatures.insert(*rec.digest(), sig);
@@ -141,8 +143,8 @@ impl Builder {
     }
     // An otherwise non-strict child of a forced branch has a passthrough.
     // Its uses outside that branch still refer to the unmodified child.
-    fn force(&mut self, id: Digest) -> Result<Digest> {
-        if self.boundaries[&id].token {
+    fn force(&mut self, index: usize, id: Digest) -> Result<Digest> {
+        if self.submitted[&(index, id)].token {
             return Ok(id);
         }
         let b = self.records[&(Tag::Region, id)].bytes();
@@ -174,12 +176,13 @@ impl Builder {
         )?;
         self.insert(p);
         let new = self.insert(forced);
-        let mut summary = self.boundaries[&id].clone();
+        let mut summary = self.retained[&id].clone();
         summary.token = true;
-        self.boundaries.insert(new, summary);
-        if let Some(mut retained) = self.retained.get(&id).cloned() {
-            retained.token = true;
-            self.retained.insert(new, retained);
+        self.retained.insert(new, summary);
+        if !self.submitted.contains_key(&(index, new)) {
+            let mut forced = self.submitted[&(index, id)].clone();
+            forced.token = true;
+            self.submitted.insert((index, new), forced);
         }
         Ok(new)
     }
@@ -291,10 +294,14 @@ impl Builder {
                 })
                 .collect::<Result<Vec<_>>>()?;
             if matches!(name, "switch" | "while")
-                || name == "cond" && children.iter().any(|i| self.boundaries[i].strict)
+                || name == "cond"
+                    && n.children
+                        .iter()
+                        .zip(&children)
+                        .any(|(&i, &id)| self.submitted[&(i, id)].strict)
             {
-                for child in &mut children {
-                    *child = self.force(*child)?
+                for (&i, child) in n.children.iter().zip(&mut children) {
+                    *child = self.force(i, *child)?
                 }
             }
             let sig = &self.signatures[op.digest()];
@@ -303,8 +310,13 @@ impl Builder {
                 m,
                 sig,
                 settings: &settings,
-                children: children.iter().map(|id| &self.boundaries[id]).collect(),
-                body: (tag(semantics) == 2).then(|| &self.boundaries[&digest(arg(semantics, 0))]),
+                children: n
+                    .children
+                    .iter()
+                    .zip(&children)
+                    .map(|(&i, &id)| &self.submitted[&(i, id)])
+                    .collect(),
+                body: (tag(semantics) == 2).then(|| &self.retained[&digest(arg(semantics, 0))]),
             };
             row.counts(n.inputs.len(), n.results.len())?;
             let mut args = vec![];
@@ -433,20 +445,23 @@ impl Builder {
             &nodes,
             &entries,
             &self.signatures,
-            |d| &self.boundaries[d],
+            |site, d| match site {
+                Some((i, j)) => &self.submitted[&(r.rows[i].children[j], *d)],
+                None => &self.retained[d],
+            },
             root,
             None,
         )?;
         // A retained row's token must still be right without the constraints
         // of dropped rows, including dropped rows in a child (§6.3).
-        if summary.polymorphic {
+        if !self.retained.contains_key(&id) {
             let kept = rows(entries[&(Tag::Region, id)], &entries)?;
             let retained = region::check(
                 id,
                 &kept,
                 &entries,
                 &self.signatures,
-                |d| self.retained.get(d).unwrap_or(&self.boundaries[d]),
+                |_, d| &self.retained[d],
                 root,
                 None,
             )
@@ -480,7 +495,7 @@ impl Builder {
                 return self.region(index, &r.renumber(&indices)?, root, false);
             }
         }
-        self.boundaries.insert(id, summary);
+        self.submitted.insert((index, id), summary);
         self.ids.insert(index, id);
         Ok(id)
     }
@@ -593,9 +608,7 @@ impl Program {
                     continue;
                 }
                 let id = builder.region(i, r, i == last, true)?;
-                // Two submissions may have the same digest after pruning.
-                // Keep this fact even if another summary replaces that one.
-                let summary = &builder.boundaries[&id];
+                let summary = &builder.submitted[&(i, id)];
                 open |= summary.key_ops || summary.polymorphic;
             }
         }
@@ -605,8 +618,8 @@ impl Program {
             .iter()
             .map(|(k, v)| (*k, v.bytes()))
             .collect();
-        rights.check(&entries, &builder.boundaries)?;
-        check_program(&builder.boundaries[&root], open)?;
+        rights.check(&entries, &builder.retained)?;
+        check_program(&builder.retained[&root], open)?;
         let records = builder.records.into_values().collect::<Vec<_>>();
         let bytes = assemble(root, &records)?.encode();
         read_with_approvals(&bytes, pins, rights)?;

@@ -55,7 +55,7 @@ fn definition(two: bool, fixed: bool, domain: Vec<DType>) -> Result<()> {
         builder.region(0, &child, false, true)?;
         row.operation = "core.ctrl/call@1".into();
         row.children.push(0);
-        let b = &builder.boundaries[&builder.ids[&0]].boundary;
+        let b = &builder.submitted[&(0, builder.ids[&0])].boundary;
         assert_eq!(
             b.bind(std::slice::from_ref(&x.ty), std::slice::from_ref(&x.ty))
                 .unwrap_err()

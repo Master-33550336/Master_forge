@@ -97,7 +97,7 @@ pub(super) fn check<'a>(
     nodes: &[Digest],
     entries: &Table<'_>,
     sigs: &BTreeMap<Digest, Signature>,
-    checked: impl Fn(&Digest) -> &'a Summary,
+    checked: impl Fn(Option<(usize, usize)>, &Digest) -> &'a Summary,
     root: bool,
     reading: Option<&Exchange<'_>>,
 ) -> Result<Summary> {
@@ -148,14 +148,15 @@ pub(super) fn check<'a>(
         items(field(interface, 0)).count(),
     )?;
     let mut variables = BTreeSet::new();
-    for d in nodes {
+    for (i, d) in nodes.iter().enumerate() {
         let k = (Tag::Node, *d);
         let node = entries[&k];
         let m = op(entries, *d);
         let name = text(field(m, 2));
         let sig = &sigs[&digest(field(node, 1))];
         let children = items(field(node, 4))
-            .map(|r| checked(&digest(r)))
+            .enumerate()
+            .map(|(j, r)| checked(Some((i, j)), &digest(r)))
             .collect::<Vec<_>>();
         for child in &children {
             summary.depth = summary.depth.max(child.depth + 1);
@@ -176,7 +177,7 @@ pub(super) fn check<'a>(
         )
         .map_err(|e| at(e, field(node, 3)))?;
         let semantics = field(m, 13);
-        let body = (tag(semantics) == 2).then(|| checked(&digest(arg(semantics, 0))));
+        let body = (tag(semantics) == 2).then(|| checked(None, &digest(arg(semantics, 0))));
         let row = Row {
             m,
             sig,

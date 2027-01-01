@@ -2441,3 +2441,62 @@ fn element_equality_scan_carry() {
         "element type",
     );
 }
+#[test]
+fn submitted_children_keep_constraints_after_digest_sharing() {
+    use mf_air::DType::*;
+    use se3::Input::*;
+    for op in ["cond", "switch", "call"] {
+        for order in [[0, 1], [1, 0]] {
+            for dtype in [I64, F32] {
+                let e = variable_port(0);
+                let mut limited = identity(e.clone());
+                limited.rows.push(se3::Node {
+                    operation: "core.scalar/sqrt@1".into(),
+                    inputs: vec![Parameter(0)],
+                    results: vec![e.clone()],
+                    ..Default::default()
+                });
+                let data = scalar(dtype);
+                let mut parent = identity(data.clone());
+                if op == "call" {
+                    for (i, k) in order.into_iter().enumerate() {
+                        parent.rows.push(se3::Node {
+                            operation: "core.ctrl/call@1".into(),
+                            inputs: vec![if i == 0 { Parameter(0) } else { Result(0, 0) }],
+                            children: vec![k],
+                            results: vec![data.clone()],
+                            ..Default::default()
+                        });
+                    }
+                    parent.yields[0].1 = Result(1, 0);
+                } else {
+                    parent
+                        .parameters
+                        .push(scalar(if op == "cond" { Bool } else { I64 }));
+                    parent.rows.push(se3::Node {
+                        operation: format!("core.ctrl/{op}@1"),
+                        inputs: vec![Parameter(1), Parameter(0)],
+                        children: order.to_vec(),
+                        results: vec![data],
+                        ..Default::default()
+                    });
+                    parent.yields[0].1 = Result(0, 0);
+                }
+                let program = se3::Program {
+                    regions: vec![limited, identity(e), parent],
+                };
+                let err = checked(&program).unwrap_err();
+                let want = if dtype == I64 {
+                    "element type"
+                } else {
+                    "open program"
+                };
+                assert_eq!(
+                    (err.name, err.reason),
+                    ("Unsupported", want),
+                    "{op} {order:?} {dtype:?}"
+                );
+            }
+        }
+    }
+}

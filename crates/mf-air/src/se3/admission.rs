@@ -210,7 +210,7 @@ fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, re
             &nodes,
             entries,
             &signatures,
-            |d| &checked[d],
+            |_, d| &checked[d],
             program && r == *exchange.root(),
             Some(exchange),
         )
