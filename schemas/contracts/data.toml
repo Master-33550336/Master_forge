@@ -21,7 +21,7 @@ Validation = """
 framed:u64 accepted:u64 rejected:u64 quarantined:u64 reasons:%ReasonCount
 quarantine:?Quarantine completeness:Completeness tolerance:Fraction report:digest"""
 ReasonCount = "disposition:Disposition reason:text count:u64"
-Quarantine = "shard:digest content_hash:digest"
+Quarantine = "shard:digest"
 Fraction = "numerator:u64 denominator:u64"
 ScoredByteSpec = "raw_records:digest alignment:digest offset_table:digest"
 
