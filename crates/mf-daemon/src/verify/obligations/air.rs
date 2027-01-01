@@ -41,7 +41,9 @@ impl Node {
 /// The AIR walk counts only child regions against MAX_REGION_DEPTH.
 /// Operand paths are iterated once per site and once per ordered use.
 pub fn from_air(reader: &Reader) -> Result<Node, mf_air::Error> {
-    inspection::validate(reader)?;
+    // The checked traversal keeps the reader indices when it skips a site.
+    // JOIN: use the pinned profile's verified site identities for /3.
+    let sites = inspection::ordered_sites(reader)?;
     let mut b = AirBuilder::new();
     for v in reader.views() {
         b.push(Row {
@@ -51,27 +53,9 @@ pub fn from_air(reader: &Reader) -> Result<Node, mf_air::Error> {
             derivative: v.derivative.map(|d| *d.as_bytes()),
         });
     }
-    let root = b
-        .rows()
-        .len()
-        .checked_sub(1)
-        .ok_or(mf_air::Error::Binding)?;
-    // JOIN: provide the pinned profile's verified site identities for /3.
-    // Never guess one from a width, diagnostic text or a local occurrence.
-    let records = match inspection::digest(reader) {
-        Ok(expected) => {
-            let records = b.encode(root)?;
-            if records.len() != root + 1 || records[root].digest() != expected {
-                return Err(mf_air::Error::Binding);
-            }
-            Some(records)
-        }
-        Err(mf_air::Error::Unsupported(_)) => None,
-        Err(e) => return Err(e),
-    };
-    let mut nodes = Vec::<Node>::with_capacity(root + 1);
+    let mut nodes = Vec::<Node>::with_capacity(b.rows().len());
     for (id, row) in b.rows().iter().enumerate() {
-        let digest = records.as_ref().map(|r| r[id].digest());
+        let digest = sites.get(&id).copied();
         let mut parts: Vec<_> = row.links.iter().map(|&i| nodes[i].clone()).collect();
         let mut derivative = None;
         let (kind, input, output) = match &row.kind {
