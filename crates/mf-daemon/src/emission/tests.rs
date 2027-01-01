@@ -202,3 +202,36 @@ fn replanning_compares_every_ordered_step_and_word() {
         Some(Setting::Literal(2f32.to_le_bytes().repeat(4)));
     assert_ne!(first, super::plan(&again).unwrap());
 }
+
+#[test]
+fn scalar_source_is_repeatable_and_checked_before_reads() {
+    for (len, width) in [(3, 1), (0, 3), (7, 5), (4, 0)] {
+        let d = two_tap(len, width);
+        let p = super::plan(&d).unwrap();
+        let package = super::rust(&p, 100_000).unwrap();
+        assert_eq!(super::rust(&p, 100_000).unwrap(), package);
+        let src = &package.source;
+        assert!(src.starts_with("pub mod support;\npub fn entry<W: support::Words>("));
+        assert!(src.ends_with("Ok(())\n}\n"));
+        assert_eq!(src.matches("support::need(").count(), 3);
+        assert_eq!(src.matches("support::write(").count(), width * 2);
+        if width > 0 {
+            assert!(src.rfind("support::need(").unwrap() < src.find("support::read(").unwrap());
+            assert!(src.find("W::mul32").unwrap() < src.find("W::add32").unwrap());
+            assert!(src.find("W::add32").unwrap() < src.find("W::div32").unwrap());
+            assert!(src.contains("W::bits32(0x40400000)"));
+        }
+        assert!(super::rust(&p, src.len() + package.support.len() - 1).is_err());
+        assert!(super::rust(&p, src.len() + package.support.len()).is_ok());
+        for text in [src.as_str(), package.support] {
+            assert!(
+                !["unsafe", "mf_", "master_forge", "extern crate"]
+                    .iter()
+                    .any(|bad| text.contains(bad))
+            );
+        }
+        if width == 1 {
+            println!("{src}");
+        }
+    }
+}
