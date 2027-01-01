@@ -376,6 +376,7 @@ fn conditional_products_and_bounds_are_scoped() {
     });
     let d = s.compose(&Length(0), &product, 10000).unwrap();
     assert_eq!(d.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert!(d.guard.is_some());
     assert_eq!(d.run(&[7, 3, 2]), Err(Stop::Fault(Fault::ShapeMismatch)));
     assert_eq!(d.run(&[6, 3, 2]), Ok(()));
     s.constraints.push(Constraint::Divisible(Length(1), 2));
@@ -395,6 +396,8 @@ fn conditional_products_and_bounds_are_scoped() {
     s.lengths[0] = s.lengths[2].clone();
     let decision = s.compose(&nested, &Literal(4), 10000).unwrap();
     assert_eq!(decision.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert!(decision.guard.is_some());
+    assert_eq!(decision.run(&[1, 2, 2]), Ok(()));
     assert_eq!(
         decision.run(&[2, 2, 2]),
         Err(Stop::Fault(Fault::ShapeMismatch))
@@ -402,6 +405,8 @@ fn conditional_products_and_bounds_are_scoped() {
     let large = open(1)
         .compose(&Length(0), &Literal(1_i64 << 32), 10000)
         .unwrap();
+    assert_eq!(large.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert!(large.guard.is_some());
     assert_eq!(large.run(&[0]), Err(Stop::Fault(Fault::ShapeMismatch)));
     assert_eq!(large.run(&[1_i64 << 32]), Ok(()));
 }
