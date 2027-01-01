@@ -366,19 +366,22 @@ struct Mixed {
 }
 
 impl Mixed {
-    fn new() -> Self {
-        let j3 = Revision::J3.evaluator();
+    fn outputs() -> Vec<Output> {
         let mut best = discrete("best", "argmax", "int64", &[ROWS]);
         if let Output::Discrete(d) = &mut best {
             // A changed choice without a certificate has only this scope.
             d.accepted_scopes.push("empirical-uncertainty".into());
         }
-        let policy = policy(vec![
+        vec![
             number("x", vec![1]),
             best,
             flag("f"),
             discrete("t", "tokens", "int64", &[2]),
-        ]);
+        ]
+    }
+    fn new() -> Self {
+        let j3 = Revision::J3.evaluator();
+        let policy = policy(Self::outputs());
         let mut scores = vec![0u8; ROWS * WORDS * 4];
         for row in 0..ROWS {
             for (word, score) in [(row, 3f32), (row + 1, 2.)] {
@@ -465,6 +468,93 @@ fn a_large_choice_and_its_neighbours_are_one_group() {
                 assert_eq!((a.reason(), a.scope()), (b.reason(), b.scope()));
             }
             assert_eq!(consume(g, groups[0].required()).status(), verdict);
+        }
+    }
+}
+
+/// An uncut neighbour with the wrong layout keeps the answer of J1, however
+/// large it is, and every other output of the group is still decided.
+#[test]
+fn a_large_neighbour_of_the_wrong_layout_keeps_its_answer() {
+    let (j2, j3) = (Revision::J2.evaluator(), Revision::J3.evaluator());
+    let n = (1usize << 20) + 1;
+    let scores = || wire_tensor("float32", &[ROWS, WORDS], &vec![0; ROWS * WORDS * 4]);
+    let long = || wire_tensor("int32", &[n], &vec![0; n * 4]);
+    let bytes = || wire_tensor("int8", &[n], &vec![0; n]);
+    let large = Mixed::new();
+    let mut small = Mixed::new();
+    small.reference.remove(1);
+    small.context.evidence.clear();
+    let small_outputs = || {
+        let mut all = Mixed::outputs();
+        all.remove(1);
+        all
+    };
+    for (i, (check, wrong)) in [
+        ("tokens", scores()),
+        ("tokens", long()),
+        ("tokens", bytes()),
+        ("bool@1", scores()),
+        ("bool@1", bytes()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (dtype, size) = match check {
+            "tokens" => ("int32", 4),
+            _ => ("bool", 1),
+        };
+        let good = wire_tensor(dtype, &[ROWS], &vec![0; ROWS * size]);
+        let output = || discrete("n", check, dtype, &[ROWS]);
+        for (r, y, want) in [
+            (
+                &good,
+                &wrong,
+                ("Fail", "Structural(DTypeShapeMismatch)", "structural"),
+            ),
+            (&wrong, &good, ("Inconclusive", "ReferenceInvalid", "none")),
+        ] {
+            // The judge before J3 answers the neighbour alone.
+            let side = |v: &Vec<u8>| [document(&j2, "n", v.clone())];
+            let before = judge(&j2, &policy(vec![output()]), &side(r), &side(y)).unwrap();
+            let before = before[0].view();
+
+            let decide = |m: &Mixed, mut outputs: Vec<Output>, cuts: &[Cuts]| {
+                let add = |v: &Vec<u8>| {
+                    let mut all = m.reference.clone();
+                    all.push(document(&j3, "n", v.clone()));
+                    all
+                };
+                outputs.push(output());
+                let p = policy(outputs);
+                let g = check_rows(&add(r), &add(y), &p, &work(), &m.context, cuts).unwrap();
+                assert_eq!(g.len(), m.reference.len() + 1);
+                let (now, others) = g.split_last().unwrap();
+                for x in others {
+                    let status = x.view().status();
+                    assert!(
+                        ["Pass", "EmpiricallyValidated"].contains(&status),
+                        "{status}"
+                    );
+                }
+                for v in [before, now.view()] {
+                    assert_eq!(
+                        (v.status(), v.reason(), v.scope()),
+                        want,
+                        "{check} {cuts:?}"
+                    );
+                }
+                assert_eq!(now.view().discrete_snapshot(), before.discrete_snapshot());
+            };
+            if i == 0 {
+                decide(&large, Mixed::outputs(), &[cut("best", &[10, 11])]);
+            }
+            // Without cuts of its own, as one part, and as two.
+            for own in [&[][..], &[ROWS], &[10, 11]] {
+                let mut cuts = vec![cut("t", &[1, 1])];
+                cuts.extend((!own.is_empty()).then(|| cut("n", own)));
+                decide(&small, small_outputs(), &cuts);
+            }
         }
     }
 }

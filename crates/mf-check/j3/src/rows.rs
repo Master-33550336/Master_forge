@@ -113,7 +113,7 @@ pub struct Whole {
     own_counts: Option<bool>,
     shared: String,
     own: Vec<(String, String)>,
-    /// Elements of the largest tensor in any document.
+    /// Elements of the largest tensor that the check reads.
     largest: usize,
     /// Most rows that one part may hold, whatever the values are.
     capacity: usize,
@@ -177,11 +177,14 @@ impl Whole {
             V::Map(m) => Some(m.values()),
             _ => None,
         });
-        let tensors: Vec<_> = (fields.flatten().chain([&reference, &candidate]))
-            .filter_map(Tensor::open)
+        let shape = dims(&declaration);
+        // A side without the declared layout is answered by its layout alone.
+        // Nothing reads its values, so its size asks for no cut.
+        let sides = [&reference, &candidate].map(|v| laid_out(&declaration, shape.as_deref(), v));
+        let tensors: Vec<_> = (fields.flatten().filter_map(Tensor::open))
+            .chain(sides.into_iter().flatten())
             .collect();
         let largest = tensors.iter().map(Tensor::size).max().unwrap_or(0);
-        let shape = dims(&declaration);
         let rows = shape.as_deref().and_then(<[V]>::first).map_or(1, extent);
         let unit = shape.as_deref().map_or(1, |d| match d {
             [] => 1,
@@ -515,16 +518,14 @@ fn by_row(value: &V, t: Tensor, units: usize) -> Field {
 }
 
 /// Reference or candidate with exactly the declared type and shape.
+fn laid_out(declaration: &V, shape: Option<&[V]>, value: &V) -> Option<Tensor> {
+    let V::Map(m) = declaration else { return None };
+    Tensor::open(value)
+        .filter(|t| Some(&V::Text(t.dtype.clone())) == m.get("dtype") && shape == Some(&t.dims))
+}
+
 fn side(declaration: &V, shape: Option<&[V]>, value: &V) -> Field {
-    let V::Map(m) = declaration else {
-        return Field::Fixed(V::X);
-    };
-    match Tensor::open(value) {
-        Some(t) if Some(&V::Text(t.dtype.clone())) == m.get("dtype") && shape == Some(&t.dims) => {
-            by_row(value, t, 1)
-        }
-        _ => Field::Fixed(V::X),
-    }
+    laid_out(declaration, shape, value).map_or(Field::Fixed(V::X), |t| by_row(value, t, 1))
 }
 
 /// Both halves of the evidence identity, from the original documents.
