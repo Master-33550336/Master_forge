@@ -3,7 +3,7 @@ mod subjects;
 use boundary::{Projection, list, option};
 use claims::{
     field_changed as change,
-    registration::{changed_builtin, exchange_for, view as stride},
+    registration::{changed_builtin, exchange_for, refusal, view as stride},
 };
 
 fn shape(s: &str) -> Vec<Dim> {
