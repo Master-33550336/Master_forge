@@ -9,3 +9,4 @@ publish.workspace = true
 [dependencies]
 mf-types.workspace = true
 forge-decision = { path = "legacy" }
+forge-decision-j2 = { path = "j2" }
