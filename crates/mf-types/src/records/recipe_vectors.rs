@@ -393,5 +393,5 @@ fn admission_matches_each_recipe_vector() {
         };
         assert_eq!(result, row["disposition"], "{case}");
     }
-    assert_eq!(cases.len(), 67);
+    assert_eq!(cases.len(), 69);
 }
