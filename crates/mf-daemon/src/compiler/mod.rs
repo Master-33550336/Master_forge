@@ -8,6 +8,7 @@ pub use memory::{Frame, MemoryError, MemoryPlan, PoolLimits, plan_state};
 mod order;
 pub use order::{CommitPlan, Order, OrderError, OrderMode, OrderedRegion, Selector, plan_order};
 mod rewrite;
+pub mod search;
 pub use analysis::{Analysis, Checked, Facts, RegionFacts, RowFacts, ValueFacts, analyse};
 pub use rewrite::{
     IdentityRule, RewriteProposal, RewriteScope, RuleClass, RuleError, W2Class, apply,
