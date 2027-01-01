@@ -497,6 +497,8 @@ fn local_corpus() {
         };
         let got = if *site == "rotate" {
             uses::rotate(args)
+        } else if matches!(*site, "promise-bit" | "promise-right") {
+            uses::promise(site, args).unwrap_or_else(|e| format!("{}/{}", e.name, e.reason))
         } else if *site == "limit" {
             let n = unsigned(&value("u64", args[1]));
             let bound = wire::limit_named(args[0]);

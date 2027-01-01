@@ -151,3 +151,47 @@ pub(super) fn rotate(args: &[&str]) -> String {
         })
         .collect()
 }
+
+// The unregistered definition never enters a program. Its scalar cast
+// body is checked by the real reader, then used at the row and rights
+// boundaries. The approval follows the exact canonical digest.
+pub(super) fn promise(site: &str, args: &[&str]) -> Result<String> {
+    let op = validated(Tag::Meaning, args[0]);
+    let m = op.bytes();
+    let bytes = value("exchange", args[1]);
+    let body = inspect(&bytes)?;
+    assert_eq!(body.root(), &digest(arg(field(m, 13), 0)));
+    let summaries = regions(&body, false)?;
+    let summary = &summaries[body.root()];
+    let sig = decode::signature(field(m, 4));
+    summary
+        .choices
+        .definition(&sig, &summary.boundary, field(m, 6))?;
+    if site == "promise-right" {
+        let mut rights = Approvals::default();
+        rights.promises.insert(digest(&value("digest", args[2])));
+        rights.check(
+            &Table::from([((Tag::Meaning, *op.digest()), m)]),
+            &summaries,
+        )?;
+        return Ok("accept".to_string());
+    }
+    let row = operation::Row {
+        m,
+        sig: &sig,
+        settings: &[],
+        children: vec![],
+        body: Some(summary),
+    };
+    let mut choices = operation::Choices::default();
+    let (_, mut stops) = row.check(
+        &types(args[2]),
+        &types(args[3]),
+        &Boundary::default(),
+        None,
+        &mut choices,
+    )?;
+    choices.check()?;
+    stops.restrict(&choices);
+    Ok(u8::from(stops.any()).to_string())
+}
