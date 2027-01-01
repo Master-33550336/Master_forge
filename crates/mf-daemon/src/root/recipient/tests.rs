@@ -1,6 +1,5 @@
 use super::*;
 use mf_types::records::{EffectIntent, ProgramRef};
-use std::os::unix::fs::DirBuilderExt;
 
 fn sample() -> (DeliveryAuthority, WorkerEffect) {
     let authority = DeliveryAuthority {
@@ -46,8 +45,7 @@ fn sample() -> (DeliveryAuthority, WorkerEffect) {
 
 #[test]
 fn private_log_commits_once_and_does_not_trust_worker_evidence() {
-    let dir = Path::new("../../target").join(format!("private-log-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let dir = crate::root::test_directory("private-log");
     let (authority, effect) = sample();
     let binding = Dispatcher {
         directory: &dir,

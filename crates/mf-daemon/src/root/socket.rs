@@ -20,44 +20,45 @@ use tonic::transport::server::Connected;
 
 pub(super) struct Endpoint {
     path: PathBuf,
-    inode: u64,
+    proof: PathBuf,
+    identity: (u64, u64),
     _directory: fs::File,
+}
+
+fn same_socket(path: &Path, identity: (u64, u64)) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == identity)
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.inode)
-        {
-            let _ = fs::remove_file(&self.path);
+        for path in [&self.path, &self.proof] {
+            if same_socket(path, self.identity) {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
 
-// A service started from a different data path still belongs to the same
-// account. Lock the directory handle without creating files in the home.
+// The lock lives in a fixed, sticky system directory. HOME, TMPDIR and
+// the service data path are all caller-controlled and cannot name it.
 pub(super) fn account_lock() -> io::Result<fs::File> {
-    let home = std::env::home_dir().ok_or_else(|| {
-        io::Error::other(
-            "No home directory. Check the account settings before starting the service",
-        )
-    })?;
-    let file = fs::File::open(home)?;
-    let meta = file.metadata()?;
-    if !meta.is_dir() || meta.uid() != UnixStream::pair()?.0.peer_cred()?.uid() {
-        return Err(io::Error::other(
-            "Use the home directory owned by this account",
-        ));
-    }
-    file.try_lock().map_err(io::Error::from)?;
-    Ok(file)
+    let uid = UnixStream::pair()?.0.peer_cred()?.uid();
+    account_lock_in(Path::new("/tmp"), uid)
 }
 
-pub(super) async fn listen(
-    folder: &Path,
-    limits: Limits,
-) -> io::Result<(Endpoint, impl Stream<Item = io::Result<Connection>>)> {
-    let uid = UnixStream::pair()?.0.peer_cred()?.uid();
+fn account_lock_in(parent: &Path, uid: u32) -> io::Result<fs::File> {
+    use std::os::unix::fs::DirBuilderExt;
+    let path = parent.join(format!(".mf-daemon-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    lock_directory(&path, uid)
+}
+
+fn lock_directory(folder: &Path, uid: u32) -> io::Result<fs::File> {
     let meta = fs::symlink_metadata(folder)?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
@@ -65,36 +66,68 @@ pub(super) async fn listen(
             "Use a private directory owned by this account with mode 0700",
         ));
     }
-    let path = folder.join(SOCKET);
     let directory = fs::File::open(folder)?;
     let opened = directory.metadata()?;
     if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
         return Err(io::Error::other("Directory changed. Select it again"));
     }
     directory.try_lock().map_err(io::Error::from)?;
-    // A crash releases both locks but leaves the socket name. Only a
-    // refused connection to the same private socket proves it is stale.
-    if let Ok(old) = fs::symlink_metadata(&path)
-        && old.file_type().is_socket()
-        && old.uid() == uid
-    {
-        match tokio::time::timeout(limits.deadline(), UnixStream::connect(&path)).await {
-            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                let now = fs::symlink_metadata(&path)?;
-                if now.file_type().is_socket() && (now.dev(), now.ino()) == (old.dev(), old.ino()) {
-                    fs::remove_file(&path)?;
-                }
-            }
-            _ => return Err(io::ErrorKind::AddrInUse.into()),
+    Ok(directory)
+}
+
+fn ownership_link(folder: &Path, inode: u64) -> PathBuf {
+    folder.join(format!(".mf-owner-{inode}"))
+}
+
+pub(super) async fn listen(
+    folder: &Path,
+    limits: Limits,
+) -> io::Result<(Endpoint, impl Stream<Item = io::Result<Connection>>)> {
+    let uid = UnixStream::pair()?.0.peer_cred()?.uid();
+    let directory = lock_directory(folder, uid)?;
+    let path = folder.join(SOCKET);
+    // A refused connection alone may be between bind and listen. Only
+    // recover a socket published with our private second link.
+    if let Ok(old) = fs::symlink_metadata(&path) {
+        let identity = (old.dev(), old.ino());
+        let proof = ownership_link(folder, old.ino());
+        if !old.file_type().is_socket()
+            || old.uid() != uid
+            || !same_socket(&proof, identity)
+            || !matches!(tokio::time::timeout(limits.deadline(), UnixStream::connect(&path)).await,
+                Ok(Err(e)) if e.kind()==io::ErrorKind::ConnectionRefused)
+            || !same_socket(&path, identity)
+            || !same_socket(&proof, identity)
+        {
+            return Err(io::ErrorKind::AddrInUse.into());
         }
+        fs::remove_file(&path)?;
+        fs::remove_file(proof)?;
     }
-    let listener = UnixListener::bind(&path)?;
+    // Publish only after bind, listen, private permissions and ownership
+    // evidence. A hard link never replaces an unrelated directory entry.
+    let staging = folder.join(format!(".mf{:08x}", u32::from_ne_bytes(super::random()?)));
+    let listener = UnixListener::bind(&staging)?;
+    let meta = fs::symlink_metadata(&staging)?;
+    let proof = ownership_link(folder, meta.ino());
+    let publish = || -> io::Result<()> {
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))?;
+        fs::hard_link(&staging, &proof)?;
+        if let Err(e) = fs::hard_link(&proof, &path) {
+            let _ = fs::remove_file(&proof);
+            return Err(e);
+        }
+        Ok(())
+    };
+    let result = publish();
+    let _ = fs::remove_file(&staging);
+    result?;
     let endpoint = Endpoint {
-        inode: fs::symlink_metadata(&path)?.ino(),
+        identity: (meta.dev(), meta.ino()),
+        proof,
         _directory: directory,
         path,
     };
-    fs::set_permissions(&endpoint.path, fs::Permissions::from_mode(0o600))?;
     let permits = Arc::new(Semaphore::new(limits.clients as usize));
     let connections = UnixListenerStream::new(listener).map(move |accepted| {
         let stream = accepted?;
@@ -171,7 +204,29 @@ impl AsyncWrite for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, symlink};
+    use std::os::unix::fs::{FileTypeExt, symlink};
+
+    #[test]
+    fn account_and_data_locks_are_independent() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = super::super::test_directory("lock");
+            let uid = UnixStream::pair().unwrap().0.peer_cred().unwrap().uid();
+            let account = account_lock_in(&root, uid).unwrap();
+            assert!(account_lock_in(&root, uid).is_err());
+            let data = lock_directory(&root, uid).unwrap();
+            drop(account);
+            assert!(lock_directory(&root, uid).is_err());
+            let account = account_lock_in(&root, uid).unwrap();
+            drop(data);
+            assert!(lock_directory(&root, uid).is_ok());
+            drop(account);
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
 
     #[test]
     fn silent_peers_expire_even_after_negotiation() {
@@ -180,8 +235,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let root = Path::new("../../target").join(format!("idle-{}", std::process::id()));
-            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let root = super::super::test_directory("idle");
             let limits = Limits {
                 clients: 1,
                 ..Limits::default()
@@ -225,8 +279,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let root = Path::new("../../target").join(format!("service-{}", std::process::id()));
-            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let root = super::super::test_directory("service");
             let name = root.join(SOCKET);
             let alias = root.join("alias");
             let limits = Limits::default();
@@ -244,6 +297,11 @@ mod tests {
             assert!(listen(&root, limits).await.is_err());
             assert!(name.exists());
             drop(unrelated);
+            // Even a refused connection is not evidence of ownership.
+            let original = fs::symlink_metadata(&name).unwrap();
+            assert!(listen(&root, limits).await.is_err());
+            assert!(same_socket(&name, (original.dev(), original.ino())));
+            fs::remove_file(&name).unwrap();
             let listener = listen(&root, limits).await.unwrap();
             let metadata = fs::symlink_metadata(&name).unwrap();
             assert!(metadata.file_type().is_socket());

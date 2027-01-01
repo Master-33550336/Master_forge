@@ -261,11 +261,21 @@ impl Control for Service {
                     "Send ClientHello before other commands.",
                 ));
             };
-            let features = self.codec.negotiate(hello).map_err(|_| {
+            let mut features = self.codec.negotiate(hello).map_err(|_| {
                 Status::failed_precondition(
                     "Required feature unavailable. Check the service version.",
                 )
             })?;
+            // Every Watch must be able to carry the snapshot required
+            // when the catalog changes or the supplied cursor expires.
+            if !features.contains(&mf_wire::CONTRACTS) {
+                if hello.required.contains(&mf_wire::WATCH) {
+                    return Err(Status::failed_precondition(
+                        "Watch requires snapshot support. Offer contract records and reconnect.",
+                    ));
+                }
+                features.retain(|feature| *feature != mf_wire::WATCH);
+            }
             let session = request
                 .extensions()
                 .get::<Arc<Session>>()
@@ -299,11 +309,6 @@ impl Control for Service {
         Self: 'a,
     {
         Box::pin(async move {
-            let canonical = request
-                .extensions()
-                .get::<Arc<Session>>()
-                .and_then(|s| s.handshake.get())
-                .is_some_and(|h| h.features.contains(&mf_wire::CONTRACTS));
             let watch = self
                 .dispatch(Method::Watch, request, |cmd, frame| cmd.watch(frame))
                 .await?
@@ -316,7 +321,7 @@ impl Control for Service {
                 .cloned()
                 .ok_or_else(|| status(Error::NotFound))?;
             Ok(Response::new(watch::Events::new(
-                project, self.clock, canonical, watch,
+                project, self.clock, watch,
             )))
         })
     }
@@ -367,6 +372,19 @@ async fn serve(folder: &Path, limits: Limits) -> io::Result<()> {
         .serve_with_incoming_shutdown(service, incoming, stop)
         .await
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+fn test_directory(name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = Path::new("../../target");
+    std::fs::create_dir_all(parent).unwrap();
+    let path = parent.join(format!("{name}-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    path
 }
 
 #[cfg(test)]
@@ -522,5 +540,43 @@ mod tests {
                 tonic::Code::Unimplemented
             );
         });
+    }
+
+    #[test]
+    fn watch_needs_snapshot_support() {
+        use mf_wire::{CONTRACTS, ClientHello, WATCH};
+        let service = Service {
+            limits: Limits::default(),
+            clock: authority::now_ms,
+            projects: Mutex::default(),
+            codec: Codec::new(mf_wire::MAX_BYTES, MAX_DEPTH, &[WATCH, CONTRACTS]).unwrap(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let negotiate = |offered, required| {
+            let mut request = Request::new(Frame {
+                request: mf_types::RequestId::from_raw(7),
+                body: Message::Negotiate(ClientHello { offered, required }),
+            });
+            request
+                .extensions_mut()
+                .insert(Arc::new(Session::from_peer(501, Some(501)).unwrap()));
+            runtime
+                .block_on(service.negotiate(request))
+                .map(|r| r.into_inner().body)
+        };
+        assert_eq!(
+            negotiate(vec![WATCH], vec![]).unwrap(),
+            Message::Features(vec![])
+        );
+        assert_eq!(
+            negotiate(vec![WATCH], vec![WATCH]).unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            negotiate(vec![WATCH, CONTRACTS], vec![WATCH]).unwrap(),
+            Message::Features(vec![WATCH, CONTRACTS])
+        );
     }
 }

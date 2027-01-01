@@ -14,7 +14,6 @@ type Read = JoinHandle<Result<(Watch, Option<Frame>), Error>>;
 pub(super) struct Events {
     project: Arc<Mutex<Project>>,
     clock: fn() -> Result<u64, Error>,
-    canonical: bool,
     next: Option<Watch>,
     pending: Option<Read>,
 }
@@ -29,13 +28,11 @@ impl Events {
     pub(super) fn new(
         project: Arc<Mutex<Project>>,
         clock: fn() -> Result<u64, Error>,
-        canonical: bool,
         watch: Watch,
     ) -> Self {
         Self {
             project,
             clock,
-            canonical,
             next: Some(watch),
             pending: None,
         }
@@ -65,14 +62,8 @@ impl Stream for Events {
             Ok(Ok((watch, Some(frame)))) => {
                 if matches!(frame.body, Message::Event { .. }) {
                     self.next = Some(watch);
-                    Ok(frame)
-                } else if self.canonical {
-                    Ok(frame)
-                } else {
-                    Err(Status::failed_precondition(
-                        "Expired cursor. Negotiate contract records and reload the project view.",
-                    ))
                 }
+                Ok(frame)
             }
             Ok(Err(e)) => Err(status(e)),
             Err(_) => Err(status(Error::Unavailable)),

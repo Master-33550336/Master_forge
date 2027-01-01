@@ -558,7 +558,7 @@ pub mod service {
         peer == Some(account)
     }
 
-    /// Tunable control budgets (decision 286).
+    /// Tunable control budgets.
     #[derive(Clone, Copy)]
     pub struct Limits {
         pub frame_bytes: u32,

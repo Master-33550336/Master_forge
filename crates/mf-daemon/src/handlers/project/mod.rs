@@ -49,6 +49,7 @@ mod tests {
     #[test]
     fn inspection_reads_only_the_complete_bounded_manifest() {
         let root = Path::new("../../target").join(format!("inspect-{}", std::process::id()));
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
         fs::create_dir(&root).unwrap();
         let private = root.join(".masterforge");
         fs::create_dir(&private).unwrap();

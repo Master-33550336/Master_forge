@@ -198,8 +198,7 @@ mod tests {
     use std::{cell::Cell, fs, path::Path};
 
     fn consent(name: &str, owner: Peer) -> (std::path::PathBuf, Project) {
-        let root = Path::new("../../target").join(format!("{name}-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let root = crate::root::test_directory(name);
         let project = fixture(&root, owner, random().unwrap(), true);
         (root, project)
     }
@@ -591,8 +590,7 @@ mod tests {
     fn retry_after_reopening_rechecks_the_intent_and_keeps_the_first_receipt() {
         use mf_platform::store::RevisionType;
         use mf_types::{Amount, Intent, ObjectType, RequestId, RevisionId};
-        let root = Path::new("../../target").join(format!("reopen-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let root = crate::root::test_directory("reopen");
         let installation = restart::Installation::new();
         let peer = Peer {
             principal: 1,
