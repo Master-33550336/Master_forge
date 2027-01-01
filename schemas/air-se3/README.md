@@ -1025,7 +1025,7 @@ Four rules unpack stored weights inside a program. They are ordinary definitions
 - `group_dequantize` takes (q - z) without overflow, casts its size exactly to F, multiplies by the scale and rounds once to F. A difference that F cannot hold is `NotExact`.
 - `codebook`: J is 1 (one table for all blocks) or B (one for each block). M tables stand in one tensor, made with `stack` if they are stored one by one. The first table entry is widened exactly, each next one is added in order with one rounding to F, then the scale is multiplied with one rounding. F is f32 or f64, E is f32, bf16 or f16, so that widening is always exact.
 - An index outside a table is `IndexOutside`.
-- The codes, tables and scales are stored, not computed in the run. A file reader also refuses what section 19 of `schemas/air-storage` lists, a scale that is not finite or not above 0, and a decoded value that is not finite. A program does not check these.
+- The codes, tables and scales are stored, not computed in the run. For packed layouts, a file reader checks the rules in section 19 of `schemas/air-storage`. A file reader also refuses a group scale that is not finite or not above 0, a codebook table word or row scale that is not finite, and a decoded value that is not finite. A program does not check these.
 
 ## 18 What is not decided or not here
 
