@@ -39,7 +39,7 @@ impl RowSources<'_> {
         settings: &[Option<Setting>],
         checks: &Checks,
     ) -> Result<()> {
-        let mut new = BTreeSet::new();
+        let mut new = BTreeMap::new();
         let available = |d: &Dim| -> Result<()> {
             for k in d.variables()? {
                 if !self.supplied.contains(&k) {
@@ -61,8 +61,8 @@ impl RowSources<'_> {
         for d in &checks.required {
             available(d)?;
         }
-        for &(_, k) in &checks.fresh {
-            if self.supplied.contains(&k) || !new.insert(k) {
+        for &(producer, k) in &checks.fresh {
+            if self.supplied.contains(&k) || new.insert(k, producer).is_some() {
                 return Err(MULTIPLE.at(k, &[]));
             }
             let Some(Length::Fresh(range)) = self.scope.lengths.get(index(k)?) else {
@@ -78,26 +78,26 @@ impl RowSources<'_> {
         for (i, t) in results.iter().enumerate() {
             t.walk_axes(|path, d| {
                 if let Dim::Length(k) = d
-                    && new.contains(k)
+                    && let Some(&producer) = new.get(k)
                 {
                     found.insert(*k);
-                    places.push(((self.next, i as u64, path.to_vec()), *k));
+                    places.push(((self.next, i as u64, path.to_vec()), producer));
                 }
                 for k in d.variables()? {
-                    if !self.supplied.contains(&k) && !new.contains(&k) {
+                    if !self.supplied.contains(&k) && !new.contains_key(&k) {
                         return Err(UNBOUND.at(k, &[]));
                     }
                 }
                 Ok(())
             })?;
         }
-        if let Some(&k) = new.difference(&found).next() {
+        if let Some(&k) = new.keys().find(|k| !found.contains(k)) {
             return Err(UNBOUND.at(k, &[]));
         }
         self.next = self.next.checked_add(1).ok_or(LIMIT)?;
         self.constants.merge(checks.constants);
         self.producers.extend(places);
-        self.supplied.extend(new);
+        self.supplied.extend(new.into_keys());
         Ok(())
     }
     /// Run after state links and before checking key uses.
@@ -116,7 +116,9 @@ impl RowSources<'_> {
         }
         Ok(())
     }
-    pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<u64> {
-        self.producers.get(&(row, result, path.to_vec())).copied()
+    pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<(u64, u64)> {
+        self.producers
+            .get(&(row, result, path.to_vec()))
+            .map(|&k| (row, k))
     }
 }

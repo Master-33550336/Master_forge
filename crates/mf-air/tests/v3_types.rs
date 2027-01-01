@@ -1662,3 +1662,101 @@ fn range_endpoint_products_are_checked_before_the_candidate_exists() {
         assert_eq!(child.run_with_fresh(&[n], &[(1, 3)]), expected);
     }
 }
+
+#[test]
+fn a_prior_producer_can_supply_an_open_yield() {
+    let caller = two_names();
+    let mut rows = caller.rows().unwrap();
+    let first = [array(&[Length(0)])];
+    let sig = producing_signature();
+    let check = sig.bind(&[], &first, &[], &caller).unwrap();
+    rows.admit(&[], &first, &[], &check).unwrap();
+    let mut b = fresh_child(vec![Length(0), Length(1)]);
+    b.scope.lengths.insert(0, Declaration::Open(None));
+    let ys = b.yields.clone();
+    let call = Control::Call
+        .check_row(&[], &ys, &[b], None, &caller)
+        .unwrap();
+    rows.admit(&[], &ys, &[], &call).unwrap();
+    rows.finish().unwrap();
+    assert!(call.run_entry(&[]).is_err());
+    assert!(call.run_entry(&[3]).is_ok());
+    assert!(call.run_with_fresh(&[3], &[(1, 2)]).is_ok());
+}
+
+#[test]
+fn pending_slots_do_not_hide_known_factors_or_create_a_strict_edge() {
+    let mut b = fresh_child(vec![]);
+    b.scope.lengths.insert(0, Declaration::Open(None));
+    b.parameters = vec![array(&[Length(0)])];
+    let d = Scale(2, Box::new(Length(1)));
+    b.scope.constraints = vec![Constraint::Equal(d.clone(), d)];
+    let proof = b.scope.compose(&Length(0), &Length(0), 100).unwrap();
+    assert_eq!(proof.run(&[2]), Ok(()));
+    assert_eq!(proof.run(&[2, i64::MAX]), Err(Stop::Limit));
+    let root = b.entry_checks().unwrap();
+    assert!(!root.can_stop());
+    assert_eq!(root.run_entry(&[2]), Ok(()));
+    assert_eq!(root.run_entry(&[]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    b.yields = vec![array(&[Length(0), Literal(2), Length(1)])];
+    let c = b
+        .bind(
+            &b.parameters,
+            &[array(&[Length(0), Literal(2), Literal(0)])],
+        )
+        .unwrap();
+    assert_eq!(c.run_entry(&[i64::MAX]), Err(Stop::Limit));
+}
+
+#[test]
+fn all_repeat_names_of_one_builtin_share_the_candidate() {
+    let caller = two_names();
+    let mut sig = producing_signature();
+    sig.results = vec![ResultRule::Repeat(port(array(&[Length(0)])), Expr::Int(3))];
+    let ys = [0, 1, 0].map(|k| array(&[Length(k)]));
+    let check = sig.bind(&[], &ys, &[], &caller).unwrap();
+    let mut rows = caller.rows().unwrap();
+    rows.admit(&[], &ys, &[], &check).unwrap();
+    rows.finish().unwrap();
+    assert_eq!(check.fresh, [(0, 0), (0, 1)]);
+    assert_eq!(check.run_entry(&[]), Ok(()));
+    assert_eq!(check.run_with_fresh(&[], &[(0, 2)]), Ok(()));
+    assert!(check.run_with_fresh(&[], &[(0, 3)]).is_err());
+    sig.lengths[0] = vec![Source::Fresh(Fresh::Row {
+        row: 0,
+        result: 1,
+        path: vec![0],
+    })];
+    let export = sig.bind_body(&[], &ys, &[], &caller, &rows).unwrap();
+    let mut outer = caller.rows().unwrap();
+    outer.admit(&[], &ys, &[], &export).unwrap();
+    outer.finish().unwrap();
+    assert_eq!(export.run_with_fresh(&[], &[(0, 2)]), Ok(()));
+    assert!(export.run_with_fresh(&[], &[(0, 3)]).is_err());
+}
+
+#[test]
+fn internal_signature_producer_precedes_its_dependent_comparisons() {
+    let mut sig = producing_signature();
+    let Source::Fresh(Fresh::Builtin { fault, .. }) = &mut sig.lengths[0][0] else {
+        unreachable!()
+    };
+    *fault = Fault::IndexOutside;
+    sig.results = vec![ResultRule::One(port(array(&[Add(
+        Box::new(Length(0)),
+        Box::new(Literal(1)),
+    )])))];
+    let c = sig
+        .bind(&[], &[array(&[Literal(3)])], &[], &open(0))
+        .unwrap();
+    assert_eq!(c.run_entry(&[]), Ok(()));
+    assert_eq!(c.run_with_fresh(&[], &[(0, 2)]), Ok(()));
+    assert_eq!(
+        c.run_with_fresh(&[], &[(0, 3)]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+    assert_eq!(
+        c.run_with_fresh(&[], &[(0, 4)]),
+        Err(Stop::Fault(Fault::IndexOutside))
+    );
+}

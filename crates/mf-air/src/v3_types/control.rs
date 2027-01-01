@@ -152,7 +152,9 @@ impl Control {
         match (self, children) {
             (Call, [child]) => {
                 let check = child.bind_ports(args, results, caller)?;
+                out.call = true;
                 out.fresh.clone_from(&check.fresh);
+                out.local.clone_from(&check.local);
                 out.children.push(check);
             }
             (Cond | Switch, branches)
@@ -235,7 +237,8 @@ impl Control {
         }
         for child in &out.children {
             child.sources()?;
-            if *self != Call && !child.local.is_empty() {
+            out.required.extend_from_slice(&child.required);
+            if *self != Call && child.exports {
                 return Err(MULTIPLE);
             }
         }

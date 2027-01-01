@@ -14,7 +14,11 @@ pub struct Checks {
     pub guards: Vec<(Constraint, Fault)>,
     /// Entry guards run only on visits to this child.
     pub children: Vec<Checks>,
+    /// (producer, receiving name), once per distinct name.
     pub fresh: Vec<(u64, u64)>,
+    pub(super) exports: bool,
+    pub(super) call: bool,
+    scope: bool,
     pub(super) stops: bool,
     pub(super) constants: super::control::Constants,
     pub(super) required: Vec<Dim>,
@@ -23,96 +27,180 @@ pub struct Checks {
     // A product limit never creates a strict edge.
     shapes: Vec<Vec<Dim>>,
 }
+/// A visit has one slot per producer. Each receiving name refers to that
+/// slot. On entry a pending value stays symbolic, even if the caller has
+/// supplied an expected result size. Missing inputs are always an error.
+pub struct VisitLengths<'a> {
+    inputs: &'a [i64],
+    slots: BTreeMap<u64, Option<i64>>,
+}
+impl VisitLengths<'_> {
+    fn resolve(&self, k: u64) -> Result<Dim> {
+        match self.slots.get(&k) {
+            Some(None) => Ok(Dim::Length(k)),
+            Some(Some(n)) => Ok(Dim::Literal(*n)),
+            None => match self.inputs.get(index(k)?) {
+                Some(&n) if n >= 0 => Ok(Dim::Literal(n)),
+                _ => Err(SHAPE),
+            },
+        }
+    }
+    fn ready(&self, k: u64) -> Result<Dim> {
+        match self.resolve(k)? {
+            Dim::Length(_) => Err(UNBOUND),
+            d => Ok(d),
+        }
+    }
+    /// Only a producer that has not yet run can defer this comparison.
+    pub fn extent(&self, d: &Dim) -> std::result::Result<Option<i64>, Stop> {
+        match d.replace(&|k| self.ready(k), 1) {
+            Err(e) if e == UNBOUND => Ok(None),
+            other => Ok(Some(other?.extent(&[])?)),
+        }
+    }
+}
+
 impl Checks {
     pub fn can_stop(&self) -> bool {
         self.stops || !self.guards.is_empty() || self.children.iter().any(Self::can_stop)
     }
+    /// Check already published lengths, including all aliases.
     pub fn run(&self, lengths: &[i64]) -> std::result::Result<(), Stop> {
-        self.execute(lengths, Some(&BTreeMap::new()))
+        let mut published = BTreeMap::new();
+        for &(producer, slot) in &self.fresh {
+            if let Some(&n) = lengths.get(index(slot)?) {
+                published.insert(producer, n);
+            }
+        }
+        // In a scope, successive rows can publish lengths separately.
+        // A single invocation, in contrast, must finish all its producers.
+        if !self.scope && published.len() != self.local.len() {
+            return Err(UNBOUND.into());
+        }
+        self.execute(lengths, Some(&published)).map(|_| ())
     }
-    /// Before visiting a child, check only values available on entry.
     pub fn run_entry(&self, lengths: &[i64]) -> std::result::Result<(), Stop> {
+        self.entry_values(lengths).map(|_| ())
+    }
+    pub fn entry_values<'a>(
+        &self,
+        lengths: &'a [i64],
+    ) -> std::result::Result<VisitLengths<'a>, Stop> {
         self.execute(lengths, None)
     }
-    /// Produced pairs are (child-local binder, candidate). Each candidate
-    /// comes from one producer, even when it appears in several results.
     pub fn run_with_fresh(
         &self,
         lengths: &[i64],
         produced: &[(u64, i64)],
     ) -> std::result::Result<(), Stop> {
+        self.return_values(lengths, produced).map(|_| ())
+    }
+    /// A producer reports one candidate, regardless of the number of names
+    /// or literal checks on its results. A caller may omit every new name.
+    pub fn return_values<'a>(
+        &self,
+        lengths: &'a [i64],
+        produced: &[(u64, i64)],
+    ) -> std::result::Result<VisitLengths<'a>, Stop> {
         let mut values = BTreeMap::new();
         for &(k, n) in produced {
             if n < 0 || values.insert(k, n).is_some() {
                 return Err(SHAPE.into());
             }
         }
-        if let [child] = self.children.as_slice()
-            && !child.local.is_empty()
-        {
-            self.run(lengths)?;
-            return child.execute(lengths, Some(&values));
-        }
-        // A signature may also have published a candidate in a caller
-        // slot. Its supplied value and its exported value must agree.
-        for &(k, n) in &self.fresh {
-            if !self.local.contains(&k)
-                && values.remove(&k).ok_or(UNBOUND)? != *lengths.get(index(n)?).ok_or(UNBOUND)?
-            {
-                return Err(SHAPE.into());
-            }
-        }
-        self.execute(lengths, Some(&values))
-    }
-    fn execute(
-        &self,
-        lengths: &[i64],
-        produced: Option<&BTreeMap<u64, i64>>,
-    ) -> std::result::Result<(), Stop> {
-        if let Some(values) = produced
-            && values.keys().copied().ne(self.local.iter().copied())
+        if (!self.scope && values.len() != self.local.len())
+            || values.keys().any(|k| !self.local.contains(k))
         {
             return Err(UNBOUND.into());
         }
-        if self.local.is_empty() {
-            for shape in &self.shapes {
-                Dim::specialise(shape, lengths)?;
+        self.execute(lengths, Some(&values))
+    }
+    fn execute<'a>(
+        &self,
+        lengths: &'a [i64],
+        produced: Option<&BTreeMap<u64, i64>>,
+    ) -> std::result::Result<VisitLengths<'a>, Stop> {
+        let mut slots = BTreeMap::new();
+        for &k in &self.local {
+            let value = produced.and_then(|values| values.get(&k).copied());
+            if value.is_some_and(|n| n < 0) {
+                return Err(SHAPE.into());
             }
-            for (c, fault) in &self.guards {
-                c.enforce(lengths, *fault)?;
-            }
-            return Ok(());
+            slots.insert(LOCAL + k, value);
         }
-        let resolve = |slot: u64| {
-            if slot < LOCAL {
-                return Ok(Dim::Length(slot));
+        for &(k, n) in &self.fresh {
+            let value = *slots.get(&(LOCAL + k)).ok_or(UNBOUND)?;
+            if let Some(v) = value
+                && lengths.get(index(n)?).is_some_and(|&x| x != v)
+            {
+                return Err(SHAPE.into());
             }
-            let n = produced
-                .and_then(|v| v.get(&(slot - LOCAL)))
-                .ok_or(UNBOUND)?;
-            Ok(Dim::Literal(*n))
+            slots.insert(n, value);
+        }
+        let visit = VisitLengths {
+            inputs: lengths,
+            slots,
         };
+        self.check_values(&visit)?;
+        // A call and its child share the same invocation. Other controls
+        // visit their children separately, if selected.
+        if self.call {
+            self.children.first().ok_or(COUNT)?.check_values(&visit)?;
+        }
+        Ok(visit)
+    }
+    fn check_values(&self, visit: &VisitLengths) -> std::result::Result<(), Stop> {
         for shape in &self.shapes {
-            let concrete = shape
+            // Each still-open factor counts as one. A pending factor may
+            // not hide overflow in the remaining factors.
+            let dims = shape
                 .iter()
-                .map(|d| d.replace(&resolve, 1))
-                .collect::<Result<Vec<_>>>();
-            match concrete {
-                Err(e) if produced.is_none() && e == UNBOUND => (),
-                other => Dim::specialise(&other?, lengths)?,
-            }
+                .map(|d| d.replace(&|k| visit.resolve(k), 1))
+                .collect::<Result<Vec<_>>>()?;
+            Dim::check_product(&dims)?;
         }
         for (c, fault) in &self.guards {
-            match c.replace(&resolve, 1) {
-                Err(e) if produced.is_none() && e == UNBOUND => (),
-                other => other?.enforce(lengths, *fault)?,
+            match c.replace(&|k| visit.ready(k), 1) {
+                Err(e) if e == UNBOUND => (),
+                other => other?.enforce(&[], *fault)?,
             }
         }
         Ok(())
     }
+    pub(super) fn scope_limits(scope: &Scope) -> Result<Self> {
+        let mut checks = Self {
+            scope: true,
+            ..Self::default()
+        };
+        for (i, length) in scope.lengths.iter().enumerate() {
+            if matches!(length, Length::Fresh(_)) {
+                let k = i as u64;
+                checks.local.insert(k);
+                checks.fresh.push((k, k));
+            }
+            if let Length::Open(Some(r)) | Length::Fresh(r) = length {
+                r.keep_products(&mut checks)?;
+            }
+        }
+        for c in &scope.constraints {
+            c.keep_products(&mut checks)?;
+        }
+        Ok(checks)
+    }
     pub(super) fn sources(&self) -> Result<()> {
         if let Some(e) = &self.source_error {
             return Err(e.clone());
+        }
+        Ok(())
+    }
+    fn receive(&mut self, owners: &mut BTreeMap<u64, u64>, k: u64, n: u64) -> Result<()> {
+        match owners.get(&n) {
+            Some(&other) if other != k => return Err(MULTIPLE.at(n, &[])),
+            Some(_) => (),
+            None => {
+                owners.insert(n, k);
+                self.fresh.push((k, n));
+            }
         }
         Ok(())
     }
@@ -121,17 +209,13 @@ impl Checks {
             let Some(Length::Fresh(r)) = caller.lengths.get(index(n)?) else {
                 return Err(UNBOUND);
             };
-            let candidate = if self.local.contains(&k) {
-                LOCAL + k
-            } else {
-                n
-            };
-            self.range_guard(candidate, r)?;
+            self.range_guard(LOCAL + k, r)?;
         }
         Ok(())
     }
     fn range_guard(&mut self, k: u64, range: &Range) -> Result<()> {
         range.check()?;
+        range.keep_products(self)?;
         self.guards.push((
             Constraint::Within(Dim::Length(k), range.clone()),
             Fault::ShapeMismatch,
@@ -146,8 +230,9 @@ impl Checks {
         Ok(())
     }
     pub(super) fn predicate(&mut self, c: Constraint) -> Result<()> {
+        c.keep_products(self)?;
         match c.compare()? {
-            Comparison::True => c.keep_products(self)?,
+            Comparison::True => (),
             Comparison::False => return Err(SHAPE),
             Comparison::Unknown => self.guards.push((c, Fault::ShapeMismatch)),
         }
@@ -407,16 +492,13 @@ impl Boundary {
     /// are checked here. Assumptions are checked at child invocations.
     pub fn entry_checks(&self) -> Result<Checks> {
         self.check_root()?;
-        let mut checks = Checks::default();
+        let mut checks = Checks::scope_limits(&self.scope)?;
         for (i, length) in self.scope.lengths.iter().enumerate() {
             if let Length::Open(Some(range)) = length {
                 checks.predicate(Constraint::Within(Dim::Length(i as u64), range.clone()))?;
             }
         }
         checks.ports(&self.parameters)?;
-        for c in &self.scope.constraints {
-            c.keep_products(&mut checks)?;
-        }
         for c in &self.entry {
             checks.predicate(c.clone())?;
         }
@@ -462,11 +544,16 @@ impl Boundary {
             .chain(self.yields.iter().zip(results));
         let mut bound = vec![None; self.scope.lengths.len()];
         let mut owners = BTreeMap::new();
+        let mut inputs = BTreeSet::new();
         let mut out = Checks::default();
         for (i, (formal, actual)) in pairs.clone().enumerate() {
             actual.walk_axes(|_, d| {
-                if d.variables()?.iter().any(|&n| n >= LOCAL) {
+                let variables = d.variables()?;
+                if variables.iter().any(|&n| n >= LOCAL) {
                     return Err(DANGLING);
+                }
+                if i < args.len() {
+                    inputs.extend(variables);
                 }
                 Ok(())
             })?;
@@ -479,8 +566,9 @@ impl Boundary {
                             out.source_error.get_or_insert(UNBOUND.at(k, &[]));
                         }
                         out.local.insert(k);
+                        out.exports = true;
                     }
-                    if !matches!(x, Dim::Length(_)) || slot.is_some() {
+                    if !matches!(x, Dim::Length(_)) || (!fresh && slot.is_some()) {
                         continue;
                     }
                     // Constructor and rank failures belong to the ordered
@@ -488,17 +576,22 @@ impl Boundary {
                     let Ok(d) = actual.axis(path) else { continue };
                     if fresh {
                         let Dim::Length(n) = d else { continue };
-                        if let Some(scope) = caller
-                            && !matches!(scope.lengths.get(index(*n)?), Some(Length::Fresh(_)))
+                        if inputs.contains(n)
+                            || caller.is_some_and(|scope| {
+                                !matches!(scope.lengths.get(*n as usize), Some(Length::Fresh(_)))
+                            })
                         {
                             continue;
                         }
-                        if owners.insert(*n, k).is_some() {
-                            out.source_error.get_or_insert(MULTIPLE.at(*n, &[]));
+                        if let Err(e) = out.receive(&mut owners, k, *n) {
+                            out.source_error.get_or_insert(e);
                         }
-                        out.fresh.push((k, *n));
+                    } else {
+                        if i >= args.len() {
+                            out.required.push(d.clone());
+                        }
+                        *slot = Some(d.clone());
                     }
-                    *slot = Some(d.clone());
                 }
                 Ok(())
             })?;
@@ -519,6 +612,24 @@ impl Boundary {
         for (x, y) in pairs {
             matcher.pair(x, y, &mut out)?;
         }
+        // Private producers can be read by a constraint or by the range
+        // of another producer without appearing in any result.
+        let mut referenced = BTreeSet::new();
+        for c in &self.scope.constraints {
+            c.references(&mut referenced)?;
+        }
+        for l in &self.scope.lengths {
+            if let Length::Fresh(r) = l {
+                for end in r.ends() {
+                    referenced.extend(end.variables()?);
+                }
+            }
+        }
+        for k in referenced {
+            if matches!(self.scope.lengths[index(k)?], Length::Fresh(_)) {
+                out.local.insert(k);
+            }
+        }
         for (i, l) in self.scope.lengths.iter().enumerate() {
             match l {
                 Length::Open(Some(r)) => {
@@ -530,6 +641,8 @@ impl Boundary {
                     range.check()?;
                     if out.local.contains(&(i as u64)) {
                         out.range_guard(LOCAL + i as u64, &range)?;
+                    } else {
+                        range.keep_products(&mut out)?;
                     }
                     out.stops = true;
                 }
@@ -677,7 +790,7 @@ impl Signature {
             lengths: vec![Length::Open(None); self.lengths.len()],
             constraints: self.constraints.clone(),
         };
-        let mut owners = BTreeSet::new();
+        let mut owners = BTreeMap::new();
         for (i, sites) in self.lengths.iter().enumerate() {
             let k = i as u64;
             let [site] = sites.as_slice() else {
@@ -740,8 +853,8 @@ impl Signature {
                         }
                         declared.lengths[i] = Length::Fresh(range.clone());
                     }
-                    let mut selected = None;
-                    let mut occurs = false;
+                    // The registered producer supplies the value even
+                    // when no result exposes a bare axis for it.
                     for (j, actual) in results.iter().enumerate() {
                         let rule = match self.results.as_slice() {
                             [repeat @ ResultRule::Repeat(..)] => Some(repeat),
@@ -749,33 +862,22 @@ impl Signature {
                         };
                         if let Some(p) = rule.and_then(ResultRule::first) {
                             p.ty.walk_axes(|path, x| {
-                                if x == &Dim::Length(k) {
-                                    occurs = true;
-                                    if let Dim::Length(n) = actual.axis(path)?
-                                        && matches!(
-                                            caller.lengths.get(index(*n)?),
-                                            Some(Length::Fresh(_))
-                                        )
-                                    {
-                                        selected.get_or_insert(*n);
-                                    }
+                                if x == &Dim::Length(k)
+                                    && let Dim::Length(n) = actual.axis(path)?
+                                    && matches!(
+                                        caller.lengths.get(index(*n)?),
+                                        Some(Length::Fresh(_))
+                                    )
+                                {
+                                    out.receive(&mut owners, k, *n)
+                                        .map_err(|_| MULTIPLE.at(k, sites))?;
                                 }
                                 Ok(())
                             })?;
                         }
                     }
-                    if let Some(n) = selected {
-                        if !owners.insert(n) {
-                            return Err(MULTIPLE.at(k, sites));
-                        }
-                        out.fresh.push((k, n));
-                        Dim::Length(n)
-                    } else if occurs {
-                        out.local.insert(k);
-                        Dim::Length(LOCAL + k)
-                    } else {
-                        return Err(err());
-                    }
+                    out.local.insert(k);
+                    Dim::Length(LOCAL + k)
                 }
             };
             if matches!(site, Source::Result { .. }) {
@@ -839,6 +941,7 @@ impl Signature {
                     return Err(UNBOUND.at(k, &self.lengths[index(k)?]));
                 }
                 range.check()?;
+                range.keep_products(&mut out)?;
                 out.required.extend(range.ends().into_iter().cloned());
                 if guards
                     .insert(*site, (Constraint::Within(Dim::Length(n), range), *fault))
@@ -848,12 +951,12 @@ impl Signature {
                 }
             }
         }
-        for (i, (site, guard)) in guards.into_iter().enumerate() {
-            if i as u64 != site {
-                return Err(UNBOUND);
-            }
-            out.guards.push(guard);
+        if guards.keys().copied().ne(0..guards.len() as u64) {
+            return Err(UNBOUND);
         }
+        // Producer guards run in site order before comparisons that
+        // consume the candidates, including those against literal axes.
+        out.guards = guards.into_values().chain(out.guards).collect();
         out.receiving_ranges(caller)?;
         Ok(out)
     }

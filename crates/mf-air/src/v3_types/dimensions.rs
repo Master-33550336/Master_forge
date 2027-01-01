@@ -248,6 +248,12 @@ impl Comparison {
     }
 }
 impl Range {
+    pub(super) fn keep_products(&self, checks: &mut Checks) -> Result<()> {
+        for d in self.ends() {
+            d.keep_products(checks)?;
+        }
+        Ok(())
+    }
     pub(super) fn ends(&self) -> Vec<&Dim> {
         std::iter::once(&self.low).chain(&self.high).collect()
     }
@@ -267,6 +273,17 @@ impl Range {
     }
 }
 impl Constraint {
+    pub(super) fn references(&self, variables: &mut BTreeSet<u64>) -> Result<()> {
+        for d in self.sides() {
+            variables.extend(d.variables()?);
+        }
+        if let Self::Conditioned { premises, .. } = self {
+            for p in premises {
+                p.references(variables)?;
+            }
+        }
+        Ok(())
+    }
     fn sides(&self) -> Vec<&Dim> {
         match self {
             Self::Equal(a, b)

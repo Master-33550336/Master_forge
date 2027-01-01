@@ -24,10 +24,16 @@ pub struct Decision {
     pub outcome: Outcome,
     pub guard: Option<Constraint>,
     limits: Checks,
+    compared: [Dim; 2],
 }
 impl Decision {
     pub fn run(&self, lengths: &[i64]) -> std::result::Result<(), Stop> {
         self.limits.run(lengths)?;
+        // The query itself must be available, even if a product in a
+        // different scope constraint still depends on a later producer.
+        for d in &self.compared {
+            Dim::specialise(std::slice::from_ref(d), lengths)?;
+        }
         if self.outcome == Outcome::Inconsistent {
             return Err(Stop::Fault(Fault::ShapeMismatch));
         }
@@ -79,24 +85,15 @@ impl Scope {
         };
         let guard = (comparison == Comparison::Unknown || matches!(outcome, Outcome::Unknown(_)))
             .then(|| Constraint::Equal(a.clone(), b.clone()));
-        let mut limits = Checks::default();
-        for dim in [a, b] {
-            limits.shape(std::slice::from_ref(dim))?;
-        }
-        for c in self.constraints.iter().chain(entry) {
+        let mut limits = Checks::scope_limits(self)?;
+        for c in entry {
             c.keep_products(&mut limits)?;
-        }
-        for l in &self.lengths {
-            if let Length::Open(Some(r)) | Length::Fresh(r) = l {
-                for d in r.ends() {
-                    d.keep_products(&mut limits)?;
-                }
-            }
         }
         Ok(Decision {
             outcome,
             guard,
             limits,
+            compared: [a.clone(), b.clone()],
         })
     }
     fn prove(
