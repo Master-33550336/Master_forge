@@ -34,6 +34,13 @@ def fields(raw):
 
 
 def local_checks(t, v):
+    if t == 'ComparisonRequest':
+        require(v['generator_version'] != 0, 'zero generator version')
+        pairs = [(c['case'], c['repeat']) for c in v['cases']]
+        require(pairs == sorted(set(pairs)), 'case order')
+    if t == 'ComparisonWorkload':
+        keys = [item['key'].encode() for item in v['population']]
+        require(keys == sorted(set(keys)), 'population order')
     if t == 'CutManifest':
         end = 0
         for span in v['ranges']:
@@ -147,6 +154,10 @@ def check_refusals(negative):
     labels = {row['id'] for row in negative}
     required = {'DataManifest.Quarantine.extra', 'DataManifest.Quarantine.short',
                 'DataManifest.DataSource.split.utf8', 'DataManifest.DataSource.split.missing'}
+    required.update('ComparisonRequest.' + label for label in (
+        'local.generator_zero', 'ComparisonRequest.cases.duplicate',
+        'ComparisonRequest.cases.case_order', 'ComparisonRequest.cases.repeat_order',
+        'ComparisonWorkload.population.duplicate', 'ComparisonWorkload.population.descending'))
     targets = set()
     for t, kind in KINDS.items():
         if kind == 'record':
