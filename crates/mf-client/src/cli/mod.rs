@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
 };
 
-const USAGE: &str = "Unknown command or arguments. Usage: mf start|negotiate DATA_DIRECTORY, mf submit DATA_DIRECTORY PROJECT REQUEST IF_MATCH OBJECT_HEX UNIT MANTISSA EXPONENT, mf watch DATA_DIRECTORY PROJECT INCARNATION AFTER_SEQ, or mf get-view DATA_DIRECTORY PROJECT VIEWPORT PAGE. Append --json for JSON output.";
+const USAGE: &str = "Unknown command or arguments. Usage: mf start|negotiate DATA_DIRECTORY, mf submit DATA_DIRECTORY PROJECT REQUEST IF_MATCH OBJECT_HEX UNIT MANTISSA EXPONENT, mf watch DATA_DIRECTORY PROJECT INCARNATION AFTER_SEQ, or mf get-view DATA_DIRECTORY PROJECT VIEWPORT PAGE [INCARNATION AFTER_SEQ MAX_ITEMS MAX_BYTES]. Append --json for JSON output.";
 
 enum Action {
     Start,
@@ -51,6 +51,32 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool, Act
             incarnation: number(i, "incarnation")?,
             after_seq: number(s, "sequence")?,
         })),
+        (Method::GetView, [p, v, n, i, s, count, bytes]) => {
+            use mf_types::records::{PageRequest, ViewCursor};
+            let page = PageRequest {
+                cursor: ViewCursor {
+                    project: number(p, "project")?,
+                    incarnation: number(i, "incarnation")?,
+                    after_seq: number(s, "sequence")?,
+                },
+                viewport: mf_wire::service::registered_viewport(number(v, "viewport")?)?,
+                page: number(n, "page")?,
+                max_items: number(count, "max_items")?,
+                max_bytes: number(bytes, "max_bytes")?,
+            };
+            if page.max_items == 0 || page.max_bytes == 0 {
+                return Err(
+                    "Page limits must be positive. Increase max_items or max_bytes.".into(),
+                );
+            }
+            Action::Call(Box::new(Message::Canonical(
+                page.encode(
+                    mf_wire::service::Limits::default().frame_bytes as usize,
+                    mf_wire::MAX_DEPTH - 1,
+                )
+                .map_err(|e| e.to_string())?,
+            )))
+        }
         (Method::GetView, [p, v, n]) => Action::Call(Box::new(Message::GetView {
             project: ProjectId::from_raw(number(p, "project")?),
             viewport: mf_wire::service::registered_viewport(number(v, "viewport")?)?,
@@ -104,6 +130,35 @@ fn render(message: &Message, json: bool) -> String {
                 format!(
                     "Project {project}, request {request}, revision {revision}, object {object}"
                 )
+            }
+        }
+        Message::Canonical(bytes) => {
+            let (page, resync) = crate::transport::page_reply(bytes).expect("verified view reply");
+            let r = page.request;
+            let ids: Vec<_> = page
+                .objects
+                .into_iter()
+                .map(|id| ObjectId::from_bytes(id).to_hex())
+                .collect();
+            if json {
+                json!({"resync":resync,"project":r.cursor.project,"incarnation":r.cursor.incarnation,"watermark":page.watermark,"viewport":r.viewport,"page":r.page,"max_items":r.max_items,"max_bytes":r.max_bytes,"next":page.next,"objects":ids}).to_string()
+            } else {
+                let mut lines = vec![];
+                if resync {
+                    lines.push("Start again from this snapshot.".to_owned());
+                }
+                lines.push(format!(
+                    "Project {}, catalog {}, watermark {}, page {}",
+                    r.cursor.project, r.cursor.incarnation, page.watermark, r.page
+                ));
+                lines.extend(ids);
+                if let Some(next) = page.next {
+                    lines.push(format!(
+                        "Next page {next}, max_items {}, max_bytes {}",
+                        r.max_items, r.max_bytes
+                    ));
+                }
+                lines.join("\n")
             }
         }
         Message::Summary { objects, watermark } => {
@@ -271,5 +326,46 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&render(&view, true)).unwrap(),
             json!({"objects":["05".repeat(32)],"watermark":18})
         );
+    }
+    #[test]
+    fn versioned_pages_and_resync_keep_the_cursor() {
+        use mf_types::records::{BoundedPage, PageRequest, Resync, ViewCursor};
+        let (_, _, Action::Call(request)) =
+            parse(["get-view", "dir", "7", "0", "0", "2", "10", "1", "4096"].map(OsString::from))
+                .unwrap()
+        else {
+            panic!()
+        };
+        let Message::Canonical(bytes) = request.as_ref() else {
+            panic!()
+        };
+        let page = PageRequest::decode(bytes, 4096, 32).unwrap();
+        assert_eq!(
+            page.cursor,
+            ViewCursor {
+                project: 7,
+                incarnation: 2,
+                after_seq: 10
+            }
+        );
+        let snapshot = BoundedPage {
+            request: page.clone(),
+            objects: vec![[9; 32]],
+            watermark: 10,
+            next: Some(1),
+        };
+        let reply = Message::Canonical(snapshot.encode(4096, 32).unwrap());
+        assert!(render(&reply, false).contains("10"));
+        let data: serde_json::Value = serde_json::from_str(&render(&reply, true)).unwrap();
+        assert_eq!(data["next"], 1);
+        let resync = Resync {
+            resume: page.cursor,
+            snapshot,
+        };
+        let reply = Message::Canonical(resync.encode(4096, 32).unwrap());
+        assert!(render(&reply, false).contains("Start again"));
+        let data: serde_json::Value = serde_json::from_str(&render(&reply, true)).unwrap();
+        assert_eq!(data["resync"], true);
+        assert_eq!(data["incarnation"], 2);
     }
 }

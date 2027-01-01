@@ -1,6 +1,9 @@
 //! Local socket transport for the unprivileged client.
 use hyper_util::rt::TokioIo;
-use mf_types::RequestId;
+use mf_types::{
+    RequestId,
+    records::{BoundedPage, PageRequest, Record},
+};
 use mf_wire::{
     ClientHello, Codec, Frame, MAX_DEPTH, Message, SUBMIT, VIEW, WATCH,
     service::{COMMANDS, Limits, SESSION, SOCKET, control_client::ControlClient, peer_allowed},
@@ -59,7 +62,11 @@ async fn handshake(directory: &Path, limits: Limits) -> Result<Session, Error> {
         .max_encoding_message_size(max);
     let request = RequestId::from_raw(1);
     let hello = ClientHello {
-        offered: COMMANDS.iter().filter_map(|d| d.method.feature()).collect(),
+        offered: COMMANDS
+            .iter()
+            .filter_map(|d| d.method.feature())
+            .chain([mf_wire::CONTRACTS])
+            .collect(),
         required: vec![],
     };
     let reply = client
@@ -91,6 +98,44 @@ async fn handshake(directory: &Path, limits: Limits) -> Result<Session, Error> {
     })
 }
 
+pub(crate) fn page_reply(bytes: &[u8]) -> Result<(BoundedPage, bool), Error> {
+    let max = Limits::default().frame_bytes as usize;
+    let (page, reset) = match Record::decode(bytes, max, MAX_DEPTH - 1)
+        .map_err(|_| "Invalid view record. Reload the view")?
+    {
+        Record::BoundedPage(p) => (*p, false),
+        Record::Resync(r)
+            if r.resume == r.snapshot.request.cursor && r.snapshot.request.page == 0 =>
+        {
+            (r.snapshot, true)
+        }
+        _ => return Err("Invalid snapshot or cursor. Reload the view".into()),
+    };
+    let r = &page.request;
+    if r.viewport != 0
+        || r.max_items == 0
+        || r.max_items > mf_wire::MAX_OBJECTS as u64
+        || r.max_bytes > max as u64
+        || page.watermark != r.cursor.after_seq
+        || page.objects.len() as u64 > r.max_items
+        || page.objects.windows(2).any(|w| w[0] >= w[1])
+        || page
+            .next
+            .is_some_and(|n| Some(n) != r.page.checked_add(1) || page.objects.is_empty())
+    {
+        return Err("Invalid page limits, ordering or watermark. Reload the view".into());
+    }
+    let codec = Codec::new(r.max_bytes as usize, MAX_DEPTH, &[mf_wire::CONTRACTS])
+        .map_err(|_| "Invalid page budget")?;
+    codec
+        .encode(Frame {
+            request: RequestId::from_raw(2),
+            body: Message::Canonical(bytes.to_vec()),
+        })
+        .map_err(|_| "Page exceeds its byte limit. Reload the view")?;
+    Ok((page, reset))
+}
+
 fn verify(request: &mut Message, response: &Message) -> Result<(), Error> {
     match (request, response) {
         (_, Message::Failure { code, detail }) => {
@@ -104,6 +149,29 @@ fn verify(request: &mut Message, response: &Message) -> Result<(), Error> {
             Ok(())
         }
         (Message::GetView { .. }, Message::Summary { .. }) => Ok(()),
+        (Message::Canonical(query), Message::Canonical(bytes)) => {
+            let q =
+                PageRequest::decode(query, Limits::default().frame_bytes as usize, MAX_DEPTH - 1)
+                    .map_err(|_| "Invalid page request")?;
+            let (page, reset) = page_reply(bytes)?;
+            let r = page.request;
+            if q.cursor.project != r.cursor.project
+                || q.viewport != r.viewport
+                || r.max_bytes > q.max_bytes
+                || r.max_items > q.max_items
+                || (!reset && (q.cursor != r.cursor || q.page != r.page))
+            {
+                return Err("View reply does not match the request. Reload the view".into());
+            }
+            Ok(())
+        }
+        (Message::Watch { project, .. }, Message::Canonical(bytes)) => {
+            let (page, reset) = page_reply(bytes)?;
+            if !reset || page.request.cursor.project != project.raw() {
+                return Err("Wrong watch snapshot. Reload the project view".into());
+            }
+            Ok(())
+        }
         (
             Message::Watch {
                 project,
@@ -144,12 +212,15 @@ pub(crate) async fn call(
     let (feature, id) = match &body {
         Message::Submit(intent) => (SUBMIT, intent.request),
         Message::Watch { .. } => (WATCH, RequestId::from_raw(2)),
-        Message::GetView { .. } => (VIEW, RequestId::from_raw(2)),
+        Message::GetView { .. } | Message::Canonical(_) => (VIEW, RequestId::from_raw(2)),
         _ => return Err("Unsupported command. Check the client version".into()),
     };
     loop {
         let mut session = connect(directory).await?;
-        if !session.features.contains(&feature) {
+        let canonical = session.features.contains(&mf_wire::CONTRACTS);
+        if !session.features.contains(&feature)
+            || (matches!(body, Message::Canonical(_)) && !canonical)
+        {
             return Err(
                 "Command unavailable on this service. Check the negotiated features".into(),
             );
@@ -163,6 +234,9 @@ pub(crate) async fn call(
         let mut accept = |frame: Frame| -> Result<(), Error> {
             if frame.request != id {
                 return Err("Response belongs to a different request".into());
+            }
+            if !canonical && matches!(frame.body, Message::Canonical(_)) {
+                return Err("Unnegotiated view record. Check the service version".into());
             }
             verify(&mut body, &frame.body)?;
             emit(&frame.body)?;
@@ -186,7 +260,11 @@ pub(crate) async fn call(
         loop {
             match tokio::time::timeout(timeout, stream.message()).await? {
                 Ok(Some(frame)) => {
+                    let reset = matches!(frame.body, Message::Canonical(_));
                     accept(frame)?;
+                    if reset {
+                        return Ok(());
+                    }
                     delivered = true;
                 }
                 Ok(None) => return Ok(()),
@@ -250,5 +328,60 @@ mod tests {
         verify(&mut cursor, &event(project, 3, 7)).unwrap();
         assert!(matches!(cursor, Message::Watch { after_seq: 7, .. }));
         assert!(verify(&mut cursor, &Message::Features(vec![])).is_err());
+    }
+    #[test]
+    fn snapshots_are_bound_to_the_watch_and_page_budget() {
+        use mf_types::{
+            ProjectId,
+            records::{BoundedPage, PageRequest, Resync, ViewCursor},
+        };
+        let cursor = ViewCursor {
+            project: 7,
+            incarnation: 4,
+            after_seq: 8,
+        };
+        let query = PageRequest {
+            cursor: cursor.clone(),
+            viewport: 0,
+            page: 0,
+            max_items: 1,
+            max_bytes: 4096,
+        };
+        let page = BoundedPage {
+            request: query.clone(),
+            objects: vec![[9; 32]],
+            watermark: 8,
+            next: Some(1),
+        };
+        let response = |p: &BoundedPage| Message::Canonical(p.encode(4096, 32).unwrap());
+        let mut request = Message::Canonical(query.encode(4096, 32).unwrap());
+        verify(&mut request, &response(&page)).unwrap();
+        for edited in 0..7 {
+            let mut bad = page.clone();
+            match edited {
+                0 => bad.request.cursor.project += 1,
+                1 => bad.request.cursor.incarnation += 1,
+                2 => bad.watermark += 1,
+                3 => bad.objects.push([10; 32]),
+                4 => bad.next = Some(3),
+                5 => bad.request.max_bytes = 1,
+                _ => bad.request.max_items += 1,
+            }
+            assert!(verify(&mut request, &response(&bad)).is_err());
+        }
+        let mut watch = Message::Watch {
+            project: ProjectId::from_raw(7),
+            incarnation: 3,
+            after_seq: 5,
+        };
+        let reset = |snapshot: BoundedPage, resume: ViewCursor| {
+            Message::Canonical(Resync { snapshot, resume }.encode(4096, 32).unwrap())
+        };
+        assert!(verify(&mut watch, &response(&page)).is_err());
+        verify(&mut watch, &reset(page.clone(), cursor.clone())).unwrap();
+        let mut other = page.clone();
+        other.request.cursor.project += 1;
+        assert!(verify(&mut watch, &reset(other.clone(), cursor)).is_err());
+        assert!(verify(&mut watch, &reset(other.clone(), other.request.cursor)).is_err());
     }
 }

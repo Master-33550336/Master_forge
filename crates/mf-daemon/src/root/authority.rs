@@ -1,5 +1,6 @@
 //! Only the composition root creates project grants. The handler borrows
 //! the command for one attempt and cannot get a broker or a reusable grant.
+mod operations;
 use super::random;
 use mf_platform::{
     authority::{Actor, Call, Constraint, Factor, Permit, Policy, Right},
@@ -7,6 +8,7 @@ use mf_platform::{
 };
 use mf_types::ProjectId;
 use mf_wire::service::{Access, Limits, Method};
+pub(super) use operations::Watch;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
@@ -49,6 +51,9 @@ pub(super) fn now_ms() -> Result<u64> {
 /// ```
 pub struct Command<'a> {
     broker: &'a mut Broker,
+    clock: &'a dyn Fn() -> Result<u64>,
+    limits: Limits,
+    intent: Option<mf_types::Intent>,
     call: Call,
     method: Method,
     project: ProjectId,
@@ -75,6 +80,14 @@ impl Command<'_> {
     }
 }
 
+fn rights(method: Method) -> Result<&'static [Right]> {
+    match method.access() {
+        Access::LocalHandshake => Err(Error::NotFound),
+        Access::ProjectRead => Ok(&[Right::Read]),
+        Access::CommitIntent => Ok(&[Right::WriteNew, Right::Read]),
+    }
+}
+
 pub(super) struct Project {
     broker: Broker,
     id: ProjectId,
@@ -83,8 +96,12 @@ pub(super) struct Project {
 }
 
 impl Project {
-    // JOIN: opening OpenFolder / Adopt. Only trusted picker or CLI consent
-    // supplies the owner policy and lifetime. No RPC can mint this grant.
+    pub(super) fn id(&self) -> ProjectId {
+        self.id
+    }
+
+    // JOIN: trusted directory grant and installation authority. Only
+    // picker or CLI consent supplies the owner policy and lifetime.
     #[cfg_attr(not(test), expect(dead_code, reason = "awaiting folder consent"))]
     pub(super) fn after_consent(
         mut broker: Broker,
@@ -127,12 +144,7 @@ impl Project {
         if project != self.id || peer.principal != self.owner.actor.principal {
             return Err(Error::NotFound);
         }
-        let rights: &[Right] = match method.access() {
-            Access::LocalHandshake => return Err(Error::NotFound),
-            Access::ProjectRead => &[Right::Read],
-            // Replaying an existing receipt also requires read authority.
-            Access::CommitIntent => &[Right::WriteNew, Right::Read],
-        };
+        let rights = rights(method)?;
         let now = clock()?;
         if now < self.owner.now {
             return Err(Error::Unavailable);
@@ -162,6 +174,9 @@ impl Project {
         )?;
         let mut command = Command {
             broker: &mut self.broker,
+            clock: &clock,
+            limits,
+            intent: None,
             call,
             method,
             project,
@@ -183,11 +198,19 @@ mod tests {
     fn consent(name: &str, owner: Peer) -> (std::path::PathBuf, Project) {
         let root = Path::new("../../target").join(format!("{name}-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        for dir in ["catalog", "control", "project", "backup"] {
-            fs::create_dir(root.join(dir)).unwrap();
+        let project = fixture(&root, owner, random().unwrap(), true);
+        (root, project)
+    }
+
+    fn fixture(root: &Path, owner: Peer, key: [u8; 32], create: bool) -> Project {
+        if create {
+            for dir in ["catalog", "control", "project", "backup"] {
+                fs::create_dir(root.join(dir)).unwrap();
+            }
         }
         let id = ProjectId::from_raw(42);
-        let broker = Broker::create(
+        let open = if create { Broker::create } else { Broker::open };
+        let broker = open(
             &root.join("catalog"),
             Scope {
                 domain: DomainId::from_raw(1),
@@ -206,7 +229,7 @@ mod tests {
                 control: root.join("control"),
                 project: root.join("project"),
                 backup: root.join("backup"),
-                key: random().unwrap(),
+                key,
                 store_id: 1,
                 generation: 1,
             },
@@ -228,9 +251,7 @@ mod tests {
             campaign: false,
             revision: 1,
         };
-        let project =
-            Project::after_consent(broker, id, owner, policy, 100_000, 1 << 20, 1).unwrap();
-        (root, project)
+        Project::after_consent(broker, id, owner, policy, 100_000, 1 << 20, 1).unwrap()
     }
 
     #[test]
@@ -394,6 +415,255 @@ mod tests {
             Err(Error::NotFound)
         );
         drop(project);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn writer_replay_and_cursors_cross_the_control_boundary() {
+        use crate::root::{Service, Session};
+        use mf_platform::store::RevisionType;
+        use mf_types::{
+            Amount, Intent, RequestId, RevisionId,
+            records::{BoundedPage, PageRequest, Resync, ViewCursor},
+        };
+        use mf_wire::{
+            CONTRACTS, Frame, MAX_DEPTH, Message, SUBMIT, VIEW, WATCH,
+            service::{SESSION, control_server::Control},
+        };
+        use std::sync::Arc;
+        use tokio_stream::StreamExt;
+
+        let limits = Limits::default();
+        let max = limits.frame_bytes as usize;
+        let features = [VIEW, WATCH, SUBMIT, CONTRACTS];
+        let session = Arc::new(Session::from_peer(501, Some(501)).unwrap());
+        let token = session.start(features.to_vec()).unwrap();
+        let peer = session.handshake.get().unwrap().peer;
+        let (root, mut project) = consent("writer", peer);
+        let id = project.id;
+        let object = project
+            .broker
+            .stage_intent(project.owner, b"payload", RevisionType::Report, "fixture")
+            .unwrap();
+        let service = Service::new(limits, || Ok(2), [project]).unwrap();
+        let request = RequestId::from_raw(9);
+        let intent = Intent {
+            project: id,
+            request,
+            object,
+            if_match: RevisionId::from_raw(0),
+            amount: Amount::from_parts(3, 7, -3).unwrap(),
+        };
+        let call = |body| {
+            let mut req = tonic::Request::new(Frame { request, body });
+            req.extensions_mut().insert(session.clone());
+            req.metadata_mut().insert_bin(SESSION, token.clone());
+            req
+        };
+        let check = |frame: Frame| {
+            let bytes = service.codec.encode(frame).unwrap();
+            assert!(bytes.len() <= max);
+            service.codec.decode(&bytes).unwrap().body
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let first = check(
+                    service
+                        .submit(call(Message::Submit(intent)))
+                        .await
+                        .unwrap()
+                        .into_inner(),
+                );
+                let Message::Receipt(ref receipt) = first else {
+                    panic!("no receipt")
+                };
+                assert_eq!(receipt.read().revision().raw(), 1);
+                assert_eq!(receipt.read().object(), object);
+                assert_eq!(
+                    first,
+                    check(
+                        service
+                            .submit(call(Message::Submit(intent)))
+                            .await
+                            .unwrap()
+                            .into_inner()
+                    )
+                );
+                let changed = Intent {
+                    amount: Amount::from_parts(3, 9, -3).unwrap(),
+                    ..intent
+                };
+                assert_eq!(
+                    service
+                        .submit(call(Message::Submit(changed)))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::Aborted
+                );
+                let watch = |incarnation, after_seq| {
+                    call(Message::Watch {
+                        project: id,
+                        incarnation,
+                        after_seq,
+                    })
+                };
+                let mut stream = service.watch(watch(1, 0)).await.unwrap().into_inner();
+                assert!(matches!(
+                    check(stream.next().await.unwrap().unwrap()),
+                    Message::Event { sequence: 1, .. }
+                ));
+                assert!(stream.next().await.is_none());
+                let mut stale = service.watch(watch(2, 0)).await.unwrap().into_inner();
+                let Message::Canonical(bytes) = check(stale.next().await.unwrap().unwrap()) else {
+                    panic!("need resync")
+                };
+                let resync = Resync::decode(&bytes, max, MAX_DEPTH).unwrap();
+                assert_eq!(
+                    resync.resume,
+                    ViewCursor {
+                        project: id.raw(),
+                        incarnation: 1,
+                        after_seq: 1
+                    }
+                );
+                assert_eq!(resync.snapshot.request.cursor, resync.resume);
+                assert!(stale.next().await.is_none());
+                let mut page = PageRequest {
+                    cursor: resync.resume,
+                    viewport: 0,
+                    page: 0,
+                    max_items: u64::MAX,
+                    max_bytes: u64::MAX,
+                };
+                let get = |page: &PageRequest| {
+                    call(Message::Canonical(page.encode(max, MAX_DEPTH).unwrap()))
+                };
+                let Message::Canonical(bytes) =
+                    check(service.get_view(get(&page)).await.unwrap().into_inner())
+                else {
+                    panic!("need bounded page")
+                };
+                let data = BoundedPage::decode(&bytes, max, MAX_DEPTH).unwrap();
+                assert_eq!(data.watermark, 1);
+                assert_eq!(data.request.max_bytes, max as u64);
+                assert!(data.request.max_items <= mf_wire::MAX_OBJECTS as u64);
+                page.max_bytes = 1;
+                assert_eq!(
+                    service.get_view(get(&page)).await.unwrap_err().code(),
+                    tonic::Code::InvalidArgument
+                );
+                page.max_bytes = max as u64;
+                page.cursor.after_seq = 0;
+                let Message::Canonical(bytes) =
+                    check(service.get_view(get(&page)).await.unwrap().into_inner())
+                else {
+                    panic!("stale page")
+                };
+                assert_eq!(
+                    Resync::decode(&bytes, max, MAX_DEPTH)
+                        .unwrap()
+                        .resume
+                        .after_seq,
+                    1
+                );
+                page.cursor.project += 1;
+                assert_eq!(
+                    service.get_view(get(&page)).await.unwrap_err().code(),
+                    tonic::Code::NotFound
+                );
+            });
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn retry_after_reopening_rechecks_the_intent_and_keeps_the_first_receipt() {
+        use mf_platform::store::RevisionType;
+        use mf_types::{Amount, Intent, ObjectType, RequestId, RevisionId};
+        let root = Path::new("../../target").join(format!("reopen-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let key = random().unwrap();
+        let peer = Peer {
+            principal: 1,
+            session: 3,
+        };
+        let mut p = fixture(&root, peer, key, true);
+        let bytes = b"checked artifact";
+        let id = p.id;
+        let intent = Intent {
+            project: id,
+            request: RequestId::from_raw(83),
+            object: ObjectType::BLOB.id_of(bytes),
+            if_match: RevisionId::from_raw(0),
+            amount: Amount::from_parts(1, 1, 0).unwrap(),
+        };
+        let limits = Limits::default();
+        let receipt = p
+            .dispatch(
+                peer,
+                id,
+                Method::Submit,
+                limits,
+                || Ok(3),
+                |cmd| {
+                    cmd.bind(intent)?;
+                    assert_eq!(
+                        cmd.publish(b"other", RevisionType::Report, "fixture"),
+                        Err(Error::Conflict)
+                    );
+                    assert_eq!(
+                        cmd.publish(bytes, RevisionType::Report, "fixture")?,
+                        intent.object
+                    );
+                    cmd.submit(mf_wire::Frame {
+                        request: intent.request,
+                        body: mf_wire::Message::Submit(intent),
+                    })
+                },
+            )
+            .unwrap();
+        drop(p);
+        let peer = Peer { session: 4, ..peer };
+        let mut p = fixture(&root, peer, key, false);
+        let retry = p
+            .dispatch(
+                peer,
+                id,
+                Method::Submit,
+                limits,
+                || Ok(4),
+                |cmd| {
+                    cmd.bind(intent)?;
+                    cmd.submit(mf_wire::Frame {
+                        request: intent.request,
+                        body: mf_wire::Message::Submit(intent),
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(retry, receipt);
+        let mf_wire::Message::Receipt(record) = retry.body else {
+            panic!()
+        };
+        assert_eq!(record.read().revision().raw(), 1);
+        p.dispatch(
+            peer,
+            id,
+            Method::GetView,
+            limits,
+            || Ok(5),
+            |cmd| {
+                assert_eq!(
+                    cmd.publish(bytes, RevisionType::Report, "fixture"),
+                    Err(Error::NotFound)
+                );
+                assert_eq!(cmd.bind(intent), Err(Error::NotFound));
+                Ok(())
+            },
+        )
+        .unwrap();
+        drop(p);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,6 +1,7 @@
 //! The local service owns the listening socket and the lifetime of each session.
 mod authority;
 mod socket;
+mod watch;
 
 pub use authority::Command;
 use authority::{Peer, Project};
@@ -108,17 +109,52 @@ fn status(error: Error) -> Status {
         Error::NotFound => Status::not_found(error.to_string()),
         Error::Conflict => Status::aborted(error.to_string()),
         Error::CatalogFull(_) => Status::resource_exhausted(error.to_string()),
+        Error::UnknownViewport | Error::PageTooSmall | Error::InvalidLicense => {
+            Status::invalid_argument(error.to_string())
+        }
+        Error::MissingProject | Error::Unstaged | Error::ProjectMismatch => {
+            Status::failed_precondition(error.to_string())
+        }
         Error::RecoveryOnly | Error::Unavailable => Status::unavailable(error.to_string()),
     }
 }
 
-// JOIN: writer operations and opening page records. Do not advertise
-// project features until the corresponding handlers are available.
-fn pending<T>(_: &mut Command<'_>, _: Frame) -> Result<T, Error> {
-    Err(Error::Unavailable)
-}
-
 impl Service {
+    fn new(
+        limits: Limits,
+        clock: fn() -> Result<u64, Error>,
+        approved: impl IntoIterator<Item = Project>,
+    ) -> io::Result<Self> {
+        limits.validate().map_err(io::Error::other)?;
+        let mut projects = BTreeMap::new();
+        for project in approved {
+            if projects
+                .insert(project.id().raw(), Arc::new(Mutex::new(project)))
+                .is_some()
+            {
+                return Err(io::Error::other(
+                    "Duplicate project. Rebind or fork the copied folder.",
+                ));
+            }
+        }
+        let mut features = Vec::new();
+        if !projects.is_empty() {
+            features.extend(
+                mf_wire::service::COMMANDS
+                    .iter()
+                    .filter_map(|d| d.method.feature()),
+            );
+            features.push(mf_wire::CONTRACTS);
+        }
+        let codec = Codec::new(limits.frame_bytes as usize, MAX_DEPTH, &features)
+            .map_err(|_| io::Error::other("Check frame_bytes"))?;
+        Ok(Self {
+            limits,
+            clock,
+            codec,
+            projects: Mutex::new(projects),
+        })
+    }
     fn dispatch<'a, T: Send + 'static>(
         &'a self,
         method: Method,
@@ -147,6 +183,22 @@ impl Service {
                     intent.project
                 }
                 (Method::Watch, Message::Watch { project, .. }) => *project,
+                (Method::GetView, Message::Canonical(bytes))
+                    if handshake.features.contains(&mf_wire::CONTRACTS) =>
+                {
+                    let page = mf_types::records::PageRequest::decode(
+                        bytes,
+                        self.limits.frame_bytes as usize,
+                        MAX_DEPTH - 1,
+                    )
+                    .map_err(|_| {
+                        Status::invalid_argument(
+                            "Invalid page request. Supply a versioned page and cursor.",
+                        )
+                    })?;
+                    registered_viewport(page.viewport).map_err(Status::invalid_argument)?;
+                    mf_types::ProjectId::from_raw(page.cursor.project)
+                }
                 (
                     Method::GetView,
                     Message::GetView {
@@ -174,8 +226,11 @@ impl Service {
             let frame = request.into_inner();
             // Keep synchronous catalog work off the socket executor.
             tokio::task::spawn_blocking(move || {
-                let mut project = project.try_lock().map_err(|_| Error::Unavailable)?;
+                let mut project = project.lock().map_err(|_| Error::Unavailable)?;
                 project.dispatch(peer, id, method, limits, clock, |command| {
+                    if let Message::Submit(intent) = &frame.body {
+                        command.bind(*intent)?;
+                    }
                     handler(command, frame)
                 })
             })
@@ -223,33 +278,51 @@ impl Control for Service {
     }
 
     // JOIN: ComparisonRequest@1 supplies the object for comparison commands.
-    // JOIN: decision 284 commit_intent. Keep Submit off until the writer
-    // can authorize, commit and replay the receipt for this request.
     fn submit<'s, 'a>(&'s self, request: Request<Frame>) -> Reply<'a>
     where
         's: 'a,
         Self: 'a,
     {
-        self.dispatch(Method::Submit, request, pending)
+        self.dispatch(Method::Submit, request, |command, frame| {
+            command.submit(frame)
+        })
     }
-    // JOIN: decision 286. Pull Broker::events one row at a time after
-    // the last delivered sequence. Resync requires a fresh project view.
-    type WatchStream = tokio_stream::Empty<Result<Frame, Status>>;
+    type WatchStream = watch::Events;
     fn watch<'s, 'a>(&'s self, request: Request<Frame>) -> Reply<'a, Self::WatchStream>
     where
         's: 'a,
         Self: 'a,
     {
-        self.dispatch(Method::Watch, request, pending)
+        Box::pin(async move {
+            let canonical = request
+                .extensions()
+                .get::<Arc<Session>>()
+                .and_then(|s| s.handshake.get())
+                .is_some_and(|h| h.features.contains(&mf_wire::CONTRACTS));
+            let watch = self
+                .dispatch(Method::Watch, request, |cmd, frame| cmd.watch(frame))
+                .await?
+                .into_inner();
+            let project = self
+                .projects
+                .lock()
+                .map_err(|_| status(Error::Unavailable))?
+                .get(&watch.project())
+                .cloned()
+                .ok_or_else(|| status(Error::NotFound))?;
+            Ok(Response::new(watch::Events::new(
+                project, self.clock, canonical, watch,
+            )))
+        })
     }
-    // JOIN: decision 286. Broker::view supplies the objects and watermark
-    // from one authorized page, bounded by the negotiated frame budget.
     fn get_view<'s, 'a>(&'s self, request: Request<Frame>) -> Reply<'a>
     where
         's: 'a,
         Self: 'a,
     {
-        self.dispatch(Method::GetView, request, pending)
+        self.dispatch(Method::GetView, request, |command, frame| {
+            command.get_view(frame)
+        })
     }
 }
 
@@ -265,20 +338,13 @@ async fn serve(folder: &Path, limits: Limits) -> io::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let max = limits.frame_bytes as usize;
-    let codec =
-        Codec::new(max, MAX_DEPTH, &[]).map_err(|_| io::Error::other("Check frame_bytes"))?;
-    let service = ControlServer::new(Service {
-        codec,
-        limits,
-        clock: authority::now_ms,
-        projects: Mutex::default(),
-    })
-    .max_decoding_message_size(max)
-    .max_encoding_message_size(max);
+    // An empty account has no project authority. Folder consent is the
+    // only way to populate the project table.
+    let service = ControlServer::new(Service::new(limits, authority::now_ms, [])?)
+        .max_decoding_message_size(max)
+        .max_encoding_message_size(max);
     let _account = socket::account_lock()?;
     let (_endpoint, incoming) = socket::listen(folder, limits).await?;
-    // JOIN: decision 284. Retry through commit_intent to recheck the payload.
-    // Use receipt_of for an authorized lookup only.
     // Work and reservations outlive this socket. Never clear them on start.
     let stop = poll_fn(move |cx| {
         if terminate.poll_recv(cx).is_ready() || interrupt.poll_recv(cx).is_ready() {
