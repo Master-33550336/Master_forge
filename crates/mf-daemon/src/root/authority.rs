@@ -82,6 +82,7 @@ impl Command<'_> {
     }
 }
 
+// JOIN: register make, show and invalidate when the typed campaign pin requests land.
 fn rights(method: Method) -> Result<&'static [Right]> {
     match method.access() {
         Access::LocalHandshake => Err(Error::NotFound),
@@ -210,7 +211,7 @@ mod tests {
     pub(super) fn try_fixture(
         root: &Path,
         owner: Peer,
-        key: [u8; 32],
+        mut key: [u8; 32],
         create: bool,
     ) -> Result<Project> {
         if create {
@@ -243,7 +244,10 @@ mod tests {
                 store_id: 1,
                 generation: 1,
             },
-        )?;
+        );
+        key.fill(0);
+        std::hint::black_box(&key);
+        let broker = broker?;
         let policy = Policy {
             factors: Factor::ALL
                 .into_iter()
