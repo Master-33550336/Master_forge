@@ -1,4 +1,4 @@
-//! The 40-row attention block used by the reader and storage measurements.
+// The 40-row attention block used by the reader and storage measurements.
 use mf_air::{AirBuilder, Dim, Op, Type, registry};
 pub fn stack(blocks: usize, len: Dim) -> (AirBuilder, usize) {
     let mut b = AirBuilder::new();

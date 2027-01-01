@@ -292,6 +292,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod attention;
+#[cfg(test)]
 mod census;
 #[cfg(test)]
 mod reader_tests;

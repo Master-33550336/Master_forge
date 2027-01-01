@@ -133,8 +133,6 @@ fn six_attention_blocks() {
         assert!(!g.checks.keys().any(|k| k.ends_with("/ContractMissing")));
     }
 }
-#[path = "attention.rs"]
-mod attention;
 
 #[test]
 fn repeated_edges_do_not_expand_the_design() {

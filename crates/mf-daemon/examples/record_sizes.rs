@@ -1,8 +1,9 @@
 //! Count typed payloads after unpacking and repacking each supplied fixture.
 //! stdin: case NAME BASE_OR_DASH REGION_ID [ROOT], then TYPE ID HEX lines and end.
 //! Identity comparisons here are physical only. This is not a semantic check.
-#[path = "../src/verify/obligations/air/attention.rs"]
-mod attention;
+mod attention {
+    include!("../src/verify/obligations/air/attention.rs");
+}
 use mf_air::{AirBuilder, Dim, Kind, Op, registry};
 use mf_platform::store::record::Archive;
 use mf_types::{ObjectId, ObjectType};
