@@ -14,6 +14,7 @@ from examples import encode, identity, samples
 from negatives import refusals
 from policy import policies
 from recipe import recipes
+from shards import shards
 from schema import BASE, KINDS, digest, fingerprints
 
 
@@ -64,9 +65,10 @@ def main():
     args = parser.parse_args()
     hashes = fingerprints()
     check_digests(BASE, hashes)
-    recipe = digest('w1 contracts/1 schema', (BASE / 'recipe/README.md').read_bytes())
-    require(f'# README digest = {recipe.hex()}' in (BASE / 'recipe.toml').read_text().splitlines(),
-            'recipe README digest')
+    for family in ('recipe', 'shards'):
+        pin = digest('w1 contracts/1 schema', (BASE / family / 'README.md').read_bytes())
+        require(f'# README digest = {pin.hex()}' in (BASE / f'{family}.toml').read_text().splitlines(),
+                f'{family} README digest')
     policy = BASE / 'policy'
     definition = (policy / 'definition.toml').read_bytes()
     schema = digest('w1 contracts/1 schema', (BASE / 'README.md').read_bytes(), definition)
@@ -84,9 +86,12 @@ def main():
     cases = list(recipes())
     require(len({r['case'] for r in cases}) == len(cases) == 72, 'recipe cases')
     require(sum(r['check'] == 'pair' for r in cases) == 26, 'recipe pairing matrix')
+    shard_cases = list(shards())
+    require(len({r['case'] for r in shard_cases}) == len(shard_cases) == 47, 'shard cases')
     directory = BASE / 'vectors'
     for name, rows in [('positive', positive), ('negative', negative),
-                       ('recipe-admission', cases), ('delivery-admission', delivery), ('policy-id', ids)]:
+                       ('shard-admission', shard_cases), ('recipe-admission', cases),
+                       ('delivery-admission', delivery), ('policy-id', ids)]:
         path = directory / (name + '.jsonl')
         data = ''.join(json.dumps(r, separators=(',', ':'), allow_nan=False) + '\n' for r in rows)
         if args.write:
@@ -96,7 +101,8 @@ def main():
             raise SystemExit(f'Check {path.name} against regenerated vectors.')
     print(f'{len(hashes)} family digests + 1 policy digest, {len({r["record"] for r in positive})} records, '
           f'{len(positive)} positive, {len(negative)} negative, '
-          f'{len(cases)} recipe cases, {len(delivery)} delivery cases, {len(ids)} policy IDs')
+          f'{len(shard_cases)} shard cases, {len(cases)} recipe cases, '
+          f'{len(delivery)} delivery cases, {len(ids)} policy IDs')
 
 
 if __name__ == '__main__':

@@ -87,3 +87,34 @@ name QuarantineShard carries the version string Quarantine@1.
   the blob ID of all source bytes, including any header. Complete describes
   framing only. A CSV row short of its header is quarantined. Eleven cells
   under eleven names decode and are rejected against shape [12].
+
+## shard-admission.jsonl
+
+Run the named `check` on `inputs`. Compare `disposition` and `expected`.
+Hex byte strings use plain hex. Blob IDs here include the `0x` prefix.
+The manifest IDs are opaque fixtures. These checks do not admit manifests.
+
+* `population` encodes the given entries in order, including an empty
+  list for encoding only. `whole_records` instead checks a population
+  against the supplied order and dispositions for one manifest.
+* `table` checks a bare index list against the population size and weight.
+  Its ID describes the exact input bytes even for a refusal. Compare
+  numeric indices, preserving all 64 bits.
+* `component` gives all three bare preimages and their blob IDs. Compare
+  the two variants with component_base. One changes only a start in an
+  unselected entry, the other only the second eligible index.
+* `decode` rejects malformed bare objects of the given contract type.
+* `parquet` uses accepted text rows in source order. Cut the normalized
+  bytes at the supplied span lengths per shard. Each group pairs its
+  `fragment_hex` array with its spans in order. An empty string is a
+  present empty value. `validate_spans` checks a proposed result against
+  the accepted records. Neither check compares Parquet file bytes.
+* `groups` describes one text row in one shard. Repeat the given fragment
+  `repeat` times, append the last fragment once, then the raw delimiter.
+  Each fragment is one span. For each group compare its count and first
+  and last spans. Interior spans keep the first span's occurrence, raw
+  range and length, advancing both offsets by that length on each row.
+* `tokens` packs the given token rows in little-endian order. Assign
+  zero-based ordinals in the same revision and split as the text rows.
+  `token_count` checks only the payload byte count against the encoded
+  shard's elements and word width, including multiplication overflow.
