@@ -115,7 +115,15 @@ fn read_reports_first_failing_member() {
         assert_eq!(e.name, "RuleItemOverflow");
         e
     };
-    assert_ne!(failure(MAX + 1), failure(0));
+    for (x, member) in [(MAX + 1, 0), (0, 1)] {
+        let err = failure(x);
+        assert_eq!(err.place, [RuleSite::Member(member)]);
+        let binding = field(field(arg(field(&m, 6), 0), 1), 0);
+        assert_eq!(
+            err.offset,
+            arg(binding, 0).as_ptr() as usize - m.as_ptr() as usize
+        );
+    }
 }
 
 #[test]
@@ -148,7 +156,8 @@ fn first_count_site_is_observable() {
         assert_eq!((e.name, e.reason), ("PortMismatch", "open count"));
         e
     };
-    assert_ne!(failure(true), failure(false));
+    assert_eq!(failure(true).place, [RuleSite::Repeat]);
+    assert_eq!(failure(false).place, [RuleSite::EmitCount]);
 }
 
 fn zero_plus(x: i64) -> Option<Setting> {
@@ -226,7 +235,8 @@ fn gives_reports_the_first_negative_axis() {
             .push(Instruction::Gives(int_list(vec![Int(n), Int(-1)])));
         prove(&p).unwrap_err()
     };
-    assert_ne!(failure(-1), failure(0));
+    assert_eq!(failure(-1).place, [RuleSite::Member(0)]);
+    assert_eq!(failure(0).place, [RuleSite::Member(1)]);
 }
 #[test]
 fn the_same_view_can_fail_in_different_rounds() {
@@ -242,7 +252,10 @@ fn the_same_view_can_fail_in_different_rounds() {
         )]));
         prove(&p).unwrap_err()
     };
-    assert_ne!(failure(0), failure(1));
+    for i in 0..2 {
+        let err = failure(i);
+        assert_eq!(err.place, [RuleSite::View(0), RuleSite::Round(i as usize)]);
+    }
 }
 #[test]
 fn the_same_operation_can_fail_in_different_iterations() {
@@ -259,7 +272,10 @@ fn the_same_operation_can_fail_in_different_iterations() {
             }));
             prove(&p).unwrap_err()
         };
-        assert_ne!(failure(0), failure(1));
+        for i in 0..2 {
+            let err = failure(i);
+            assert_eq!(err.place, [RuleSite::Iteration(i as usize)]);
+        }
     }
 }
 #[test]
@@ -286,5 +302,10 @@ fn the_compared_products_have_distinct_places() {
         assert_eq!(e.name, "ProductTooLarge");
         e
     };
-    assert_ne!(failure(1i64 << 62), failure(1));
+    for (x, side) in [(1i64 << 62, 0), (1, 1)] {
+        assert_eq!(
+            failure(x).place,
+            [RuleSite::Child(side), RuleSite::Instruction(0)]
+        );
+    }
 }

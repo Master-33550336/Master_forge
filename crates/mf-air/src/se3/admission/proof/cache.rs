@@ -338,7 +338,7 @@ mod tests {
         let mut reader = ProofReader::default();
         let answer = Outcome {
             events: 4,
-            answer: Err(count()),
+            answer: Err(count().site(RuleSite::Repeat)),
         };
         reader.save(key, &path, answer.clone());
         assert_eq!(reader.lookup(&key, &path).unwrap().answer, answer.answer);
@@ -350,6 +350,10 @@ mod tests {
         ] {
             assert!(reader.lookup(&other, &path).is_none());
         }
+        let mut other_place = answer.clone();
+        other_place.answer = Err(count().site(RuleSite::EmitCount));
+        std::fs::write(&path, other_place.bytes(&key)).unwrap();
+        assert!(reader.lookup(&key, &path).is_none());
         let mut bytes = answer.bytes(&key);
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&path, &bytes).unwrap();

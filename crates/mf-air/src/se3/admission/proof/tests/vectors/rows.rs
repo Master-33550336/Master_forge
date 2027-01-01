@@ -76,14 +76,21 @@ fn weights(c: &Case) -> Result<()> {
     // instruction. In bits both products overflow, so the side matters.
     let place = actual.as_ref().err().map(|e| {
         use RuleSite::{Child, Instruction};
-        let mut expected = Error::from(Refusal {
+        let expected = Error::from(Refusal {
             kind: "ProductTooLarge",
             reason: "i64",
             binder: None,
             sites: vec![],
         });
-        expected.place.clone_from(&e.place);
-        assert_eq!(*e, expected);
+        assert_eq!(
+            (e.name, e.reason, e.offset, &e.source),
+            (
+                expected.name,
+                expected.reason,
+                expected.offset,
+                &expected.source
+            )
+        );
         let instruction = match c["base"] {
             "core.weights/bits@1" | "core.weights/digits@1" => 0,
             "core.weights/group_dequantize@1" => 1,

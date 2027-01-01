@@ -28,7 +28,7 @@ impl Stop {
     }
     fn at_bound(self, bound: Bound) -> Self {
         match self {
-            Stop::Exhausted(_) => Stop::Exhausted(Some(bound)),
+            Stop::Exhausted(None) => Stop::Exhausted(Some(bound)),
             other => other,
         }
     }

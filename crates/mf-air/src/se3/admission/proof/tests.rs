@@ -129,7 +129,7 @@ fn bad_expr(bad: Expr, good: Expr, name: &'static str, reason: &'static str) {
     p.emit = Some(wrapped.clone());
     assert_eq!(prove(&p), Err(expected.clone().site(RuleSite::EmitCount)));
     p.reduction = p.emit.take();
-    assert_eq!(prove(&p), Err(expected.clone()));
+    assert_eq!(prove(&p), Err(expected));
 }
 #[test]
 fn reached_failures_keep_the_child_and_field_order() {
