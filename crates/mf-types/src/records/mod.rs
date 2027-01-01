@@ -109,6 +109,21 @@ macro_rules! local_check {
     (CutManifest,$v:expr) => {
         super::ranges(&$v.ranges)?
     };
+    (ComparisonRequest,$v:expr) => {
+        if $v.generator_version == 0
+            || !$v
+                .cases
+                .0
+                .is_sorted_by(|a, b| (a.case, a.repeat) < (b.case, b.repeat))
+        {
+            return Err(Reason::Malformed);
+        }
+    };
+    (ComparisonWorkload,$v:expr) => {
+        if !$v.population.is_sorted_by(|a, b| a.key < b.key) {
+            return Err(Reason::Malformed);
+        }
+    };
     ($name:ident,$v:expr) => {};
 }
 

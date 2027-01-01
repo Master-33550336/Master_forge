@@ -19,6 +19,16 @@ Arithmetic rows give `schedule_id` and Program rows give `program_id` in
 plain hex. Each embedded Arithmetic has a matching standalone row. The
 last two Program rows change only placement or maps from the first row.
 
+ComparisonRequest rows give the blob `object_id` in plain hex. Hash the
+complete record as specified in `comparison.toml`. Against row 0, rows 1
+through 6 change only candidate, reference, policy, generator_version,
+seed and cases respectively. The program references match Program rows.
+The policy bytes come from `policy-id.jsonl`. Row 6 crosses 255 to 256 in
+both case and repeat. Compare these as numbers and population keys as
+UTF-8 bytes. Preserve the order of bounds and categories.
+`ComparisonRequest.ComparisonRequest.version` changes only the record name
+to `ComparisonRequest@2` and must fail with reason `version`.
+
 Reject every negative row. Its `source` names the positive row before
 mutation. The `path` locates the changed part and `reason` describes the
 expected failure. Readers need no particular diagnostic wording.

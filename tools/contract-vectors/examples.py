@@ -4,6 +4,7 @@ from hashlib import sha256
 from itertools import cycle
 import struct
 
+from policy import DEFINITIONS
 from schema import FAMILY, FIELDS, KINDS, LITERALS, version, cases, digest, frame
 
 
@@ -58,11 +59,43 @@ def scalar(t, path):
     }[t]
 
 
+def comparison_requests(hashes):
+    programs = samples('Program', hashes, 'Program')
+
+    def ref(i):
+        program = programs[i]
+        return dict(schedule_id=program['schedule_id'],
+                    program_id='0x' + identity('Program', program, hashes))
+
+    population = [
+        dict(key='aa', value=['Number', -0.0]),
+        dict(key='b', value=['Bounds', [1.25, -2.5]]),
+        dict(key='c', value=['Categories', ['z', 'a']]),
+        dict(key='d', value=['Bounds', []]),
+        dict(key='é', value=['Categories', []]),
+    ]
+    workload = dict(id='w', op='mul', t=2, d=3, c=4, dtype='f64', device='cpu',
+                    implementation='scalar', population=population)
+    run = dict(subject='candidate', attempt=1, epoch=2, input='input', reference='reference',
+               carry='carry', provenance='origin', evaluator='judge')
+    first = dict(case=255, repeat=255, workload=workload, run=run)
+    base = dict(candidate=ref(0), reference=ref(1), policy='0x' + DEFINITIONS[0],
+                generator_version=1, seed=0x0102030405060708, cases=[first])
+    # Cross a byte boundary in both numeric components, then reset repeat.
+    last = dict(case=256, repeat=0, workload=dict(workload, id='other', population=[]), run=run)
+    return [base, dict(base, candidate=ref(-1)), dict(base, reference=ref(2)),
+            dict(base, policy='0x' + DEFINITIONS[1]), dict(base, generator_version=2),
+            dict(base, seed=base['seed'] + 1),
+            dict(base, cases=[first, dict(first, repeat=256), last])]
+
+
 def samples(t, hashes, path):
     if FAMILY.get(t) == 'recipe.toml':
         special = recipe_samples(t, path)
         if special is not None:
             return special
+    if t == 'ComparisonRequest':
+        return comparison_requests(hashes)
     if t == 'Arithmetic':
         path = t
     if t == 'Codec':
