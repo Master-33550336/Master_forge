@@ -83,9 +83,12 @@ fn a_symbolic_loop_visits_the_body_once() {
     use Expr::{Each, Int, Local, Mod, Range};
     let settings = [Some(Setting::Length(Dim::Length(0)))];
     let end = Mod(Box::new(Expr::Setting(0)), Box::new(Int(2)));
-    let e = Each(Box::new(Range(Box::new(end))), Box::new(Local(0)));
+    let remainder = term(&end, [Number(Dim::Length(0)), int(2)]);
+    let range = Range(Box::new(end));
+    let values = term(&range, [remainder]);
+    let e = Each(Box::new(range), Box::new(Local(0)));
     let mut state = frame(&[], &[], &settings).unwrap();
-    assert_eq!(state.eval(&e), Ok(Open));
+    assert_eq!(state.eval(&e), Ok(term(&e, [values, Entry(0)])));
     assert_eq!(totals(&state.meter), (6, 6, 56));
 }
 

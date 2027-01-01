@@ -416,15 +416,26 @@ fn missing_strict(mut ps: Vec<Port>) -> Result<()> {
     read_regions(&bytes, &[pin], &Approvals::default()).map(drop)
 }
 
-fn malformed_slot(c: &Case) -> Vec<u8> {
+fn bad_view(c: &Case) -> Vec<u8> {
+    assert_eq!(array(c["source"]), ["2"]);
+    let step = arg_text(c["step"]);
+    let emit = registry::test_instruction(
+        "emit",
+        &format!(
+            "none [view(0, list(list(digit), [list(digit, [digit(int({}), {})])]))]",
+            c["extent"], step
+        ),
+    );
+    rule(&stride(2, 1), &[sum(2, &[&unit(3)]), emit])
+}
+fn malformed_slot(c: &Case, m: &[u8]) -> Vec<u8> {
     let mut inst = array(get(c, "lets"))
         .into_iter()
         .map(|v| sum(0, &[&encoded(v)]))
         .collect::<Vec<_>>();
     inst.push(sum(0, &[&encoded(c["expr"])]));
-    let m = stride(2, 2);
-    inst.extend(items(field(arg(field(&m, 6), 0), 1)).map(<[u8]>::to_vec));
-    rule(&m, &inst)
+    inst.extend(items(field(arg(field(m, 6), 0), 1)).map(<[u8]>::to_vec));
+    rule(m, &inst)
 }
 fn row(c: &Case) -> Result<()> {
     match c["step"] {
@@ -478,7 +489,7 @@ fn local(c: &Case) -> Result<()> {
                 &BTreeMap::from([(body, region::Summary::default())]),
             )
         }
-        "first-slot" | "slot" => claims::definition(&malformed_slot(c)).map(drop),
+        "first-slot" | "slot" => claims::definition(&malformed_slot(c, reshape())).map(drop),
         "uncounted-local" => {
             let m = stride(2, 2);
             let inst = registry::test_instruction(
@@ -488,8 +499,8 @@ fn local(c: &Case) -> Result<()> {
             let m = rule(&m, &[sum(2, &[&unit(3)]), inst]);
             claims::definition(&m).map(drop)
         }
-        "first-missing" => subjects::missing(&stride(2, 2), &mut ProofReader::default()),
-        "first-view" => claims::definition(&stride(2, 2)).map(drop),
+        "first-missing" => subjects::missing(reshape(), &mut ProofReader::default()),
+        "first-view" => claims::definition(&bad_view(c)).map(drop),
         "first-surplus" => Err(refusal(&changed_builtin(), false, true).0),
         "first-dependencies" => claims::definition(&change(reshape(), 16, &tuple(&[]))).map(drop),
         "fixed-dependencies" | "fixed-body-row" | "fixed-missing-digest" => subjects::body(c),
@@ -528,10 +539,10 @@ fn local(c: &Case) -> Result<()> {
         _ => panic!("{id}"),
     }
 }
-fn surplus_with_view() -> Result<()> {
+fn surplus_with_view(c: &Case) -> Result<()> {
     let (bytes, _) = exchange_for(&changed_builtin(), false, false);
     let mut exchange = inspect(&bytes)?;
-    let m = stride(2, 2);
+    let m = bad_view(c);
     let record = Record::encode(Tag::Meaning, &items(&m).skip(1).collect::<Vec<_>>())?;
     let body = digest(arg(field(&m, 13), 0));
     exchange.entries.extend(assemble(body, &[])?.entries);
@@ -551,16 +562,23 @@ pub(super) fn run(c: &Case, all: &Cases) -> String {
     };
     match array(order).as_slice() {
         ["first-missing", "first-slot"] => answer(subjects::missing(
-            &malformed_slot(&all["first-slot"]),
+            &malformed_slot(&all["first-slot"], reshape()),
             &mut ProofReader::default(),
         )),
-        ["first-surplus", "first-view"] => answer(surplus_with_view()),
+        ["first-surplus", "first-view"] => answer(surplus_with_view(&all["first-view"])),
         ["first-slot", "first-view"] => {
-            answer(claims::definition(&malformed_slot(&all["first-slot"])))
+            let m = malformed_slot(&all["first-slot"], &bad_view(&all["first-view"]));
+            // Both defects give the same name and reason. Zero proof
+            // budget distinguishes a slot error from entry into proof.
+            let mut reader = ProofReader::default();
+            reader.set_budget(Some(0));
+            answer(claims::checked_definition(&m, Some(1), &mut reader))
         }
-        ["first-view", "first-dependencies"] => {
-            answer(claims::definition(&change(&stride(2, 2), 16, &tuple(&[]))))
-        }
+        ["first-view", "first-dependencies"] => answer(claims::definition(&change(
+            &bad_view(&all["first-view"]),
+            16,
+            &tuple(&[]),
+        ))),
         // An isolated row meter and direct rights cannot be submitted
         // in an exchange. Exercise those local checks in phase order.
         ["first-view", "first-row"] | ["first-row", "first-rights"] => {

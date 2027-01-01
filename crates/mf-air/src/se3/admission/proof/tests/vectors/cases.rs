@@ -201,20 +201,31 @@ fn run_part(c: &Case, all: &Cases, m: &mut Meter) -> Step<()> {
         } else {
             r.rule(&p)
         };
-        if r.replay && matches!(result, Err(Stop::Check(..))) {
+        if r.replay
+            && matches!(result, Err(Stop::Check(..)))
+            && !matches!(get(c, "place"), "" | "null")
+        {
             let actual = if !r.failed_path.is_empty() {
-                "range"
+                let root = encoded(if site == "rule" { c["let"] } else { c["expr"] });
+                let mut node = root.as_slice();
+                for &i in r.failed_path.iter().rev() {
+                    node = if tag(node) == 5 {
+                        field(arg(node, 1), i)
+                    } else {
+                        arg(node, i)
+                    };
+                }
+                assert!(matches!(decode::expr(node), Expr::Range(_)));
+                "range".to_string()
             } else if matches!(site, "repeat" | "emit") {
-                site
+                site.to_string()
             } else if p.emit.is_some() && site == "view" {
-                assert_eq!(r.locals.last().unwrap().fixed().unwrap(), 1);
-                "round 1"
+                format!("round {}", r.locals.last().unwrap().fixed().unwrap())
             } else {
-                "view"
+                assert!(matches!(p.instructions.last(), Some(Instruction::Emit(_))));
+                "view".to_string()
             };
-            if !matches!(get(c, "place"), "" | "null") {
-                assert_eq!(actual, c["place"]);
-            }
+            assert_eq!(actual, c["place"]);
         }
         result
     };

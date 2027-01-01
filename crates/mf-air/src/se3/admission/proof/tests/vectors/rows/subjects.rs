@@ -116,7 +116,9 @@ pub(super) fn body(c: &Case) -> Result<()> {
 
 pub(super) fn open_use(c: &Case) -> Result<()> {
     let zero = 0u64.to_le_bytes();
-    let mut m = repeat(reshape(), c["repeat"]);
+    // This step-one row supplies no base or formal shape. A fixed input
+    // keeps the independent count check separate from arbitrary rank.
+    let mut m = repeat(&stride(2, 1), c["repeat"]);
     let sig = change(field(&m, 4), 3, &tuple(&[&sum(3, &[&zero])]));
     let source = sum(1, &[&zero]);
     m = change(&m, 4, &change(&sig, 4, &tuple(&[&tuple(&[&source])])));
@@ -134,7 +136,7 @@ pub(super) fn open_use(c: &Case) -> Result<()> {
     let attr = tuple(&[&tuple(&[&option(Some(&setting))]), &unit(0)]);
     let (bytes, offset) = exchange_with(&m, false, false, &[], Some(&attr));
     let err = read_regions(&bytes, &[pin()], &Approvals::default()).unwrap_err();
-    assert_eq!(err.offset, offset);
+    assert_eq!(err.offset, offset, "{err:?}");
     Err(err)
 }
 
@@ -142,13 +144,7 @@ pub(super) fn open_use(c: &Case) -> Result<()> {
 // inputs. No v1 operation can inject the meter into a registered exchange.
 pub(super) fn ordered(c: &Case, all: &Cases) -> Result<()> {
     let ids = array(c["order"]);
-    let view = (ids[0] == "first-view").then(|| {
-        let v = &all[ids[0]];
-        stride(
-            v["extent"].parse().unwrap(),
-            array(v["step"])[1].parse().unwrap(),
-        )
-    });
+    let view = (ids[0] == "first-view").then(|| bad_view(&all[ids[0]]));
     let visits = all["first-row"]["rule_visits"].parse().unwrap();
     let rights = (ids[1] == "first-rights").then(|| &all[ids[1]]);
     let mut site = "first-view";

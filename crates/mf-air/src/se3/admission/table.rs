@@ -877,7 +877,15 @@ pub(super) fn test_weight_products(
         return factors.iter().position(|f| match state.eval(f) {
             Ok(_) => false,
             Err(e) => {
-                assert_eq!(e, large());
+                // Section 6.6.1 and 13.2: the failing operation is a
+                // product, not a length binder with source sites.
+                let failure = Refusal {
+                    kind: "ProductTooLarge",
+                    reason: "i64",
+                    binder: None,
+                    sites: vec![],
+                };
+                assert_eq!(e, Error::from(failure));
                 true
             }
         });
