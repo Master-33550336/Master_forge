@@ -241,12 +241,9 @@ impl Row<'_> {
                 let children = self
                     .children
                     .iter()
-                    .map(|c| c.boundary.clone())
+                    .map(|c| (&c.boundary, &c.producers))
                     .collect::<Vec<_>>();
-                checks = ctrl.check_row(args, results, &children, literal, &caller.scope)?;
-                for (i, child) in self.children.iter().enumerate() {
-                    checks.child_sources(i, &child.producers)?;
-                }
+                checks = ctrl.check_regions(args, results, &children, literal, &caller.scope)?;
                 stops.always |= checks.can_stop();
             } else {
                 stops.always |= special(name, args, results, self.settings)?

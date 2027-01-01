@@ -56,7 +56,7 @@ fn transfer_edges(edges: &[(u64, u64)], slots: &BTreeMap<u64, u64>, dst: &mut Ve
 }
 
 impl Checks {
-    pub(in crate::v3_types) fn region_checks(&self) -> Result<Vec<RangeCheck>> {
+    pub(in crate::v3_types) fn region_checks(&self) -> Vec<RangeCheck> {
         let mut rules = self.inherited.clone();
         for (k, producer) in &self.producers {
             if let Producer::Builtin { range, fault, .. } = producer {
@@ -76,12 +76,16 @@ impl Checks {
                 rules.push(rule);
             }
         }
-        Ok(rules)
+        rules
     }
 
     /// Apply an admitted child summary in addition to the boundary's own
     /// declarations. The parent call shares the child's local slots.
-    pub(crate) fn child_sources(&mut self, i: usize, sources: &Producers) -> Result<()> {
+    pub(in crate::v3_types) fn child_sources(
+        &mut self,
+        i: usize,
+        sources: &Producers,
+    ) -> Result<()> {
         if !sources.has_ranges() {
             return Ok(());
         }
@@ -93,7 +97,7 @@ impl Checks {
             .map(|r| {
                 r.map(&slots, &|k| {
                     if k >= LOCAL {
-                        Ok(Dim::Length(k))
+                        Ok(Dim::Length(2 * LOCAL + k))
                     } else {
                         child.substitute(k)
                     }
@@ -206,8 +210,11 @@ impl Producers {
                 if k >= LOCAL || fresh.contains(&k) {
                     return Ok(Dim::Length(2 * LOCAL + k));
                 }
-                let value = values.get(&k).ok_or_else(|| UNBOUND.at(k, &[]))?;
-                Ok(value.clone().unwrap_or(Dim::Length(2 * LOCAL + k)))
+                values
+                    .get(&k)
+                    .cloned()
+                    .flatten()
+                    .ok_or_else(|| UNBOUND.at(k, &[]))
             })?;
             out.inherited.push(mapped);
         }

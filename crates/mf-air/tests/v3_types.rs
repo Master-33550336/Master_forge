@@ -2671,7 +2671,7 @@ fn a_call_keeps_the_body_guard_and_its_site_edges() {
     child.admit(&[], &ys, &[], &original).unwrap();
     child.finish().unwrap();
     let checked = Control::Call
-        .check_row(&[], &ys, std::slice::from_ref(&b), None, &scope)
+        .check_row_with_sources(&[], &ys, &[&child], None, &scope)
         .unwrap();
     assert_eq!(
         checked.run_with_fresh(&[], &[(0, 1), (1, 1)]),

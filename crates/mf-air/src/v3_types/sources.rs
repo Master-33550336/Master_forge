@@ -120,7 +120,7 @@ impl RowSources<'_> {
         }
         checks.check_index()?;
         let next = self.next.checked_add(1).ok_or(LIMIT)?;
-        let mut rules = checks.region_checks()?;
+        let mut rules = checks.region_checks();
         for (&slot, &producer) in &new {
             if let Length::Fresh(range) = &self.scope.lengths[index(slot)?] {
                 rules.push(RangeCheck::declared(producer, range.clone()));

@@ -148,6 +148,43 @@ impl Control {
     ) -> Result<Checks> {
         self.check_ports(args, results, children, literal, Some(caller))
     }
+    /// Use a checked region, including guards on private and unused rows.
+    /// A boundary alone describes the ports but not their computations.
+    pub fn check_row_with_sources(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[&RowSources<'_>],
+        literal: Option<i128>,
+        caller: &Scope,
+    ) -> Result<Checks> {
+        let checked = children
+            .iter()
+            .map(|rows| {
+                rows.finish()?;
+                Ok((rows.boundary.ok_or(UNBOUND)?, &rows.producers))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.check_regions(args, results, &checked, literal, caller)
+    }
+    pub(crate) fn check_regions(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[(&Boundary, &Producers)],
+        literal: Option<i128>,
+        caller: &Scope,
+    ) -> Result<Checks> {
+        let boundaries = children
+            .iter()
+            .map(|(b, _)| (*b).clone())
+            .collect::<Vec<_>>();
+        let mut out = self.check_row(args, results, &boundaries, literal, caller)?;
+        for (i, (_, sources)) in children.iter().enumerate() {
+            out.child_sources(i, sources)?;
+        }
+        Ok(out)
+    }
     fn check_ports(
         &self,
         args: &[Type],

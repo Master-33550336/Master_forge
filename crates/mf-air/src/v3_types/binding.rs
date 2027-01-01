@@ -647,6 +647,8 @@ impl Signature {
     ) -> Result<Checks> {
         self.resolve(args, results, settings, caller, entry, None)
     }
+    /// Use Boundary::rows for bodies with open parameters or yields.
+    /// A scope-only ledger cannot supply those port substitutions.
     pub fn bind_body(
         &self,
         args: &[Type],
