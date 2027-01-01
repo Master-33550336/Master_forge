@@ -2370,3 +2370,19 @@ fn branch_export_reports_the_child_axis() {
         }]
     );
 }
+#[test]
+fn receiving_ranges_cannot_reverse_child_dependencies_or_read_aliases() {
+    let caller = sibling_scope();
+    let ys = [array(&[Length(0)]), array(&[Length(1)])];
+    for k in [0, 1] {
+        let child = Boundary {
+            scope: caller.clone(),
+            yields: vec![ys[1].clone(), ys[k].clone()],
+            ..Default::default()
+        };
+        let c = Control::Call
+            .check_row(&[], &ys, &[child], None, &caller)
+            .unwrap();
+        unbound(caller.rows().unwrap().admit(&[], &ys, &[], &c));
+    }
+}
