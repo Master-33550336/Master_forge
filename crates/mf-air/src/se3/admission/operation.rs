@@ -1,7 +1,8 @@
 //! Apply the type rule at a use, including checks outside the generic signature.
 use super::*;
 use region::Summary;
-use std::borrow::Cow;
+mod choices;
+pub(super) use choices::Choices;
 pub(super) struct Row<'a> {
     pub m: &'a [u8],
     pub sig: &'a Signature,
@@ -231,25 +232,15 @@ impl Row<'_> {
     ) -> Result<(Checks, Stops)> {
         let name = text(field(self.m, 2));
         let rule = field(self.m, 6);
-        let operands = choices.fixed(args, |i| match self.sig.operands.get(i)? {
-            OperandRule::One(port) => Some(&port.ty),
-            OperandRule::Group(_) => None,
-        });
-        let outputs = choices.fixed(results, |i| match self.sig.results.as_slice() {
-            [ResultRule::Repeat(port, _)] => Some(&port.ty),
-            rules => match rules.get(i)? {
-                ResultRule::One(port) => Some(&port.ty),
-                _ => None,
-            },
-        });
-        let mut checks = self.sig.resolve(
-            &operands,
-            &outputs,
+        let mut checks = self.sig.resolve::<true>(
+            args,
+            results,
             self.settings,
             &caller.scope,
             &caller.entry,
             self.body.map(|body| &body.producers),
         )?;
+        choices.equalities(&checks);
         for (formal, &actual) in self.sig.elements.iter().zip(&checks.elements) {
             choices.restrict(actual, &formal.domain);
         }
@@ -264,21 +255,12 @@ impl Row<'_> {
                     .iter()
                     .map(|c| (&c.boundary, &c.producers))
                     .collect::<Vec<_>>();
-                checks = ctrl.check_regions(
-                    &operands,
-                    results,
-                    &children,
-                    literal,
-                    &caller.scope,
-                    true,
-                )?;
+                checks =
+                    ctrl.check_regions(args, results, &children, literal, &caller.scope, true)?;
+                choices.equalities(&checks);
                 for (child, binding) in self.children.iter().zip(&checks.children) {
-                    for (&k, domain) in &child.choices.domains {
-                        choices.restrict(
-                            *binding.elements.get(k as usize).ok_or_else(element)?,
-                            domain,
-                        );
-                    }
+                    choices.equalities(binding);
+                    choices.inherit(&child.choices, &binding.elements)?;
                 }
                 stops.always |= checks.can_stop();
             } else {
@@ -367,68 +349,6 @@ fn variables(b: &Boundary, args: &[Type], results: &[Type]) -> Vec<Element> {
     vars
 }
 
-// Each signature lists independent domains. Repeated occurrences already
-// bind to one element in Match, so the intersection factors by variable.
-// Keep only constrained slots, never enumerate the Cartesian product.
-#[derive(Default, Clone)]
-pub(super) struct Choices {
-    domains: BTreeMap<u64, Vec<DType>>,
-    empty: bool,
-}
-impl Choices {
-    // A fixed signature port constrains an open slot to a singleton. Pass
-    // the element to the matcher only at that port, leaving the region open.
-    fn fixed<'a, 'b>(
-        &mut self,
-        actual: &'a [Type],
-        formal: impl Fn(usize) -> Option<&'b Type>,
-    ) -> Cow<'a, [Type]> {
-        let mut bound = Cow::Borrowed(actual);
-        for (i, ty) in actual.iter().enumerate() {
-            let Type::Tensor(p, _) = ty else { continue };
-            if !matches!(p.element, Element::Variable(_)) {
-                continue;
-            }
-            let Some(Type::Tensor(f, _) | Type::Shaped(f)) = formal(i) else {
-                continue;
-            };
-            if let Element::Concrete(t) = f.element {
-                self.restrict(p.element, &[t]);
-                if let Type::Tensor(q, _) = &mut bound.to_mut()[i] {
-                    q.element = f.element;
-                }
-            }
-        }
-        bound
-    }
-
-    fn restrict(&mut self, actual: Element, domain: &[DType]) {
-        match actual {
-            Element::Concrete(t) => self.empty |= !domain.contains(&t),
-            Element::Variable(k) => {
-                let left = self.domains.entry(k).or_insert_with(|| domain.to_vec());
-                left.retain(|d| domain.contains(d));
-                self.empty |= left.is_empty();
-            }
-        }
-    }
-    pub fn check(&self) -> Result<()> {
-        if self.empty { Err(element()) } else { Ok(()) }
-    }
-    fn any(&self, e: Element, mut f: impl FnMut(DType) -> bool) -> bool {
-        match e {
-            Element::Concrete(t) => f(t),
-            Element::Variable(k) => self
-                .domains
-                .get(&k)
-                .map_or(decode::DTYPES, Vec::as_slice)
-                .iter()
-                .copied()
-                .any(f),
-        }
-    }
-}
-
 // A body may be strict for just some of the element choices. Keep that
 // dependence through child calls, so a float use need not carry its token.
 #[derive(Default, Clone)]
@@ -444,7 +364,7 @@ impl Stops {
     pub fn restrict(&mut self, choices: &Choices) {
         self.dependent.retain(|&(op, x, y)| {
             choices.any(x, |a| {
-                if x == y {
+                if choices.same(x, y) {
                     arithmetic_fault(op, a, a).is_some()
                 } else {
                     choices.any(y, |b| arithmetic_fault(op, a, b).is_some())

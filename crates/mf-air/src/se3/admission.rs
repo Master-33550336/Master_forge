@@ -230,6 +230,9 @@ fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, re
                 } else {
                     None
                 };
+                summary
+                    .choices
+                    .definition(&signatures[&id], &summary.boundary, rule)?;
                 claims::body_results(
                     &signatures[&id],
                     summary.boundary.yields.len(),

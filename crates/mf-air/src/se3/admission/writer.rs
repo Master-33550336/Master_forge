@@ -766,3 +766,6 @@ mod setting_tests {
         assert_eq!(error(&region), limit());
     }
 }
+
+#[cfg(test)]
+mod elements;

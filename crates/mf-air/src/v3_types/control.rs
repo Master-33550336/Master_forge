@@ -239,7 +239,7 @@ impl Control {
         if results.is_empty() {
             return Err(COUNT);
         }
-        let mut out = Checks::default();
+        let mut out = Checks::with_region_elements(signature_checked);
         match (self, children) {
             (Call, [child]) => {
                 out.call = true;
@@ -397,9 +397,13 @@ impl Checks {
         results: &[Type],
         caller: Option<&Scope>,
     ) -> Result<()> {
-        let check = child
-            .boundary
-            .bind_child(args, results, caller, child.sources)?;
+        let check = child.boundary.bind_child(
+            args,
+            results,
+            caller,
+            child.sources,
+            self.region_elements,
+        )?;
         if self.call {
             self.fresh.clone_from(&check.fresh);
             self.local.clone_from(&check.local);
