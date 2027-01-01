@@ -213,15 +213,19 @@ def language(files, graphs):
                 reject_graph('definition-unbound-before-multiple'+suffix,g,*errors,controls=ids)
             else:
                 reject_graph(ids[int(2 in counts)],g,*errors)
-    reject_graph('unapproved-promise',modified(([14],[True]*13)),R.promise_right,
-                 rights=[],inspect='accept')
+    def rights_case(key,graph,answer):
+        # §13.1. Use of an unregistered M fails before its rights check.
+        reject_graph(key,graph,R.operation,rights=[])
+        files['definition-tests'].append(dict(id=key,source='refusals',expected=answer,
+                                              phase=answer.phase,rights=[],inspect='accept'))
+
+    rights_case('unapproved-promise',modified(([14],[True]*13)),R.promise_right)
     kp, words = port(KEY),port(tensor('u32',2))
     body = Region([kp])
     body.finish(body.row('key_open',body.params,[words]))
     op = definition('mf.test/key_reader',body,signature([kp],[words]),['match'])
     g = Region([kp])
-    reject_graph('key-right',g.finish(g.row(op,g.params,[words])),R.key_right,
-                 rights=[],inspect='accept')
+    rights_case('key-right',g.finish(g.row(op,g.params,[words])),R.key_right)
     reject_graph('raw-key-program',body,R.open_program,mode='program')
     g = Region([],1)
     reject_graph('open-root',g.finish(g.row('positions',[],[port(tensor('i64',L))])),
@@ -368,7 +372,8 @@ def language(files, graphs):
                  R.operation)
     leaf = Region([fp])
     leaf.finish(leaf.params)
-    for depth in range(2,66):
+    # §10.5. A leaf alone has no calls. Each wrapper adds one level.
+    for depth in range(1,66):
         g = Region([fp])
         leaf = g.finish(g.row('call',g.params,[fp],children=[leaf]))
         if depth>=64:

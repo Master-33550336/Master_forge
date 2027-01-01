@@ -24,9 +24,13 @@
       "count": 21,
       "sha256": "c4c6749b30c214f3f48d5d453aadf2c47114a62e0aa3a971de4460f591e2c4bd"
     },
+    "definition-tests.jsonl": {
+      "count": 4,
+      "sha256": "62a4d13a9152e9a69881076168cec219c1ac3fa5c0e8be5c79cd84f29fb1b39f"
+    },
     "depth.jsonl": {
       "count": 12,
-      "sha256": "11a6fd25ea7f511b4f4debe53f594b8cb28df66e7b5582b2c3caf8065066d4d8"
+      "sha256": "fa3ce9a762b168b9c3d8cd7943020eabc0a4fe2451a684a48cf58f022ec08d4c"
     },
     "elements.jsonl": {
       "count": 50,
@@ -42,7 +46,7 @@
     },
     "graphs.jsonl": {
       "count": 42,
-      "sha256": "181acf96aa5af635f0f7cbe9aa41e668077410fd69ab16bc9c5acd56b7c57873"
+      "sha256": "e018789e5568f1f340ec004e0e7713aa8b1d27722088496382e65bcf7e418ca2"
     },
     "layouts.jsonl": {
       "count": 8,
@@ -70,7 +74,7 @@
     },
     "refusals.jsonl": {
       "count": 180,
-      "sha256": "1c051785211c0404fab742df1306d659da2ef441b61fc0efe9dd72fb92a96396"
+      "sha256": "57915124f23b7a7954e5c092e79f2a61229309bf7193f2c7d8678436a10d741e"
     },
     "retries.jsonl": {
       "count": 3,
