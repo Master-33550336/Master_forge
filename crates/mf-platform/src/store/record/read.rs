@@ -453,14 +453,14 @@ impl WireLink {
         let source = match kind {
             0 if port == 0 => Link::Parameter(i),
             1 if i > 0 => Link::Result(r.rows.len().checked_sub(i).ok_or(LINK)?, port),
-            2 if !exits => Link::Result(*shared.get(i).ok_or(LINK)?, port),
+            2 => Link::Result(*shared.get(i).ok_or(LINK)?, port),
             _ => return Err(LINK),
         };
         let actual = r.port(source, r.rows.len())?;
         if is_strict(actual) {
             return Err(STRICT);
         }
-        if self.schema != actual || self.port == Some(0) {
+        if (exits && kind == 2) || self.schema != actual || self.port == Some(0) {
             return Err(LINK);
         }
         if let Link::Result(index, _) = source
