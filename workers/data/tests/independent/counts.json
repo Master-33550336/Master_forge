@@ -6,11 +6,12 @@
     ],
     "revision": "428e456455f5332e0693378a45aaa0acdefc4d0c0005358135c9508619cb4f26",
     "framed": 6,
-    "accepted": 5,
+    "accepted": 4,
     "rejected": 0,
-    "quarantined": 1,
+    "quarantined": 2,
     "reason_counts": {
-      "invalid_utf8": 1
+      "invalid_utf8": 1,
+      "lone_cr": 1
     },
     "complete": true,
     "tail": null
