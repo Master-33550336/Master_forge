@@ -292,12 +292,73 @@ fn stored_corpus() {
         Ok(())
     }
     let mut pool = Archive::new();
+    let mut additional = 0;
     let mut checks = 0;
     let mut failures = 0;
     for line in std::io::stdin().lines() {
         let line = line.unwrap();
         let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
         match fields.as_slice() {
+            ["number", answer, data] => {
+                let b = unhex(data);
+                let mut cursor = Cursor(&b);
+                match cursor.n() {
+                    Ok(n) => {
+                        assert!(cursor.0.is_empty());
+                        assert_eq!(n.to_string(), *answer);
+                        let mut encoded = vec![];
+                        number(&mut encoded, n);
+                        assert_eq!(encoded, b);
+                    }
+                    Err(e) => assert_eq!(e.to_string().replace(": ", "/"), *answer),
+                }
+                additional += 1;
+            }
+            ["change", ty, field, original, changed] => {
+                let kind = ObjectType::ALL
+                    .into_iter()
+                    .find(|t| t.name() == *ty)
+                    .unwrap();
+                assert_ne!(
+                    kind.id_of(&unhex(original)),
+                    kind.id_of(&unhex(changed)),
+                    "{ty} {field}"
+                );
+                additional += 1;
+            }
+            ["cuts", kind, data, ends @ ..] => {
+                assert!(matches!(*kind, "list" | "rows" | "gaps"));
+                let ends = ends
+                    .iter()
+                    .map(|s| s.parse::<usize>().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(cuts(&unhex(data), *kind == "list"), ends);
+                additional += 1;
+            }
+            ["layout", name, answer, record, stored] => {
+                let actual = check_layout(&unhex(record), &unhex(stored)).map_or_else(
+                    |e| e.to_string().replace(": ", "/"),
+                    |()| "accept".to_owned(),
+                );
+                assert_eq!(actual, *answer, "{name}");
+                additional += 1;
+            }
+            ["aux", name, answer, data] => {
+                // Replace the summary, the final ID of the region, so the
+                // reader visits the reserved kind under its correct ID.
+                let (mut a, r) = chain(16, 0);
+                let root = a.pack(&r, Summary::default()).unwrap();
+                a.unpack(root, &mut Uses::default(), &AddFixture).unwrap();
+                let head = &a.objects[&root].1;
+                let summary = ObjectId::from_bytes(head[head.len() - 32..].try_into().unwrap());
+                let (a, root) = altered(a, root, summary, unhex(data));
+                assert_eq!(
+                    read(&a, root).to_string().replace(": ", "/"),
+                    *answer,
+                    "{name}"
+                );
+                additional += 1;
+            }
             ["object", key, name, data] => {
                 let ty = ObjectType::ALL
                     .into_iter()
@@ -336,6 +397,7 @@ fn stored_corpus() {
             _ => panic!("expected an object or a storage check"),
         }
     }
+    println!("{additional} field, layout, cut and auxiliary checks");
     assert!(checks > 0);
     assert_eq!(failures, 0, "{checks} storage checks");
 }
