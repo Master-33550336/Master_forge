@@ -90,6 +90,10 @@ def comparison_requests(hashes):
 
 
 def samples(t, hashes, path):
+    if FAMILY.get(t) == 'recipe.toml':
+        special = recipe_samples(t, path)
+        if special is not None:
+            return special
     if t == 'ComparisonRequest':
         return comparison_requests(hashes)
     if t == 'Arithmetic':
@@ -142,6 +146,13 @@ def samples(t, hashes, path):
     rows = []
     for _ in range(length):
         obj = {name: next(stream) for name, stream in streams.items()}
+        if t == 'ManifestSpec':
+            obj['tolerance'] = dict(numerator=0, denominator=1)
+            for source in obj['sources']:
+                if source['purposes']:
+                    source['purposes'] = ['evaluation', 'training']
+            for transform in obj['transforms']:
+                transform['version'] = 'csv→numeric/1'
         if t == 'Validation':
             dirty = bool(obj['reasons'])
             obj.update(framed=10 if dirty else 7, accepted=7, rejected=int(dirty),
@@ -155,3 +166,31 @@ def samples(t, hashes, path):
             copy[key]['target' if key == 'placement' else 'entry'] = '0x' + 'ab' * 32
             rows.append(copy)
     return rows
+
+
+def recipe_samples(t, path):
+    if t == 'Purpose':
+        return [dict(text='training', id=1), dict(text='evaluation', id=2)]
+    if t == 'Normalization':
+        return [dict(transform='identity')]
+    if t == 'NumericLayout':
+        return [dict(dtype='f64', shape=shape) for shape in ([2, 3], [])]
+    if t == 'DedupStats':
+        return [dict(accepted=7, unique=5, repeats=2)]
+    if t == 'ValidationReport':
+        schema = scalar('digest', path)[0]
+        reasons = [dict(disposition=[d], reason=r, count=1)
+                   for d, names in [('Rejected', 'schema_reference field_count dtype shape'),
+                                    ('Quarantined', 'invalid_utf8 field_count invalid_layout invalid_decimal non_finite')]
+                   for r in names.split()]
+        return [dict(ordered_schema=schema, framed=10, accepted=1, rejected=4, quarantined=5,
+                     reasons=sorted(reasons, key=lambda v: encode('ReasonCount', v)), input_complete=True),
+                dict(ordered_schema=schema, framed=1, accepted=1, rejected=0, quarantined=0,
+                     reasons=[], input_complete=False)]
+    if t == 'QuarantineShard':
+        rows = []
+        for n, raw in enumerate((b'\xff\n', b'\xc0\n')):
+            occurrence = dict(revision=scalar('digest', path)[0], split='train', ordinal=n)
+            rows.append(dict(occurrence=occurrence, raw_start=n * 2, raw_end=n * 2 + 2,
+                             raw='0x' + raw.hex(), reason='invalid_utf8', disposition=['Quarantined']))
+        return [dict(rows=rows), dict(rows=[])]

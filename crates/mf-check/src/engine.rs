@@ -1,6 +1,10 @@
 //! Sole connection to the frozen evaluator. The production API never takes
 //! a registry, a decoded candidate, a cached plan or a caller's verdict.
 use forge_decision::{Checks, Document, Plan, Registry, gate};
+use forge_decision_j2 as j2;
+use forge_decision_j3 as j3;
+
+const BOOLEAN: &str = j2::boolean::CHECK;
 
 fn discrete(
     spec: &Discrete,
@@ -9,6 +13,27 @@ fn discrete(
     records: &[&[u8]],
     key: &gate::Key,
 ) -> (gate::Receipt, Option<usize>) {
+    if spec.check == BOOLEAN {
+        let e = j2::boolean::evaluate(&spec.declaration, records, reference, candidate);
+        let witness = format!("{}:{}:{}", spec.name, e.shared, e.own);
+        let receipt = gate::Receipt {
+            key: key.clone(),
+            o: spec.name.clone(),
+            check: BOOLEAN.into(),
+            current: None,
+            status: e.outcome.status.into(),
+            reason: e.outcome.reason.into(),
+            scope: e.outcome.scope.into(),
+            witness_ref: if e.outcome.status == "Fail" {
+                witness.into()
+            } else {
+                Default::default()
+            },
+            record: Some((e.shared, vec![(BOOLEAN.into(), e.own)])),
+            binding: None,
+        };
+        return (receipt, e.position);
+    }
     let check = Checks::parse(&[&spec.check]).expect("frozen discrete kind");
     let plan = Plan::new(check, records, Registry::Production);
     let r = Document::new(reference);
@@ -209,6 +234,7 @@ impl<'a> ReceiptView<'a> {
 /// Requirement keys and commitments captured before any receipt is delivered.
 #[derive(Clone, Debug)]
 pub struct Requirements {
+    revision: Revision,
     items: Vec<gate::Request>,
     outputs: Vec<(String, String)>,
 }
@@ -271,6 +297,7 @@ impl Requirements {
             ));
         }
         Ok(Self {
+            revision: self.revision,
             items,
             outputs: self.outputs.clone(),
         })
@@ -314,7 +341,11 @@ impl<'a> Decision<'a> {
 
 pub fn consume<'a>(receipts: &'a [NumericReceipt], required: &Requirements) -> Decision<'a> {
     let delivered: Vec<_> = receipts.iter().map(|r| &r.0).collect();
-    let (status, items) = gate::consume(&delivered, &required.items, &required.outputs);
+    let fold = match required.revision {
+        Revision::J1 => gate::consume,
+        Revision::J2 | Revision::J3 => j2::gate::consume,
+    };
+    let (status, items) = fold(&delivered, &required.items, &required.outputs);
     // The evaluator returns references to the original members. Join by
     // identity so duplicate or conflicting receipts keep their own records.
     let views: BTreeMap<_, _> = receipts
@@ -340,11 +371,16 @@ pub fn consume<'a>(receipts: &'a [NumericReceipt], required: &Requirements) -> D
 
 mod api;
 mod binding;
+mod builds;
 mod evaluate;
 mod position;
+mod revision;
+mod rows;
 mod scope;
 pub use api::*;
 use mf_types::Diagnostic;
+pub use revision::*;
+pub use rows::{Cuts, OriginMissing, cut_manifest, verify_cuts};
 pub use scope::*;
 use std::collections::BTreeMap;
 
@@ -358,6 +394,20 @@ pub fn check(
     policy: &Policy,
     work: &Workload,
     ctx: &Context,
+) -> Result<Group, Diagnostic> {
+    check_rows(reference, candidate, policy, work, ctx, &[])
+}
+
+/// [`check`] for a group with outputs that were captured in parts. Observations
+/// and evidence stay the whole original documents. Each cut output gets one
+/// receipt, decided from all its rows, as without a cut.
+pub fn check_rows(
+    reference: &[Observation],
+    candidate: &[Observation],
+    policy: &Policy,
+    work: &Workload,
+    ctx: &Context,
+    cuts: &[Cuts],
 ) -> Result<Group, Diagnostic> {
     let run = &ctx.run;
     if run.workload != work.id
@@ -378,6 +428,9 @@ pub fn check(
             "Supply a fully identified run for this workload.",
         ));
     }
+    let revision = Revision::named(&run.evaluator)?;
+    revision.admits(policy)?;
+    let cuts = rows::select(revision, policy, cuts)?;
     let mut members = vec![];
     let mut rows = vec![];
     for side in [reference, candidate] {
@@ -418,8 +471,19 @@ pub fn check(
     let (key, context) = binding::key(policy, work, run);
     let rows = V::List(rows);
     let V::List(all) = &rows else { unreachable!() };
+    let invalid = |_| {
+        refusal(
+            12,
+            "The group could not be sealed. Check its typed evidence and output names.",
+        )
+    };
+    // J1 hashes the group again for every output. Later builds do it once.
+    let group = (revision > Revision::J1 && !all.is_empty())
+        .then(|| j2::seal::Group::new(&context, &rows).map_err(invalid))
+        .transpose()?;
     let mut next = all.iter();
     let mut required = Requirements {
+        revision,
         items: vec![],
         outputs: vec![],
     };
@@ -464,7 +528,12 @@ pub fn check(
                     ));
                 };
                 let records: Vec<_> = e.records.iter().map(Vec::as_slice).collect();
-                required.outputs.push((name.into(), "discrete".into()));
+                let kind = if d.check == BOOLEAN {
+                    "boolean"
+                } else {
+                    "discrete"
+                };
+                required.outputs.push((name.into(), kind.into()));
                 required.items.push(gate::Request {
                     key: key.clone(),
                     o: name.into(),
@@ -473,18 +542,23 @@ pub fn check(
                     group: vec![],
                     committed: None,
                 });
-                let (receipt, index) = discrete(d, reference, candidate, &records, &key);
+                let cut = if revision < Revision::J3 {
+                    None
+                } else {
+                    let cuts = cuts.get(name).copied();
+                    rows::decide(d, reference, candidate, &records, &key, cuts)?
+                };
+                let (receipt, index) =
+                    cut.unwrap_or_else(|| discrete(d, reference, candidate, &records, &key));
                 receipts.push(record(receipt, Dispositions::default(), None, index));
             }
             Output::Continuous(spec) => {
                 let slots = binding::slots(spec, e);
-                let invalid = |_| {
-                    refusal(
-                        12,
-                        "The group could not be sealed. Check its typed evidence and output names.",
-                    )
-                };
-                let committed = c::seal(&context, &rows, name, &slots).map_err(invalid)?;
+                let committed = match &group {
+                    Some(g) => g.seal(name, &slots),
+                    None => c::seal(&context, &rows, name, &slots),
+                }
+                .map_err(invalid)?;
                 required.outputs.push((name.into(), "continuous".into()));
                 for check in &spec.checks {
                     required.items.push(gate::Request {
@@ -503,10 +577,8 @@ pub fn check(
                     evidence: e,
                     work,
                 };
-                let (locals, dispositions, warning, positions) = cmp.locals(
-                    next.next().expect("one row per continuous output"),
-                    &committed.0,
-                );
+                let row = next.next().expect("one row per continuous output");
+                let (locals, dispositions, warning, positions) = cmp.locals(row, &committed.0);
                 let message = warning.then(|| {
                     format!(
                         "{name} replay matches but the bound was exceeded. \
@@ -521,7 +593,11 @@ pub fn check(
                     evidence: &slots,
                     key: key.clone(),
                 };
-                receipts.extend(obs.emit(locals).map_err(invalid)?.into_iter().map(|r| {
+                let emitted = match &group {
+                    Some(g) => g.emit(row, name, &slots, key.clone(), locals),
+                    None => obs.emit(locals),
+                };
+                receipts.extend(emitted.map_err(invalid)?.into_iter().map(|r| {
                     let warning = if r.check == gate::CR[0] {
                         message.clone()
                     } else {

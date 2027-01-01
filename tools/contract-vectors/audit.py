@@ -33,7 +33,30 @@ def fields(raw):
     return parts
 
 
+REASONS = {
+    'Rejected': {'schema_reference', 'field_count', 'dtype', 'shape'},
+    'Quarantined': {'invalid_utf8', 'lone_cr', 'field_count', 'invalid_layout', 'invalid_decimal', 'non_finite'},
+}
+
+
 def local_checks(t, v):
+    if t == 'Purpose':
+        registry = {'training': 1, 'evaluation': 2}
+        require(v['text'] in registry, 'unknown purpose text')
+        require(v['id'] in registry.values(), 'unknown purpose id')
+        require(registry[v['text']] == v['id'], 'purpose mismatch')
+    if t == 'Normalization':
+        require(v['transform'] == 'identity', 'unknown normalization')
+    if t == 'DedupStats':
+        require(v['unique'] + v['repeats'] == v['accepted'], 'dedup total')
+    if t == 'SuppliedOrder':
+        rows = v['occurrences']
+        require(len({(r['revision'], r['split'], r['ordinal']) for r in rows}) == len(rows),
+                'duplicate occurrence')
+    if t == 'QuarantineRow':
+        require(v['disposition'] == ['Quarantined'], 'quarantine disposition')
+        require(v['reason'] in REASONS['Quarantined'], 'quarantine reason')
+        require(v['raw_end'] - v['raw_start'] == len(bytes.fromhex(v['raw'][2:])), 'raw span')
     if t == 'ComparisonRequest':
         require(v['generator_version'] != 0, 'zero generator version')
         pairs = [(c['case'], c['repeat']) for c in v['cases']]
@@ -48,19 +71,23 @@ def local_checks(t, v):
             end = span['end']
     if t == 'InputSlice':
         require(v['start'] < v['end'], 'slice')
-    if t == 'Validation':
+    if t in ('Validation', 'ValidationReport'):
         require(v['accepted'] + v['rejected'] + v['quarantined'] == v['framed'], 'total')
         seen = set()
         totals = {'Rejected': 0, 'Quarantined': 0}
         for item in v['reasons']:
             disposition, = item['disposition']
+            if t == 'ValidationReport':
+                require(item['reason'] in REASONS[disposition], 'reason pair')
             key = disposition, item['reason']
             require(key not in seen, 'repeated reason')
             seen.add(key)
             totals[disposition] += item['count']
         for name, count in totals.items():
             require(count == v[name.lower()], 'disposition')
+    if t == 'Validation':
         require(not v['quarantined'] or v['quarantine'] is not None, 'quarantine')
+    if t in ('ManifestSpec', 'Validation'):
         f = v['tolerance']
         require(0 < f['denominator'] and f['numerator'] <= f['denominator'], 'fraction')
 

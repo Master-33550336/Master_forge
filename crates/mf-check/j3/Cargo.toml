@@ -1,0 +1,10 @@
+[package]
+name = "forge-decision-j3"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+# The third judge revision: the second library plus the row producer.
+[dependencies]
+forge-decision-j2 = { path = "../j2" }

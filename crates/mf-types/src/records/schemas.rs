@@ -80,6 +80,11 @@ const READS_SCHEMA: [u8; 32] = [
     7, 97, 91, 171, 103, 249, 76, 156, 104, 117, 164, 13,
 ];
 
+const RECIPE_SCHEMA: [u8; 32] = [
+    39, 137, 8, 27, 50, 44, 242, 95, 217, 203, 167, 208, 190, 38, 123, 183, 110, 99, 226, 237, 17,
+    187, 11, 98, 24, 140, 56, 90, 87, 223, 159, 107,
+];
+
 const REFERENCE_SCHEMA: [u8; 32] = [
     26, 10, 69, 7, 80, 93, 255, 29, 197, 33, 175, 68, 90, 172, 205, 183, 166, 159, 43, 174, 231,
     101, 197, 122, 150, 168, 70, 189, 183, 246, 221, 198,
@@ -234,6 +239,15 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/reads.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        RECIPE_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/recipe.toml"),
+            include_bytes!("../../../../schemas/contracts/data.toml"),
         ],
     );
 

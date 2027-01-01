@@ -6,6 +6,8 @@ members = [
     "crates/mf-air",
     "crates/mf-check",
     "crates/mf-check/legacy",
+    "crates/mf-check/j2",
+    "crates/mf-check/j3",
     "crates/mf-os",
     "crates/mf-platform",
     "crates/mf-daemon",

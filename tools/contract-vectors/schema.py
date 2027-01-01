@@ -28,7 +28,8 @@ for filename, data in FILES.items():
 
 
 def version(t):
-    aliases = {'PreviewRecord': 'Preview', 'ConsentRecord': 'Consent'}
+    aliases = {'PreviewRecord': 'Preview', 'ConsentRecord': 'Consent',
+               'QuarantineShard': 'Quarantine'}
     return (aliases.get(t, t) + '@1').encode()
 
 
