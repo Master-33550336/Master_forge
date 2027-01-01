@@ -60,7 +60,7 @@ fn undecided_product_has_no_value() {
     );
     assert_eq!(
         table::arity(&e, &[Some(Setting::Length(Dim::Length(0)))]),
-        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+        Err(error("PortMismatch", "count").site(RuleSite::Check("no value")))
     );
 }
 
@@ -199,16 +199,16 @@ fn too_large() -> Expr {
 fn uncertain() -> Expr {
     Expr::Less(boxed(Slot(0)), n(1))
 }
-fn open_count(e: Expr) {
+fn no_value_count(e: Expr) {
     assert_eq!(
         table::arity(&e, &[Some(Setting::Length(Dim::Length(0)))]),
-        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+        Err(error("PortMismatch", "count").site(RuleSite::Check("no value")))
     );
 }
 #[test]
 fn a_conditional_product_has_no_identity() {
     let x = choose(uncertain(), too_large(), Int(1));
-    open_count(choose(eq(x.clone(), x), Int(1), Int(2)));
+    no_value_count(choose(eq(x.clone(), x), Int(1), Int(2)));
 }
 #[test]
 fn a_short_circuit_operand_can_be_conditional() {
@@ -216,13 +216,13 @@ fn a_short_circuit_operand_can_be_conditional() {
         let a = boxed(uncertain());
         let b = boxed(eq(too_large(), Int(2)));
         let c = if and { Expr::And(a, b) } else { Expr::Or(a, b) };
-        open_count(choose(c, Int(1), Int(2)));
+        no_value_count(choose(c, Int(1), Int(2)));
     }
 }
 #[test]
 fn conditional_loop_product_does_not_escape_the_body() {
     let end = choose(uncertain(), Int(0), Int(1));
-    open_count(Expr::Count(boxed(Expr::Each(
+    no_value_count(Expr::Count(boxed(Expr::Each(
         boxed(Expr::Range(boxed(end))),
         boxed(too_large()),
     ))));

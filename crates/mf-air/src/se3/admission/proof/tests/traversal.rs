@@ -10,12 +10,12 @@ fn undefined_arm_cannot_supply_a_product_identity() {
     let count = |v: Expr| table::arity(&choose(eq(v.clone(), v), Int(1), Int(2)), &values);
     assert_eq!(
         count(x.clone()),
-        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+        Err(error("PortMismatch", "count").site(RuleSite::Check("no value")))
     );
     let y = Expr::Mul(n(0), boxed(x));
     assert_eq!(
         count(y),
-        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+        Err(error("PortMismatch", "count").site(RuleSite::Check("no value")))
     );
 }
 
@@ -111,7 +111,7 @@ fn no_value_survives_every_closed_projection() {
     ] {
         let v = choose(eq(e.clone(), e.clone()), Int(1), Int(2));
         if table::arity(&v, &values)
-            != Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+            != Err(error("PortMismatch", "count").site(RuleSite::Check("no value")))
         {
             failures.push(e);
         }
@@ -364,21 +364,63 @@ fn every_rule_and_table_refusal_has_its_own_place() {
         sites.push(err);
     }
 
-    let terms = boundary::sum(1, &[&registry::test_expression("int(-1)")]);
+    let terms = boundary::sum(
+        1,
+        &[&registry::test_expression(
+            "choose(less(setting(0),int(0)),int(1),int(2))",
+        )],
+    );
     let m = claims::field_changed(base, 10, &terms);
-    let test = operation::Row {
-        m: &m,
+    let direct = claims::field_changed(&m, 6, &boundary::unit(1));
+    let bad = operation::Row {
+        m: &direct,
         sig: &sig,
-        settings: &[],
+        settings: &[Some(Setting::Length(Dim::Length(0)))],
         children: vec![],
         body: None,
     };
-    let direct = claims::field_changed(&m, 6, &boundary::unit(1));
-    let bad = operation::Row { m: &direct, ..test };
     let err = table::expand(&bad, &[], &[], &mut Checks::default()).unwrap_err();
     assert_eq!(err.place, [RuleSite::Check("terms"), RuleSite::Reduction]);
     sites.push(err);
-    assert_eq!(sites.len(), 77);
+    for i in 0..2 {
+        let digit = "digit(int(1),int(1))";
+        let term = format!("choose(less(setting(0),int(0)),{digit},{digit})");
+        let huge = format!(
+            "list(digit,[{term},digit(int(4611686018427387904),int(1)),digit(int(4),int(1))])"
+        );
+        let mut groups = ["list(digit,[])", "list(digit,[])"];
+        groups[i] = &huge;
+        let emit = registry::test_instruction(
+            "emit",
+            &format!("none [view(0,list(list(digit),[{}]))]", groups.join(",")),
+        );
+        let t = tuple(&[&1u64.to_le_bytes(), &tuple(&[&emit])]);
+        let m = claims::field_changed(base, 6, &boundary::sum(3, &[&t]));
+        let test = operation::Row {
+            m: &m,
+            children: vec![],
+            ..bad
+        };
+        let e = table::expand(
+            &test,
+            &[tensor(&[])],
+            &[tensor(&[])],
+            &mut Checks::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.name, "ProductTooLarge");
+        assert_eq!(
+            e.place,
+            [
+                RuleSite::Check("view group"),
+                RuleSite::Member(i),
+                RuleSite::View(0),
+                RuleSite::Instruction(0)
+            ]
+        );
+        sites.push(e);
+    }
+    assert_eq!(sites.len(), 79);
     let mut seen = vec![];
     for e in sites {
         assert!(
@@ -469,7 +511,7 @@ fn propagate_open_product() {
         let e = choose(eq(v.clone(), v.clone()), Int(1), Int(2));
         assert_eq!(
             table::arity(&e, &values),
-            Err(error("PortMismatch", "open count").site(RuleSite::Check("open count"))),
+            Err(error("PortMismatch", "count").site(RuleSite::Check("no value"))),
             "{v:?}"
         );
     }
