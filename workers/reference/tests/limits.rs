@@ -106,3 +106,65 @@ fn repeated_calls_release_local_storage_and_outlive_the_old_fuel() {
             .all(|t| t.data[..] == [Number::Float(1048576.)])
     );
 }
+
+fn check_output_storage(p: &Program, bytes: usize) {
+    let grant = ReferenceBudget {
+        memory_bytes: 1 << 20,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let report = reference_with_budget(p, &[], grant).unwrap();
+    assert_eq!(report.outputs.len(), 1024);
+    assert!(
+        report
+            .outputs
+            .iter()
+            .all(|x| x.data[..] == [Number::Float(1.)])
+    );
+    assert!(matches!(
+        reference_with_budget(
+            p,
+            &[],
+            ReferenceBudget {
+                memory_bytes: bytes,
+                ..grant
+            }
+        ),
+        Err(Error::ReferenceTooLarge)
+    ));
+}
+
+#[test]
+fn repeated_scalar_returns_need_their_own_descriptors() {
+    let mut p = repeated_tensor(1, 0);
+    let main = p.regions.get_mut("main").unwrap();
+    main.nodes[0].types = vec![Type::Array(Element::F32, vec![])];
+    main.returns = vec!["x".into(); 1024];
+    check_output_storage(&p, 1024);
+}
+
+#[test]
+fn flatten_shared_tuples_charges_each_output() {
+    let mut p = repeated_tensor(1, 0);
+    let main = p.regions.get_mut("main").unwrap();
+    let mut name = String::from("x");
+    for i in 0..10 {
+        let result = format!("tuple{i}");
+        main.nodes.push(Node {
+            op: "tuple".into(),
+            args: vec![name.clone(), name],
+            types: vec![Type::Tuple],
+            results: vec![result.clone()],
+            ..Node::default()
+        });
+        name = result;
+    }
+    main.returns = vec![name];
+    check_output_storage(&p, 1024 * size_of::<mf_reference::Tensor>() - 1);
+}
+
+#[test]
+fn return_and_output_vectors_overlap_in_memory() {
+    let mut p = repeated_tensor(1, 0);
+    p.regions.get_mut("main").unwrap().returns = vec!["x".into(); 1024];
+    check_output_storage(&p, 1024 * size_of::<mf_reference::Tensor>() * 2 - 1);
+}

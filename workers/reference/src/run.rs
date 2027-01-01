@@ -12,20 +12,45 @@ impl Value {
             _ => Err(ShapeMismatch),
         }
     }
-    fn flatten(&self, into: &mut Vec<Tensor>, depth: usize) -> Result<()> {
+    fn flatten(
+        &self,
+        into: &mut Vec<Tensor>,
+        depth: usize,
+        budget: &mut Option<ReferenceBudget>,
+    ) -> Result<()> {
         if depth > MAX_TYPE_DEPTH || into.len() >= mf_wire::MAX_LINKS {
             return Err(Budget);
         }
         match self {
-            Self::Tensor(t) => into.push(t.clone()),
+            Self::Tensor(t) => push_tensor(into, t, budget)?,
             Self::Tuple(parts) => {
                 for value in parts.iter() {
-                    value.flatten(into, depth + 1)?
+                    value.flatten(into, depth + 1, budget)?
                 }
             }
         }
         Ok(())
     }
+}
+
+// Clones share the data Arc, but each owns its descriptor and shape.
+fn reserve_tensor(budget: &mut ReferenceBudget, t: &Tensor) -> Result<()> {
+    budget.reserve::<Tensor>(1)?;
+    budget.reserve::<usize>(t.ty.array()?.1.len())
+}
+
+fn push_tensor(
+    into: &mut Vec<Tensor>,
+    t: &Tensor,
+    budget: &mut Option<ReferenceBudget>,
+) -> Result<()> {
+    if let Some(budget) = budget {
+        budget.poll(into.len())?;
+        reserve_tensor(budget, t)?;
+        into.try_reserve_exact(1).map_err(|_| ReferenceTooLarge)?;
+    }
+    into.push(t.clone());
+    Ok(())
 }
 
 struct Run<'a> {
@@ -71,7 +96,7 @@ fn execute(
     };
     let mut outputs = vec![];
     for value in run.region("main", &[], 0)? {
-        value.flatten(&mut outputs, 0)?
+        value.flatten(&mut outputs, 0, &mut run.budget)?
     }
     let state = run.state;
     let mut nonfinite = 0;
@@ -153,18 +178,34 @@ impl Run<'_> {
                 }
             }
         }
-        let returns = region
-            .returns
-            .iter()
-            .map(|s| env.get(s.as_str()).cloned().ok_or(InvalidProgram))
-            .collect::<Result<Vec<_>>>()?;
+        // The return vector coexists with the environment. At the root it
+        // also stays allocated while the report flattens repeated tuples.
+        let mut peak = self.budget;
+        let mut returns = Vec::new();
+        if let Some(budget) = &mut peak {
+            budget.reserve::<Value>(region.returns.len())?;
+            returns
+                .try_reserve_exact(region.returns.len())
+                .map_err(|_| ReferenceTooLarge)?;
+        }
+        for name in &region.returns {
+            let value = env.get(name.as_str()).ok_or(InvalidProgram)?;
+            if let Some(budget) = &mut peak
+                && let Value::Tensor(t) = value
+            {
+                budget.reserve::<usize>(t.ty.array()?.1.len())?;
+            }
+            returns.push(value.clone());
+        }
         // A tuple can keep its component buffers alive across this boundary.
         // Keep the region charge in that case.
-        if let Some(mut outer) = saved
+        if depth == 0 {
+            self.budget = peak;
+        } else if let Some(mut outer) = saved
             && !returns.iter().any(|v| matches!(v, Value::Tuple(_)))
         {
             for t in &self.state[state_start..] {
-                outer.reserve::<Tensor>(1)?;
+                reserve_tensor(&mut outer, t)?;
                 outer.reserve::<Number>(t.data.len())?;
             }
             self.budget = Some(outer);
@@ -188,7 +229,7 @@ impl Run<'_> {
             ("state_in", [], []) => T(self.inputs.first().ok_or(SettingInvalid)?.clone()),
             ("state_out", [_, next], []) => {
                 let next = next.tensor()?;
-                self.state.push(next.clone());
+                push_tensor(&mut self.state, next, &mut self.budget)?;
                 T(next.clone())
             }
             ("call", _, [body]) => return self.region(body, args, depth),
