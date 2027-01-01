@@ -1,6 +1,6 @@
 //! Immutable source metadata. Only the connector sees credentials or fetches
 //! bytes. A matching descriptor alone cannot grant permission to read them.
-use mf_types::records::DataSource;
+use mf_types::records::{DataSource, Purpose};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,7 @@ impl std::error::Error for SourceError {}
 /// JOIN: purpose binding in the composition root. These are current policy
 /// inputs to the metadata check, never proof of a broker authorization.
 pub struct Access<'a> {
+    pub purpose_id: u64,
     pub purpose: &'a str,
     pub locality: [u8; 32],
 }
@@ -63,7 +64,14 @@ impl RegisteredSource {
         if observed.licence.is_none() {
             return Err(SourceError::Licence);
         }
-        if access.purpose.is_empty() || !observed.purposes.0.iter().any(|p| p == access.purpose) {
+        if Purpose::text_for(access.purpose_id) != Ok(access.purpose)
+            || observed
+                .purposes
+                .0
+                .iter()
+                .any(|p| Purpose::id_for(p).is_err())
+            || !observed.purposes.0.iter().any(|p| p == access.purpose)
+        {
             return Err(SourceError::Purpose);
         }
         if observed.locality != access.locality {

@@ -29,6 +29,7 @@ fn subject(metadata: &[(&str, &[u8])], column: &str) -> ([u8; 32], DataManifest)
     let manifest = DataManifest {
         sources: NonEmpty(vec![DataSource {
             revision: [1; 32],
+            split: "train".into(),
             content,
             licence: Some([2; 32]),
             purposes: Set(vec!["fixture".into()]),
@@ -96,6 +97,7 @@ fn rights_decoder_validation_and_order_are_in_manifest_identity() {
     let (_, original) = subject(&[("x", b"a")], "x");
     let changes: &[fn(&mut DataManifest)] = &[
         |m| m.sources.0[0].revision[0] ^= 1,
+        |m| m.sources.0[0].split = "dev".into(),
         |m| m.sources.0[0].licence = Some([42; 32]),
         |m| m.sources.0[0].purposes.0.clear(),
         |m| m.sources.0[0].locality[0] ^= 1,

@@ -2,22 +2,11 @@
 //! accepts only metadata and hashes, never the source or quarantine bytes.
 use super::{Access, SourceError, register_source};
 use mf_platform::broker;
-use mf_types::records::{
-    Completeness, DataManifest, DataSource, Fraction, NonEmpty, Transform, Validation,
-};
+use mf_types::records::{Completeness, DataManifest, DataSource, Validation, ValidationReport};
 use mf_types::{ObjectId, ObjectType};
 use std::fmt;
 
-// JOIN: O4 ManifestSpec. Use the shared record and decoder when available.
-pub struct ManifestSpec {
-    pub sources: NonEmpty<DataSource>,
-    pub transforms: Vec<Transform>,
-    pub framing: [u8; 32],
-    pub ordered_schema: [u8; 32],
-    pub normalization: [u8; 32],
-    pub supplied_order: [u8; 32],
-    pub tolerance: Fraction,
-}
+pub use mf_types::records::ManifestSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicationError {
@@ -25,6 +14,7 @@ pub enum PublicationError {
     Source(SourceError),
     WrongObject,
     Malformed,
+    Evidence,
     Spec,
     Version,
     Licence,
@@ -40,6 +30,7 @@ impl fmt::Display for PublicationError {
             Self::Source(reason) => return reason.fmt(f),
             Self::WrongObject => "Published object differs from the checked manifest. Reconcile the job receipt.",
             Self::Malformed => "Invalid manifest. Check its format, counts and input limits.",
+            Self::Evidence => "Validation report differs from the manifest. Recheck the captured evidence.",
             Self::Spec => "Manifest differs from the approved inputs. Rebuild from the approved specification.",
             Self::Version => "A transform has no version. Record the version used to prepare the data.",
             Self::Licence => "The manifest omits source rights. Supply all inherited licences.",
@@ -99,15 +90,34 @@ pub(super) fn check_publishable(v: &Validation, eligible: u64) -> Result<(), Pub
 pub fn read_candidate(
     spec: &ManifestSpec,
     bytes: &[u8],
-    verify: impl FnOnce(&DataManifest) -> broker::Result<u64>,
+    verify: impl FnOnce(&DataManifest) -> broker::Result<(u64, Vec<u8>)>,
     limit: usize,
     depth: usize,
 ) -> Result<DataManifest, PublicationError> {
     let manifest =
         DataManifest::decode(bytes, limit, depth).map_err(|_| PublicationError::Malformed)?;
     check_spec(spec, &manifest)?;
-    let eligible = verify(&manifest).map_err(PublicationError::Broker)?;
-    check_publishable(&manifest.validation, eligible)?;
+    let v = &manifest.validation;
+    if v.completeness != Completeness::Complete {
+        return Err(PublicationError::Incomplete);
+    }
+    let (eligible, bytes) = verify(&manifest).map_err(PublicationError::Broker)?;
+    if ObjectType::BLOB.id_of(&bytes).as_bytes() != &v.report {
+        return Err(PublicationError::Evidence);
+    }
+    let report =
+        ValidationReport::decode(&bytes, limit, depth).map_err(|_| PublicationError::Evidence)?;
+    if report.ordered_schema != manifest.ordered_schema
+        || !report.input_complete
+        || report.framed != v.framed
+        || report.accepted != v.accepted
+        || report.rejected != v.rejected
+        || report.quarantined != v.quarantined
+        || report.reasons != v.reasons
+    {
+        return Err(PublicationError::Evidence);
+    }
+    check_publishable(v, eligible)?;
     Ok(manifest)
 }
 
@@ -118,8 +128,8 @@ pub trait MaterialiseCommand {
     fn observe(&mut self, source: &DataSource) -> broker::Result<(DataSource, Access<'_>)>;
     /// Run the fenced job and return only the captured manifest bytes.
     fn prepare(&mut self, spec: &ManifestSpec) -> broker::Result<Vec<u8>>;
-    /// Resolve the referenced evidence and return the verified eligible count.
-    fn verify_evidence(&mut self, manifest: &DataManifest) -> broker::Result<u64>;
+    /// Resolve the referenced evidence and return the eligible count and captured report bytes.
+    fn verify_evidence(&mut self, manifest: &DataManifest) -> broker::Result<(u64, Vec<u8>)>;
     /// Publish these exact bytes under the current attempt and request.
     fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId>;
 }

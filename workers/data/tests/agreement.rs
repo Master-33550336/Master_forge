@@ -85,6 +85,7 @@ fn every_framed_row_and_source_total_agrees() {
                 }
                 Err(e) => {
                     let reason = match e {
+                        Error::LoneCr => "lone_cr",
                         Error::MalformedText => "invalid_utf8",
                         Error::FieldCount => "field_count",
                         _ => panic!("{name} row {}: {e}", row.ordinal),

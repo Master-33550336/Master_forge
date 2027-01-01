@@ -80,8 +80,29 @@ fn a_short_final_fragment_does_not_inflate_the_quarantine_ratio() {
 
 #[test]
 fn supplied_order_covers_every_framed_row_even_when_skipped_later() {
-    use mf_data::counts::{OrderError, verify_order};
-    use mf_types::records::Occurrence;
+    use mf_types::records::{DataSource, Occurrence, RecipeError as OrderError, SuppliedOrder};
+    fn verify_order<const N: usize>(
+        input: [([u8; 32], &str, u64); N],
+        rows: &[Occurrence],
+    ) -> Result<(), OrderError> {
+        let sources = input.map(|(revision, split, n)| {
+            (
+                DataSource {
+                    revision,
+                    split: split.into(),
+                    content: [0; 32],
+                    licence: None,
+                    purposes: Set(vec![]),
+                    locality: [0; 32],
+                },
+                n,
+            )
+        });
+        SuppliedOrder {
+            occurrences: rows.to_vec(),
+        }
+        .check_coverage(sources.iter().map(|(s, n)| (s, *n)))
+    }
     let inventory = [
         ([1; 32], "train", 2),
         ([1; 32], "dev", 1),
@@ -97,11 +118,11 @@ fn supplied_order_covers_every_framed_row_even_when_skipped_later() {
     assert_eq!(verify_order(inventory, &ordered[1..]), Err(OrderError::Gap));
     assert_eq!(
         verify_order([inventory[0], inventory[0]], &ordered),
-        Err(OrderError::RepeatedSource)
+        Err(OrderError::DuplicateSource)
     );
     for (replacement, error) in [
-        (row("train", 1), OrderError::Duplicate),
-        (row("other", 0), OrderError::UnknownSource),
+        (row("train", 1), OrderError::DuplicateOccurrence),
+        (row("other", 0), OrderError::UnknownSplit),
         (row("dev", 1), OrderError::Unframed),
         (row("dev", u64::MAX), OrderError::Unframed),
         (
@@ -116,7 +137,7 @@ fn supplied_order_covers_every_framed_row_even_when_skipped_later() {
                 revision: [7; 32],
                 ..row("dev", 0)
             },
-            OrderError::UnknownSource,
+            OrderError::UnknownSplit,
         ),
     ] {
         let mut changed = ordered.clone();

@@ -7,7 +7,7 @@ Use identity normalization and no rejection filter. Keep malformed rows in
 quarantine and leave an unframeable tail out of the framed count.
 
 * Concatenate `text.0` and `text.1`. Read UTF-8 lines with LF or CRLF.
-  The two files split a code point. The last CR is data.
+  The two files split a code point. The last CR lacks an LF, so quarantine its row.
 * Concatenate `numbers.0` and `numbers.1`. Each row is a finite `f32`
   matrix of shape [2, 2] in little-endian row-major order. The two files
   split a word. Read `short.f32` separately under the same schema.

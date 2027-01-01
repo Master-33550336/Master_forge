@@ -1,0 +1,408 @@
+//! Exercise the worker with the contract authors' byte vectors.
+use mf_data::DataWorker;
+use mf_types::{ObjectType, records::*};
+use mf_worker::{Call, Worker};
+use serde_json::Value;
+use std::{collections::BTreeMap, io};
+
+fn bytes(value: &Value) -> Vec<u8> {
+    let s = value.as_str().unwrap().trim_start_matches("0x");
+    (0..s.len())
+        .step_by(2)
+        .map(|n| u8::from_str_radix(&s[n..n + 2], 16).unwrap())
+        .collect()
+}
+fn id(bytes: &[u8]) -> [u8; 32] {
+    *ObjectType::BLOB.id_of(bytes).as_bytes()
+}
+fn cases() -> impl Iterator<Item = Value> {
+    include_str!("../../../schemas/contracts/vectors/recipe-admission.jsonl")
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+}
+fn job(v: &Value) -> (ManifestSpec, BTreeMap<String, Vec<u8>>) {
+    let i = &v["inputs"];
+    let e = &v["expected"];
+    let mut files = BTreeMap::new();
+    for name in ["framing", "ordered_schema", "normalization"] {
+        files.insert(name.to_owned(), bytes(&i[format!("{name}_hex")]));
+    }
+    let order = if e["supplied_order_hex"].is_string() {
+        bytes(&e["supplied_order_hex"])
+    } else {
+        SuppliedOrder {
+            occurrences: vec![],
+        }
+        .encode(4096, 32)
+        .unwrap()
+    };
+    files.insert("supplied_order".into(), order);
+    let data = if i["source_hex"].is_string() {
+        bytes(&i["source_hex"])
+    } else {
+        vec![]
+    };
+    let source = DataSource {
+        revision: if i["revision"].is_string() {
+            bytes(&i["revision"]).try_into().unwrap()
+        } else {
+            [0; 32]
+        },
+        split: i["split"].as_str().unwrap_or("train").into(),
+        content: id(&data),
+        licence: Some([1; 32]),
+        purposes: Set(vec!["training".into()]),
+        locality: [2; 32],
+    };
+    files.insert("source.0".into(), data);
+    let spec = ManifestSpec {
+        sources: NonEmpty(vec![source]),
+        transforms: i["transform"]
+            .as_str()
+            .map(|t| Transform {
+                version: t.into(),
+                implementation: [3; 32],
+                settings: [4; 32],
+                tokenizer_or_encoder: None,
+            })
+            .into_iter()
+            .collect(),
+        framing: id(&files["framing"]),
+        ordered_schema: id(&files["ordered_schema"]),
+        normalization: id(&files["normalization"]),
+        supplied_order: id(&files["supplied_order"]),
+        tolerance: Fraction {
+            numerator: 0,
+            denominator: 1,
+        },
+    };
+    (spec, files)
+}
+
+fn run(
+    spec: &ManifestSpec,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut worker = DataWorker::new(65536, 32);
+    let input = spec.encode(65536, 32).unwrap();
+    assert!(worker.load(&input)?.is_empty());
+    let result = worker.run_with_inputs(
+        &Call {
+            repeats: Some(1),
+            ..Default::default()
+        },
+        0,
+        &|name, expected| {
+            files
+                .get(name)
+                .filter(|b| id(b) == *expected.as_bytes())
+                .cloned()
+                .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+        },
+    )?;
+    worker.unload();
+    Ok(result.blobs.into_iter().collect())
+}
+
+#[test]
+fn canonical_validation_and_restricted_quarantine_match_every_source() {
+    let mut checked = 0;
+    let mut refused = 0;
+    for v in cases().filter(|v| v["check"] == "source") {
+        let case = &v["case"];
+        let (spec, files) = job(&v);
+        let answer = run(&spec, &files);
+        if v["disposition"] == "Refused" {
+            assert!(answer.unwrap_err().contains("header"), "{case}");
+            refused += 1;
+            continue;
+        }
+        let mut outputs = answer.unwrap_or_else(|why| panic!("{case}: {why}"));
+        let expected = &v["expected"];
+        let report = outputs.remove(ValidationReport::NAME).unwrap();
+        assert_eq!(report, bytes(&expected["report_hex"]), "{case}");
+        let validation = ValidationReport::decode(&report, report.len(), 32).unwrap();
+        assert_eq!(
+            validation.framed,
+            validation.accepted + validation.rejected + validation.quarantined
+        );
+        assert_eq!(validation.input_complete, v["disposition"] == "Complete");
+        if let Some(raw) = expected.get("quarantine_hex") {
+            assert_eq!(
+                outputs.remove(QuarantineShard::NAME).unwrap(),
+                bytes(raw),
+                "{case}"
+            );
+        }
+        assert!(outputs.is_empty(), "{case}");
+        checked += 1;
+    }
+    assert_eq!((checked, refused), (18, 3));
+}
+#[test]
+fn all_disallowed_framing_and_decoded_schema_pairs_refuse_before_source() {
+    let mut checked = 0;
+    for v in cases().filter(|v| v["check"] == "pair" && v["disposition"] == "Refused") {
+        let (spec, mut files) = job(&v);
+        files.remove("source.0");
+        let reason = run(&spec, &files).unwrap_err();
+        assert!(
+            reason.contains("recipe") || reason.contains("layout"),
+            "{}: {reason}",
+            v["case"]
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 22);
+}
+#[test]
+fn frozen_inputs_cannot_be_changed_omitted_or_replaced() {
+    let v = cases().find(|v| v["case"] == "crlf").unwrap();
+    let (spec, files) = job(&v);
+    assert!(run(&spec, &files).is_ok());
+    for name in files.keys() {
+        let mut changed = files.clone();
+        changed.get_mut(name).unwrap().push(0);
+        assert!(run(&spec, &changed).is_err(), "{name}");
+        changed.remove(name);
+        assert!(run(&spec, &changed).is_err(), "{name}");
+    }
+    let mut changed = spec.clone();
+    changed.sources.0[0].split = "dev".into();
+    assert!(run(&changed, &files).unwrap_err().contains("split"));
+    let mut altered = files.clone();
+    let order = SuppliedOrder {
+        occurrences: vec![],
+    }
+    .encode(4096, 32)
+    .unwrap();
+    changed = spec.clone();
+    changed.supplied_order = id(&order);
+    altered.insert("supplied_order".into(), order);
+    assert!(
+        run(&changed, &altered)
+            .unwrap_err()
+            .contains("Incomplete order")
+    );
+}
+
+#[test]
+fn assignment_loop_stages_the_exact_report_and_a_separate_restricted_object() {
+    use mf_types::RequestId;
+    use mf_wire::{
+        Codec, Frame, Message,
+        record::{Assignment, CallKind, Charge, Meter, NamedObject, Outcome},
+    };
+    let case = cases().find(|v| v["case"] == "wine_mixed").unwrap();
+    let (spec, mut files) = job(&case);
+    let design = spec.encode(65536, 32).unwrap();
+    let artifact = id(&design);
+    files.insert(ManifestSpec::NAME.into(), design);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("data-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let inputs = files
+        .iter()
+        .map(|(name, bytes)| {
+            let object = ObjectType::BLOB.id_of(bytes);
+            std::fs::write(dir.join(object.to_hex()), bytes).unwrap();
+            NamedObject {
+                name: Some(name.clone()),
+                object: Some(object.as_bytes().to_vec()),
+                length: Some(bytes.len() as u64),
+            }
+        })
+        .collect();
+    let assignment = Assignment {
+        attempt: Some(41),
+        epoch: Some(3),
+        lease: Some(12),
+        grant: Some(vec![1; 16]),
+        program: Some(vec![2; 32]),
+        inputs,
+        deadline_ms: Some(u64::MAX),
+        limits: vec![Charge {
+            meter: Some(Meter::MemoryBytes as i32),
+            amount: Some(65536),
+        }],
+        ..Default::default()
+    };
+    let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
+    let mut input = vec![];
+    for body in [
+        Message::Assignment(assignment),
+        Message::Call(Call {
+            attempt: Some(41),
+            sequence: Some(1),
+            kind: Some(CallKind::Load as i32),
+            artifact: Some(artifact.to_vec()),
+            ..Default::default()
+        }),
+        Message::Call(Call {
+            attempt: Some(41),
+            sequence: Some(2),
+            kind: Some(CallKind::Run as i32),
+            seed: Some(8),
+            repeats: Some(1),
+            ..Default::default()
+        }),
+    ] {
+        codec
+            .send(
+                &mut input,
+                Frame {
+                    request: RequestId::from_raw(1),
+                    body,
+                },
+            )
+            .unwrap();
+    }
+    let mut output = vec![];
+    mf_worker::serve(
+        &mut input.as_slice(),
+        &mut output,
+        &dir,
+        &mut DataWorker::new(65536, 32),
+    )
+    .unwrap();
+    let mut stream = output.as_slice();
+    let mut chunks = BTreeMap::<String, Vec<u8>>::new();
+    let final_record = loop {
+        match codec.receive(&mut stream).unwrap().unwrap().body {
+            Message::Capture(c) => assert!(c.refusal.is_none(), "{:?}", c.refusal),
+            Message::Chunk(c) => {
+                let blob = chunks.entry(c.name().into()).or_default();
+                assert_eq!(c.offset(), blob.len() as u64);
+                blob.extend_from_slice(c.data());
+            }
+            Message::Final(result) => break result,
+            _ => panic!("unexpected reply"),
+        }
+    };
+    assert_eq!(final_record.outcome(), Outcome::Complete);
+    assert_eq!(final_record.outputs.len(), 2);
+    assert!(stream.is_empty());
+    for (name, key) in [
+        (ValidationReport::NAME, "report_hex"),
+        (QuarantineShard::NAME, "quarantine_hex"),
+    ] {
+        let raw = bytes(&case["expected"][key]);
+        let object = ObjectType::BLOB.id_of(&raw);
+        let entry = final_record
+            .outputs
+            .iter()
+            .find(|v| v.name() == name)
+            .unwrap();
+        assert_eq!(entry.object(), object.as_bytes());
+        assert_eq!(entry.length(), raw.len() as u64);
+        assert_eq!(chunks[name], raw);
+        assert_eq!(std::fs::read(dir.join(object.to_hex())).unwrap(), raw);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unsupported_or_incomplete_declarations_never_run() {
+    let v = cases().find(|v| v["case"] == "crlf").unwrap();
+    let (spec, files) = job(&v);
+    let mut worker = DataWorker::new(65536, 32);
+    let call = Call::default();
+    let never = |_: &str, _| panic!("unloaded job read an input");
+    assert!(worker.run_with_inputs(&call, 0, &never).is_err());
+    assert!(worker.run(&call, 0).is_err());
+    assert!(worker.load(b"not a manifest specification").is_err());
+    let design = spec.encode(65536, 32).unwrap();
+    worker.load(&design).unwrap();
+    assert!(worker.load(&design).is_err());
+    worker.unload();
+    assert!(worker.run_with_inputs(&call, 0, &never).is_err());
+    let mut bad = spec.clone();
+    bad.sources.0[0].licence = None;
+    assert!(run(&bad, &files).unwrap_err().contains("licence"));
+    bad = spec.clone();
+    bad.sources.0[0].purposes.0[0] = "unknown".into();
+    assert!(run(&bad, &files).unwrap_err().contains("purpose"));
+    bad = spec.clone();
+    bad.transforms.push(Transform {
+        version: "".into(),
+        implementation: [0; 32],
+        settings: [1; 32],
+        tokenizer_or_encoder: None,
+    });
+    assert!(run(&bad, &files).unwrap_err().contains("version"));
+    bad.transforms[0].version = "prepared outside".into();
+    assert_eq!(run(&bad, &files), run(&spec, &files));
+    for name in [
+        "normalization",
+        "framing",
+        "ordered_schema",
+        "supplied_order",
+    ] {
+        let mut changed = spec.clone();
+        let mut blobs = files.clone();
+        let blob = blobs.get_mut(name).unwrap();
+        blob.push(0);
+        let field = match name {
+            "normalization" => &mut changed.normalization,
+            "framing" => &mut changed.framing,
+            "ordered_schema" => &mut changed.ordered_schema,
+            _ => &mut changed.supplied_order,
+        };
+        *field = id(blob);
+        assert!(run(&changed, &blobs).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn measured_coverage_uses_each_sources_own_ordinals() {
+    let v = cases().find(|v| v["case"] == "crlf").unwrap();
+    let (mut spec, mut files) = job(&v);
+    let source = spec.sources.0[0].clone();
+    let text = b"\nmissing\r".to_vec();
+    spec.sources.0.push(DataSource {
+        split: "dev".into(),
+        content: id(&text),
+        ..source.clone()
+    });
+    files.insert("source.1".into(), text);
+    let mut order = SuppliedOrder::decode(&files["supplied_order"], 65536, 32).unwrap();
+    for ordinal in 0..2 {
+        order.occurrences.insert(
+            0,
+            Occurrence {
+                revision: source.revision,
+                split: "dev".into(),
+                ordinal,
+            },
+        );
+    }
+    let raw = order.encode(65536, 32).unwrap();
+    spec.supplied_order = id(&raw);
+    files.insert("supplied_order".into(), raw);
+    let outputs = run(&spec, &files).unwrap();
+    let report = ValidationReport::decode(&outputs[ValidationReport::NAME], 65536, 32).unwrap();
+    assert_eq!(
+        (report.framed, report.accepted, report.quarantined),
+        (3, 2, 1)
+    );
+    let quarantine = QuarantineShard::decode(&outputs[QuarantineShard::NAME], 65536, 32).unwrap();
+    assert_eq!(quarantine.rows[0].occurrence, order.occurrences[0]);
+    assert_eq!(quarantine.rows[0].raw_start, 1);
+    assert_eq!(quarantine.rows[0].raw_end, 9);
+    spec.sources.0[1].split = source.split;
+    assert!(run(&spec, &files).unwrap_err().contains("Repeated source"));
+}
+
+#[test]
+fn a_repeated_split_cannot_expand_a_small_bad_source_past_the_output_limit() {
+    let v = cases().find(|v| v["case"] == "crlf").unwrap();
+    let (mut spec, mut files) = job(&v);
+    let source = b"\r\r\n".repeat(100);
+    spec.sources.0[0].content = id(&source);
+    spec.sources.0[0].split = "s".repeat(2048);
+    files.insert("source.0".into(), source);
+    // A dishonest supplied order is small. Abort before copying the split
+    // for every row, even before the final order reconciliation.
+    let error = run(&spec, &files).unwrap_err();
+    assert!(error.contains("limit"), "{error}");
+}

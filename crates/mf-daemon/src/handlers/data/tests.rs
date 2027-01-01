@@ -6,9 +6,10 @@ use mf_types::records::{DataSource, Set};
 fn source() -> DataSource {
     DataSource {
         revision: [1; 32],
+        split: "train".into(),
         content: [2; 32],
         licence: Some([3; 32]),
-        purposes: Set(vec!["fixture".into()]),
+        purposes: Set(vec!["training".into()]),
         locality: [4; 32],
     }
 }
@@ -18,7 +19,8 @@ fn registration_is_not_approval_for_use() {
     let mut current = source();
     let mut registered = register_source(current.clone(), &current).unwrap();
     let permission = Access {
-        purpose: "fixture",
+        purpose_id: 1,
+        purpose: "training",
         locality: [4; 32],
     };
     assert_eq!(registered.check(&current, &permission), Ok(()));
@@ -46,11 +48,25 @@ fn registration_is_not_approval_for_use() {
 fn purpose_and_placement_are_exact_and_current() {
     let current = source();
     let registered = register_source(current.clone(), &current).unwrap();
-    for purpose in ["other", "Fixture", "fixture ", ""] {
+    for purpose_id in [0, 2, u64::MAX] {
         assert_eq!(
             registered.check(
                 &current,
                 &Access {
+                    purpose_id,
+                    purpose: "training",
+                    locality: current.locality
+                }
+            ),
+            Err(SourceError::Purpose)
+        );
+    }
+    for purpose in ["other", "Training", "training ", ""] {
+        assert_eq!(
+            registered.check(
+                &current,
+                &Access {
+                    purpose_id: 1,
                     purpose,
                     locality: [4; 32]
                 }
@@ -62,7 +78,8 @@ fn purpose_and_placement_are_exact_and_current() {
         registered.check(
             &current,
             &Access {
-                purpose: "fixture",
+                purpose_id: 1,
+                purpose: "training",
                 locality: [5; 32]
             }
         ),
@@ -75,10 +92,15 @@ fn every_frozen_field_is_bound_again_at_use() {
     let original = source();
     let registered = register_source(original.clone(), &original).unwrap();
     let permission = Access {
-        purpose: "fixture",
+        purpose_id: 1,
+        purpose: "training",
         locality: [4; 32],
     };
     for changed in [
+        DataSource {
+            split: "dev".into(),
+            ..source()
+        },
         DataSource {
             revision: [11; 32],
             ..source()
@@ -92,7 +114,7 @@ fn every_frozen_field_is_bound_again_at_use() {
             ..source()
         },
         DataSource {
-            purposes: Set(vec!["fixture".into(), "training".into()]),
+            purposes: Set(vec!["training".into(), "evaluation".into()]),
             ..source()
         },
         DataSource {
@@ -130,12 +152,12 @@ mod publication {
             reasons: Set(vec![
                 ReasonCount {
                     disposition: Disposition::Rejected,
-                    reason: "filter".into(),
+                    reason: "shape".into(),
                     count: 2,
                 },
                 ReasonCount {
                     disposition: Disposition::Quarantined,
-                    reason: "syntax".into(),
+                    reason: "invalid_layout".into(),
                     count: 1,
                 },
             ]),
@@ -208,6 +230,21 @@ mod publication {
         assert_eq!(check_publishable(&v, 1), Err(PublicationError::Tolerance));
     }
 
+    fn evidence(m: &DataManifest) -> Vec<u8> {
+        let v = &m.validation;
+        mf_types::records::ValidationReport {
+            ordered_schema: m.ordered_schema,
+            framed: v.framed,
+            accepted: v.accepted,
+            rejected: v.rejected,
+            quarantined: v.quarantined,
+            reasons: v.reasons.clone(),
+            input_complete: v.completeness == Completeness::Complete,
+        }
+        .encode(4096, 32)
+        .unwrap()
+    }
+
     fn example() -> (ManifestSpec, DataManifest) {
         let spec = ManifestSpec {
             sources: NonEmpty(vec![super::source()]),
@@ -223,7 +260,7 @@ mod publication {
             supplied_order: [27; 32],
             tolerance: report().tolerance,
         };
-        let manifest = DataManifest {
+        let mut manifest = DataManifest {
             sources: spec.sources.clone(),
             transforms: spec.transforms.clone(),
             shards: vec![],
@@ -241,6 +278,9 @@ mod publication {
             normalization: spec.normalization,
             supplied_order: spec.supplied_order,
         };
+        manifest.validation.report = *mf_types::ObjectType::BLOB
+            .id_of(&evidence(&manifest))
+            .as_bytes();
         (spec, manifest)
     }
 
@@ -302,18 +342,19 @@ mod publication {
         use super::super::read_candidate;
         let (spec, manifest) = example();
         let bytes = manifest.encode(4096, 32).unwrap();
-        let read = |data: &[u8]| read_candidate(&spec, data, |_| Ok(1), bytes.len(), 32);
+        let read =
+            |data: &[u8]| read_candidate(&spec, data, |m| Ok((1, evidence(m))), bytes.len(), 32);
         assert_eq!(read(&bytes), Ok(manifest.clone()));
         assert_eq!(
             read(&bytes[..bytes.len() - 1]),
             Err(PublicationError::Malformed)
         );
         assert_eq!(
-            read_candidate(&spec, &bytes, |_| Ok(1), bytes.len() - 1, 32),
+            read_candidate(&spec, &bytes, |m| Ok((1, evidence(m))), bytes.len() - 1, 32),
             Err(PublicationError::Malformed)
         );
         assert_eq!(
-            read_candidate(&spec, &bytes, |_| Ok(1), bytes.len(), 1),
+            read_candidate(&spec, &bytes, |m| Ok((1, evidence(m))), bytes.len(), 1),
             Err(PublicationError::Malformed)
         );
 
@@ -340,6 +381,38 @@ mod publication {
             let mut changed = manifest.clone();
             mutate(&mut changed.validation);
             assert!(changed.encode(4096, 32).is_err());
+        }
+    }
+
+    #[test]
+    fn validation_evidence_is_bound_to_the_same_schema_and_counts() {
+        use super::super::read_candidate;
+        let (spec, mut m) = example();
+        let bytes = evidence(&m);
+        let mut wrong = m.clone();
+        wrong.ordered_schema[0] ^= 1;
+        let mut counts = m.clone();
+        counts.validation.accepted += 1;
+        counts.validation.framed += 1;
+        let mut incomplete = m.clone();
+        incomplete.validation.completeness = Completeness::Incomplete;
+        let mut reason = m.clone();
+        reason.validation.reasons.0[0].reason = "dtype".into();
+        for other in [wrong, counts, incomplete, reason] {
+            let report = evidence(&other);
+            for id in [&bytes, &report] {
+                m.validation.report = *mf_types::ObjectType::BLOB.id_of(id).as_bytes();
+                assert_eq!(
+                    read_candidate(
+                        &spec,
+                        &m.encode(4096, 32).unwrap(),
+                        |_| Ok((1, report.clone())),
+                        4096,
+                        32
+                    ),
+                    Err(PublicationError::Evidence)
+                );
+            }
         }
     }
 
@@ -381,7 +454,8 @@ mod publication {
                 Ok((
                     current,
                     Access {
-                        purpose: "fixture",
+                        purpose_id: 1,
+                        purpose: "training",
                         locality: [4; 32],
                     },
                 ))
@@ -390,10 +464,12 @@ mod publication {
                 self.step("prepare")?;
                 Ok(self.candidate.clone())
             }
-            fn verify_evidence(&mut self, manifest: &DataManifest) -> broker::Result<u64> {
+            fn verify_evidence(
+                &mut self,
+                manifest: &DataManifest,
+            ) -> broker::Result<(u64, Vec<u8>)> {
                 self.step("evidence")?;
-                assert_eq!(manifest.validation.report, [9; 32]);
-                Ok(1)
+                Ok((1, evidence(manifest)))
             }
             fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId> {
                 self.step("publish")?;
@@ -487,5 +563,28 @@ mod publication {
             );
             assert_eq!(calls.seen, ["start"]);
         }
+    }
+}
+
+#[test]
+fn unknown_declared_purposes_cannot_grant_access() {
+    for purposes in [
+        vec!["other".into()],
+        vec!["training".into(), "other".into()],
+    ] {
+        let current = DataSource {
+            purposes: Set(purposes),
+            ..source()
+        };
+        let registered = register_source(current.clone(), &current).unwrap();
+        let access = Access {
+            purpose_id: 1,
+            purpose: &current.purposes.0[0],
+            locality: current.locality,
+        };
+        assert_eq!(
+            registered.check(&current, &access),
+            Err(SourceError::Purpose)
+        );
     }
 }

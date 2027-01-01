@@ -17,6 +17,9 @@ fn text_counts_and_quarantine_follow_original_spans() {
             if row.ordinal == 4 {
                 assert_eq!(row.normalized, Err(Error::MalformedText));
                 assert_eq!(row.raw, b"\xff\n");
+            } else if row.ordinal == 5 {
+                assert_eq!(row.normalized, Err(Error::LoneCr));
+                assert_eq!(row.disposition, Row::Quarantined("lone_cr"));
             } else {
                 assert!(row.normalized.is_ok());
             }
@@ -26,8 +29,8 @@ fn text_counts_and_quarantine_follow_original_spans() {
     .unwrap();
     assert_eq!(report.completeness, Completeness::Complete);
     assert_eq!(report.totals.framed, 6);
-    assert_eq!(report.totals.accepted, 5);
-    assert_eq!(report.totals.quarantined, 1);
+    assert_eq!(report.totals.accepted, 4);
+    assert_eq!(report.totals.quarantined, 2);
     assert_eq!(report.totals.rejected, 0);
     assert_eq!(report.totals.reasons.0[0].count, 1);
     assert_eq!(
@@ -46,13 +49,20 @@ fn text_counts_and_quarantine_follow_original_spans() {
 #[test]
 fn wine_header_is_checked_before_row_zero_and_never_counted() {
     let decoder = Decoder::Wine {
-        names: &["a", "b"],
+        names: &["\"a\"", "\"b\""],
         expected: NumericSchema {
             dtype: Number::F64,
             shape: &[2],
         },
     };
-    for bad in [b"".as_slice(), b"1;2\n", b"\"b\";\"a\"\n1;2", b"\xff\n"] {
+    for bad in [
+        b"".as_slice(),
+        b"1;2\n",
+        b"a;b\n1;2",
+        b"\"a\";b\n1;2",
+        b"\"b\";\"a\"\n1;2",
+        b"\xff\n",
+    ] {
         assert!(matches!(
             scan(bad, decoder, 256, |_| panic!("bad header")),
             Err(Error::Header)
@@ -210,4 +220,34 @@ fn malformed_layout_precedes_schema_rejection_and_all_rows_reconcile() {
     );
     assert_eq!(t.framed, t.accepted + t.rejected + t.quarantined);
     assert_eq!(t.reasons.0.len(), 3);
+}
+
+#[test]
+fn lone_cr_is_quarantined_but_crlf_remains_a_delimiter() {
+    let mut seen = vec![];
+    let result = scan(
+        BufReader::with_capacity(1, b"a\rb\nok\r\nlast\r".as_slice()),
+        Decoder::Utf8,
+        16,
+        |row| {
+            seen.push((row.span, row.disposition));
+            if row.ordinal == 1 {
+                assert_eq!(row.normalized, Ok(b"ok".as_slice()));
+            } else {
+                assert!(row.normalized.is_err());
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        seen.as_slice(),
+        [
+            (_, Row::Quarantined(_)),
+            (_, Row::Accepted),
+            (_, Row::Quarantined(_))
+        ]
+    ));
+    assert_eq!(result.totals.quarantined, 2);
+    assert_eq!(result.totals.accepted, 1);
 }

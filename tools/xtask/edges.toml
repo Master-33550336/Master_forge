@@ -97,11 +97,18 @@ members = ["mf-evaluator"]
 allowed = ["mf-types", "mf-wire", "mf-check", "mf-air"]
 external = []
 
+[row.mf-data]
+text = "mf-types, mf-wire and only required safe mf-air or mf-check, plus private worker shims. No privileged library or controller dependency"
+members = ["mf-data"]
+allowed = ["mf-types", "mf-wire", "mf-worker"]
+external = ["blake3"]
+tests = ["serde_json"]
+
 [row.workers]
 text = "mf-types, mf-wire and only required safe mf-air or mf-check, plus private worker shims. No privileged library or controller dependency"
 members = [
     "mf-worker", "mf-eve",
-    "mf-import", "mf-data", "mf-solver", "mf-proof", "mf-proof-judge", "mf-phone-diagnostic",
+    "mf-import", "mf-solver", "mf-proof", "mf-proof-judge", "mf-phone-diagnostic",
 ]
 allowed = ["mf-types", "mf-wire", "mf-worker"]
 external = []

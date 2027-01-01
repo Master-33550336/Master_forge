@@ -352,9 +352,11 @@ dependencies = [
 name = "mf-data"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "mf-types",
  "mf-wire",
  "mf-worker",
+ "serde_json",
 ]
 
 [[package]]

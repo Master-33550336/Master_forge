@@ -10,6 +10,7 @@ pub enum Error {
     Read,
     Incomplete,
     MalformedText,
+    LoneCr,
     Width,
     NonFinite,
     Schema,
@@ -27,6 +28,7 @@ impl fmt::Display for Error {
             Self::Limit => "Record exceeds the byte or position limit. Check the size and quota.",
             Self::Read => "Source read failed. Reopen the verified source before retrying.",
             Self::Incomplete => "Source ends inside a record. Supply the complete input.",
+            Self::LoneCr => "Unpaired carriage return. Use LF or CRLF line endings.",
             Self::MalformedText => "Invalid UTF-8. Quarantine the raw row.",
             Self::Width => "Invalid record width. Check the shape, type and byte count.",
             Self::NonFinite => "Non-finite value in a finite column. Quarantine the raw row.",
@@ -70,6 +72,9 @@ impl<'a> Frame<'a> {
     /// Malformed text is a framed row. Its original bytes remain available
     /// for quarantine, and the next row keeps its own ordinal.
     pub fn text(&self) -> Result<&'a [u8], Error> {
+        if self.payload.contains(&b'\r') {
+            return Err(Error::LoneCr);
+        }
         std::str::from_utf8(self.payload).map_err(|_| Error::MalformedText)?;
         Ok(self.payload)
     }
@@ -455,13 +460,11 @@ pub struct WineCsv {
 
 impl WineCsv {
     pub fn from_header(header: &[u8], schema: &[&str]) -> Result<Self, Error> {
-        let header = std::str::from_utf8(header).map_err(|_| Error::MalformedText)?;
-        let names = header.split(';').map(|name| {
-            name.strip_prefix('"')
-                .and_then(|tail| tail.strip_suffix('"'))
-                .unwrap_or(name)
-        });
-        if schema.is_empty() || !names.eq(schema.iter().copied()) {
+        let names = header.split(|&b| b == b';');
+        if schema.is_empty()
+            || header.contains(&b'\r')
+            || !names.eq(schema.iter().map(|s| s.as_bytes()))
+        {
             return Err(Error::Schema);
         }
         Ok(Self {
@@ -514,8 +517,7 @@ impl NumericSchema<'_> {
     }
 }
 
-/// JOIN: O4 Framing, OrderedSchema and Normalization. The worker resolves
-/// the frozen inputs to a decoder before reading the source.
+/// Resolve the frozen recipe before reading the source.
 #[derive(Clone, Copy)]
 pub enum Decoder<'a> {
     Utf8,
@@ -610,7 +612,6 @@ pub fn scan(
                 encoded.as_deref().map_err(|e| *e)
             }
         };
-        // JOIN: O4 ValidationReport reason list.
         let row = match normalized {
             Ok(_) => Row::Accepted,
             Err(Error::Schema) => Row::Rejected("schema_reference"),
@@ -619,6 +620,7 @@ pub fn scan(
             Err(Error::FieldCount) if matches!(decoder, Decoder::Structured(_)) => {
                 Row::Rejected("field_count")
             }
+            Err(Error::LoneCr) => Row::Quarantined("lone_cr"),
             Err(Error::MalformedText) => Row::Quarantined("invalid_utf8"),
             Err(Error::FieldCount) => Row::Quarantined("field_count"),
             Err(Error::Layout) => Row::Quarantined("invalid_layout"),

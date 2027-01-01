@@ -86,14 +86,15 @@ fn malformed_structured_bytes_never_make_a_key() {
 #[test]
 fn wine_checks_the_header_and_rounds_each_word_to_even() {
     let header = br#""left";"right""#;
-    let schema = ["left", "right"];
+    let schema = ["\"left\"", "\"right\""];
     let csv = WineCsv::from_header(header, &schema).unwrap();
     assert!(matches!(
-        WineCsv::from_header(header, &["right", "left"]),
+        WineCsv::from_header(header, &["\"right\"", "\"left\""]),
         Err(Error::Schema)
     ));
     for wrong in [
         b"".as_slice(),
+        b"left;right",
         b"left",
         b"left,right",
         b"left;wrong",
@@ -120,9 +121,10 @@ fn wine_checks_the_header_and_rounds_each_word_to_even() {
 
 #[test]
 fn invalid_csv_rows_have_no_numeric_payload() {
-    let csv = WineCsv::from_header(br#""a";"b""#, &["a", "b"]).unwrap();
+    let csv = WineCsv::from_header(br#""a";"b""#, &["\"a\"", "\"b\""]).unwrap();
     for bytes in [
         b"1".as_slice(),
+        br#""1";2"#,
         b"1;2;3",
         b";2",
         b"1;",

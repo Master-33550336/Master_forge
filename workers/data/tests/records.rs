@@ -18,7 +18,7 @@ fn lines_keep_raw_ranges_across_every_split() {
         (9, 10, Ok(b"")),
         (10, 15, Ok("λZ".as_bytes())),
         (15, 17, Err(Error::MalformedText)),
-        (17, 21, Ok(b"end\r")),
+        (17, 21, Err(Error::LoneCr)),
     ];
     for split in 0..=source.len() {
         let input = source[..split].chain(&source[split..]);
@@ -44,7 +44,10 @@ fn no_extra_line_or_delimiter_loss() {
         assert!(reader.next_frame().unwrap().is_none());
     }
     let mut reader = Frames::new(b"\r\r\n".as_slice(), Framing::Lines, 3);
-    assert_eq!(reader.next_frame().unwrap().unwrap().text().unwrap(), b"\r");
+    assert_eq!(
+        reader.next_frame().unwrap().unwrap().text(),
+        Err(Error::LoneCr)
+    );
 }
 
 #[test]
