@@ -33,7 +33,7 @@ impl Broker {
     /// Run one access. Its effect, its row in the access log and its answer enter
     /// the catalog in one transaction, after the reservation. A refused access
     /// has no effect and keeps its row.
-    fn access<T, E>(
+    pub(super) fn access<T, E>(
         &self,
         c: Call,
         op: Operation,
