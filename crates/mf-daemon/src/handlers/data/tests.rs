@@ -113,3 +113,233 @@ fn every_frozen_field_is_bound_again_at_use() {
         assert_eq!(registered.descriptor(), &original);
     }
 }
+
+mod publication {
+    use super::super::{ManifestSpec, PublicationError, check_publishable, check_spec};
+    use mf_types::records::{
+        Completeness, DataManifest, Dedup, Disposition, Fraction, NonEmpty, Quarantine,
+        ReasonCount, Set, Transform, Validation,
+    };
+
+    fn report() -> Validation {
+        Validation {
+            framed: 6,
+            accepted: 3,
+            rejected: 2,
+            quarantined: 1,
+            reasons: Set(vec![
+                ReasonCount {
+                    disposition: Disposition::Rejected,
+                    reason: "filter".into(),
+                    count: 2,
+                },
+                ReasonCount {
+                    disposition: Disposition::Quarantined,
+                    reason: "syntax".into(),
+                    count: 1,
+                },
+            ]),
+            quarantine: Some(Quarantine { shard: [7; 32] }),
+            completeness: Completeness::Complete,
+            tolerance: Fraction {
+                numerator: 1,
+                denominator: 6,
+            },
+            report: [9; 32],
+        }
+    }
+
+    #[test]
+    fn exact_tolerance_counts_only_quarantined_rows() {
+        let mut v = report();
+        assert_eq!(check_publishable(&v, 3), Ok(()));
+        v.tolerance.denominator = 7;
+        assert_eq!(check_publishable(&v, 3), Err(PublicationError::Tolerance));
+        v.tolerance = Fraction {
+            numerator: 0,
+            denominator: 1,
+        };
+        assert_eq!(check_publishable(&v, 3), Err(PublicationError::Tolerance));
+        v.framed = u64::MAX;
+        v.accepted = u64::MAX - 3;
+        v.tolerance = Fraction {
+            numerator: 1,
+            denominator: u64::MAX,
+        };
+        assert_eq!(check_publishable(&v, 3), Ok(()));
+        v.framed -= 1;
+        v.accepted -= 1;
+        assert_eq!(check_publishable(&v, 3), Err(PublicationError::Tolerance));
+    }
+
+    #[test]
+    fn completed_input_and_eligible_accepted_records_are_required() {
+        let mut v = report();
+        v.completeness = Completeness::Incomplete;
+        assert_eq!(check_publishable(&v, 3), Err(PublicationError::Incomplete));
+        let mut v = report();
+        assert_eq!(check_publishable(&v, 0), Err(PublicationError::Eligibility));
+        assert_eq!(check_publishable(&v, 4), Err(PublicationError::Eligibility));
+        v.accepted = 0;
+        v.framed = 3;
+        v.tolerance.denominator = 1;
+        assert_eq!(check_publishable(&v, 0), Err(PublicationError::Eligibility));
+        v.framed = 0;
+        v.rejected = 0;
+        v.quarantined = 0;
+        v.quarantine = None;
+        v.reasons.0.clear();
+        assert_eq!(check_publishable(&v, 0), Err(PublicationError::Eligibility));
+    }
+
+    #[test]
+    fn cross_products_may_exceed_a_machine_word() {
+        let mut v = report();
+        v.framed = u64::MAX;
+        v.accepted = u64::MAX - 4;
+        v.quarantined = 2;
+        v.reasons.0[1].count = 2;
+        v.tolerance = Fraction {
+            numerator: 2,
+            denominator: u64::MAX,
+        };
+        assert_eq!(check_publishable(&v, 1), Ok(()));
+        v.tolerance.numerator = 1;
+        assert_eq!(check_publishable(&v, 1), Err(PublicationError::Tolerance));
+    }
+
+    fn example() -> (ManifestSpec, DataManifest) {
+        let spec = ManifestSpec {
+            sources: NonEmpty(vec![super::source()]),
+            transforms: vec![Transform {
+                implementation: [21; 32],
+                version: "1".into(),
+                settings: [22; 32],
+                tokenizer_or_encoder: Some([23; 32]),
+            }],
+            framing: [24; 32],
+            ordered_schema: [25; 32],
+            normalization: [26; 32],
+            supplied_order: [27; 32],
+            tolerance: report().tolerance,
+        };
+        let manifest = DataManifest {
+            sources: spec.sources.clone(),
+            transforms: spec.transforms.clone(),
+            shards: vec![],
+            licence_set: Set(vec![[3; 32]]),
+            dedup: Dedup {
+                parameters: [31; 32],
+                normalized_keys: [32; 32],
+                statistics: [33; 32],
+            },
+            validation: report(),
+            bytes_per_unit: None,
+            scored_bytes: None,
+            framing: spec.framing,
+            ordered_schema: spec.ordered_schema,
+            normalization: spec.normalization,
+            supplied_order: spec.supplied_order,
+        };
+        (spec, manifest)
+    }
+
+    #[test]
+    fn approval_binds_every_input_including_the_exact_fraction() {
+        let (spec, manifest) = example();
+        assert_eq!(check_spec(&spec, &manifest), Ok(()));
+        let mutations: &[fn(&mut DataManifest)] = &[
+            |m| m.sources.0[0].content[0] ^= 1,
+            |m| m.sources.0[0].licence = None,
+            |m| m.transforms[0].implementation[0] ^= 1,
+            |m| m.transforms[0].version.push('0'),
+            |m| m.transforms[0].settings[0] ^= 1,
+            |m| m.transforms[0].tokenizer_or_encoder = None,
+            |m| m.framing[0] ^= 1,
+            |m| m.ordered_schema[0] ^= 1,
+            |m| m.normalization[0] ^= 1,
+            |m| m.supplied_order[0] ^= 1,
+            |m| {
+                m.validation.tolerance = Fraction {
+                    numerator: 2,
+                    denominator: 12,
+                }
+            },
+        ];
+        for mutate in mutations {
+            let mut changed = manifest.clone();
+            mutate(&mut changed);
+            assert_eq!(check_spec(&spec, &changed), Err(PublicationError::Spec));
+        }
+    }
+
+    #[test]
+    fn every_source_contributes_its_licence() {
+        let (mut spec, mut manifest) = example();
+        let mut additional = super::source();
+        additional.revision = [21; 32];
+        additional.licence = Some([8; 32]);
+        spec.sources.0.push(additional);
+        manifest.sources = spec.sources.clone();
+        assert_eq!(check_spec(&spec, &manifest), Err(PublicationError::Licence));
+        manifest.licence_set.0.push([8; 32]);
+        assert_eq!(check_spec(&spec, &manifest), Ok(()));
+        spec.sources.0[0].licence = None;
+        manifest.sources = spec.sources.clone();
+        assert_eq!(check_spec(&spec, &manifest), Err(PublicationError::Licence));
+    }
+
+    #[test]
+    fn unversioned_transform_cannot_be_replayed() {
+        let (mut spec, mut manifest) = example();
+        spec.transforms[0].version.clear();
+        manifest.transforms = spec.transforms.clone();
+        assert_eq!(check_spec(&spec, &manifest), Err(PublicationError::Version));
+    }
+
+    #[test]
+    fn canonical_decoder_guards_the_candidate_before_policy_checks() {
+        use super::super::read_candidate;
+        let (spec, manifest) = example();
+        let bytes = manifest.encode(4096, 32).unwrap();
+        let read = |data: &[u8]| read_candidate(&spec, data, 1, bytes.len(), 32);
+        assert_eq!(read(&bytes), Ok(manifest.clone()));
+        assert_eq!(
+            read(&bytes[..bytes.len() - 1]),
+            Err(PublicationError::Malformed)
+        );
+        assert_eq!(
+            read_candidate(&spec, &bytes, 1, bytes.len() - 1, 32),
+            Err(PublicationError::Malformed)
+        );
+        assert_eq!(
+            read_candidate(&spec, &bytes, 1, bytes.len(), 1),
+            Err(PublicationError::Malformed)
+        );
+
+        let mut changed = manifest.clone();
+        changed.validation.completeness = Completeness::Incomplete;
+        assert_eq!(
+            read(&changed.encode(4096, 32).unwrap()),
+            Err(PublicationError::Incomplete)
+        );
+        let mut changed = manifest.clone();
+        changed.transforms[0].settings[0] ^= 1;
+        assert_eq!(
+            read(&changed.encode(4096, 32).unwrap()),
+            Err(PublicationError::Spec)
+        );
+        for mutate in [
+            (|v: &mut Validation| v.framed -= 1) as fn(&mut Validation),
+            |v| v.accepted = u64::MAX,
+            |v| v.quarantine = None,
+            |v| v.reasons.0[0].count -= 1,
+            |v| v.tolerance.denominator = 0,
+            |v| v.tolerance.numerator = 7,
+        ] {
+            let mut changed = manifest.clone();
+            mutate(&mut changed.validation);
+            assert!(changed.encode(4096, 32).is_err());
+        }
+    }
+}

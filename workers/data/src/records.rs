@@ -13,6 +13,8 @@ pub enum Error {
     NonFinite,
     Schema,
     FieldCount,
+    Layout,
+    Decimal,
 }
 
 impl fmt::Display for Error {
@@ -25,6 +27,10 @@ impl fmt::Display for Error {
             Self::Width => "Invalid record width. Check the shape, type and byte count.",
             Self::NonFinite => "Non-finite value in a finite column. Quarantine the raw row.",
             Self::Schema => "Schema reference changed. Use the frozen ordered schema.",
+            Self::Layout => {
+                "Invalid structured record. Check tuple lengths and missing field tags."
+            }
+            Self::Decimal => "Invalid decimal field. Quarantine the raw row.",
             Self::FieldCount => {
                 "Wrong field count. Supply one entry per field, including missing fields."
             }
@@ -42,6 +48,7 @@ pub fn duplicate_key(normalized: &[u8]) -> [u8; 32] {
 pub enum Framing {
     Lines,
     Fixed(usize),
+    Fields,
 }
 
 #[derive(Debug)]
@@ -85,6 +92,32 @@ impl<R: BufRead> Frames<R> {
         }
     }
 
+    /// Read only bytes actually present. A length word cannot force an
+    /// allocation for the entire declared field.
+    fn append(&mut self, mut need: usize) -> Result<(), Error> {
+        if need > self.limit - self.raw.len() {
+            return Err(Error::Limit);
+        }
+        while need > 0 {
+            let buf = self.input.fill_buf().map_err(|_| Error::Read)?;
+            if buf.is_empty() {
+                return Err(Error::Incomplete);
+            }
+            let n = need.min(buf.len());
+            self.raw.try_reserve(n).map_err(|_| Error::Limit)?;
+            self.raw.extend_from_slice(&buf[..n]);
+            self.input.consume(n);
+            need -= n;
+        }
+        Ok(())
+    }
+
+    fn word(&mut self) -> Result<usize, Error> {
+        let start = self.raw.len();
+        self.append(8)?;
+        count(&mut &self.raw[start..])
+    }
+
     fn fill(&mut self) -> Result<(), Error> {
         if let Framing::Fixed(width) = self.framing {
             if width == 0 {
@@ -95,6 +128,20 @@ impl<R: BufRead> Frames<R> {
             }
         }
         self.raw.clear();
+        if matches!(self.framing, Framing::Fields) {
+            if self.input.fill_buf().map_err(|_| Error::Read)?.is_empty() {
+                return Ok(());
+            }
+            let fields = self.word()?;
+            if fields > (self.limit - self.raw.len()) / 8 {
+                return Err(Error::Limit);
+            }
+            for _ in 0..fields {
+                let length = self.word()?;
+                self.append(length)?;
+            }
+            return Ok(());
+        }
         loop {
             let buf = self.input.fill_buf().map_err(|_| Error::Read)?;
             if buf.is_empty() {
@@ -113,6 +160,7 @@ impl<R: BufRead> Frames<R> {
                         None => (buf.len(), false),
                     }
                 }
+                Framing::Fields => unreachable!("tuples handled above"),
                 Framing::Fixed(width) => {
                     let need = width - self.raw.len();
                     (need.min(buf.len()), need <= buf.len())
@@ -155,7 +203,7 @@ impl<R: BufRead> Frames<R> {
                 .strip_suffix(b"\r\n")
                 .or_else(|| raw.strip_suffix(b"\n"))
                 .unwrap_or(raw),
-            Framing::Fixed(_) => raw,
+            Framing::Fixed(_) | Framing::Fields => raw,
         };
         Ok(Some(Frame {
             ordinal,
@@ -326,5 +374,104 @@ impl FieldSchema {
             Ok(())
         })?;
         Ok(out.bytes)
+    }
+}
+
+fn count(bytes: &mut &[u8]) -> Result<usize, Error> {
+    let (head, tail) = bytes.split_first_chunk::<8>().ok_or(Error::Layout)?;
+    *bytes = tail;
+    usize::try_from(u64::from_le_bytes(*head)).map_err(|_| Error::Limit)
+}
+
+fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let len = count(bytes)?;
+    bytes.split_off(..len).ok_or(Error::Layout)
+}
+
+impl FieldSchema {
+    /// The normalized representation is already in the source. Check all
+    /// nested bounds and tags before using that exact slice as a record.
+    pub fn validate(&self, mut bytes: &[u8]) -> Result<(), Error> {
+        if count(&mut bytes)? != 3 || field(&mut bytes)? != b"fields/1" {
+            return Err(Error::Layout);
+        }
+        if field(&mut bytes)? != self.id.as_bytes() {
+            return Err(Error::Schema);
+        }
+        let mut fields = field(&mut bytes)?;
+        if !bytes.is_empty() {
+            return Err(Error::Layout);
+        }
+        if count(&mut fields)? != self.count {
+            return Err(Error::FieldCount);
+        }
+        for _ in 0..self.count {
+            let (tag, mut payload) = field(&mut fields)?
+                .split_first_chunk::<4>()
+                .ok_or(Error::Layout)?;
+            match (u32::from_le_bytes(*tag), count(&mut payload)?) {
+                (0, 0) => {}
+                (1, 1) => {
+                    field(&mut payload)?;
+                }
+                _ => return Err(Error::Layout),
+            }
+            if !payload.is_empty() {
+                return Err(Error::Layout);
+            }
+        }
+        if !fields.is_empty() {
+            return Err(Error::Layout);
+        }
+        Ok(())
+    }
+}
+
+/// Registered semicolon-separated numeric input. The checked header is
+/// consumed once, before any data row is converted.
+#[derive(Debug)]
+pub struct WineCsv {
+    columns: usize,
+}
+
+impl WineCsv {
+    pub fn from_header(header: &[u8], schema: &[&str]) -> Result<Self, Error> {
+        let header = std::str::from_utf8(header).map_err(|_| Error::MalformedText)?;
+        let names = header.split(';').map(|name| {
+            name.strip_prefix('"')
+                .and_then(|tail| tail.strip_suffix('"'))
+                .unwrap_or(name)
+        });
+        if schema.is_empty() || !names.eq(schema.iter().copied()) {
+            return Err(Error::Schema);
+        }
+        Ok(Self {
+            columns: schema.len(),
+        })
+    }
+
+    pub fn encode(&self, row: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+        let size = self
+            .columns
+            .checked_mul(8)
+            .filter(|&n| n <= limit)
+            .ok_or(Error::Limit)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(size).map_err(|_| Error::Limit)?;
+        let mut values = std::str::from_utf8(row)
+            .map_err(|_| Error::MalformedText)?
+            .split(';');
+        for _ in 0..self.columns {
+            let decimal = values.next().ok_or(Error::FieldCount)?;
+            let value = decimal.parse::<f64>().map_err(|_| Error::Decimal)?;
+            if !value.is_finite() {
+                return Err(Error::NonFinite);
+            }
+            words.extend_from_slice(&value.to_le_bytes());
+        }
+        if values.next().is_some() {
+            return Err(Error::FieldCount);
+        }
+        Number::F64.encode(&[self.columns as u64], &words, true, limit)
     }
 }
