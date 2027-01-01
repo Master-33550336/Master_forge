@@ -203,15 +203,23 @@ fn control(op: &str, settings: &[Option<Setting>]) -> Option<Control> {
     })
 }
 
-pub(super) fn child_count(sig: &Signature, n: usize) -> Result<()> {
+pub(super) fn child_count(sig: &Signature, n: usize) -> Checked<()> {
     match sig.children {
         ChildRule::Exactly(k) if k == n as u64 => Ok(()),
         ChildRule::AtLeast(k) if k <= n as u64 => Ok(()),
-        _ => Err(count()),
+        _ => Err(Cursor::default().count("children")),
     }
 }
 impl Row<'_> {
+    fn arity(&self, e: &Expr, expected: usize, site: RuleSite) -> Checked<()> {
+        table::arity_at(e, self.settings, Some((site, expected)))
+            .map(drop)
+            .map_err(Located::for_count)
+    }
     pub fn counts(&self, args: usize, results: usize) -> Result<()> {
+        self.checked_counts(args, results).map_err(Into::into)
+    }
+    fn checked_counts(&self, args: usize, results: usize) -> Checked<()> {
         let sig = self.sig;
         child_count(sig, self.children.len())?;
         if !match sig.operands.last() {
@@ -220,23 +228,25 @@ impl Row<'_> {
                 .is_some_and(|x| x as u64 >= *k),
             _ => args == sig.operands.len(),
         } {
-            return Err(count());
+            return Err(Cursor::default().count("operands"));
         }
         if !match sig.results.last() {
             Some(ResultRule::Group(k)) => results
                 .checked_sub(sig.results.len() - 1)
                 .is_some_and(|x| x as u64 >= *k),
-            Some(ResultRule::Repeat(_, e)) => table::arity(e, self.settings)? == results,
+            Some(ResultRule::Repeat(_, e)) => {
+                self.arity(e, results, RuleSite::Repeat)?;
+                true
+            }
             _ => results == sig.results.len(),
         } {
-            return Err(count());
+            return Err(Cursor::default().count("results"));
         }
         let rule = field(self.m, 6);
         if tag(rule) == 3
             && let Some(e) = table::emit_count(arg(rule, 0))?
-            && table::arity(&e, self.settings)? != results
         {
-            return Err(count());
+            self.arity(&e, data_results(sig, results), RuleSite::EmitCount)?;
         }
         Ok(())
     }
@@ -389,30 +399,62 @@ impl Row<'_> {
                     |i, path| args.get(i)?.axis(path).ok().cloned(),
                 )?;
             }
-            let types = variables(&body.boundary, args, results);
+            let types = variables(&body.boundary, rule, args, results)?;
             self.body_stops(body, &types, &checks.elements, &mut stops);
         }
         Ok((checks, stops))
     }
 }
 
-fn variables(b: &Boundary, args: &[Type], results: &[Type]) -> Vec<Element> {
+// §6.5. The body sees the arguments of emit, in order. Use the same
+// mapping for domain coverage and for a particular call's stop conditions.
+fn body_inputs(
+    rule: &[u8],
+    n: usize,
+    operand: impl Fn(usize) -> Vec<Element>,
+) -> Result<Vec<Vec<Element>>> {
+    if tag(rule) != 3 {
+        return Ok((0..n).map(operand).collect());
+    }
+    let emit = items(field(arg(rule, 0), 1))
+        .last()
+        .ok_or_else(|| error("DefinitionInvalid", "rule"))?;
+    Ok(items(arg(emit, 1))
+        .map(|a| {
+            let source = arg(a, 0);
+            if tag(a) == 1 {
+                return vec![Element::Concrete(decode::dtype(source))];
+            }
+            let i = unsigned(source) as usize;
+            if i < n {
+                operand(i)
+            } else {
+                // An open instruction appends the two Key words as a u32 tensor.
+                vec![Element::Concrete(DType::U32)]
+            }
+        })
+        .collect())
+}
+
+fn variables(b: &Boundary, rule: &[u8], args: &[Type], results: &[Type]) -> Result<Vec<Element>> {
+    let elements = |ty: &Type| ports::precisions(ty).map(|p| p.element).collect::<Vec<_>>();
+    let inputs = body_inputs(rule, args.len(), |i| elements(&args[i]))?;
     let mut vars = vec![];
     for (formal, actual) in b
         .parameters
         .iter()
-        .zip(args)
-        .chain(b.yields.iter().zip(results))
+        .zip(inputs)
+        .chain(b.yields.iter().zip(results.iter().map(elements)))
     {
-        for (f, a) in ports::precisions(formal).zip(ports::precisions(actual)) {
+        for (f, a) in ports::precisions(formal).zip(actual) {
             if let Element::Variable(i) = f.element
                 && i == vars.len() as u64
             {
-                vars.push(a.element)
+                vars.push(a)
             }
         }
     }
-    vars
+    Ok(vars)
 }
 
 // A body may be strict for just some of the element choices. Keep that
@@ -474,3 +516,6 @@ impl Stops {
         self.inherit(other, &[])
     }
 }
+
+#[cfg(test)]
+mod emit_tests;
