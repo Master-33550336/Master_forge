@@ -99,14 +99,56 @@ pub fn read_with_approvals<'a>(
     pins: &[Pin],
     rights: &Approvals,
 ) -> Result<Exchange<'a>> {
+    let (exchange, checked) = check_exchange(bytes, pins, rights)?;
+    let root = exchange.entries[&(Tag::Region, *exchange.root())];
+    check_program(&checked[exchange.root()], false).map_err(|e| e.at(Some(bytes), root))?;
+    Ok(exchange)
+}
+
+/// Recomputed flags of one region for the stored summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSummary {
+    /// A row can stop (§9.1). A forced strict token alone does not count.
+    pub can_stop: bool,
+    /// A row here or in one of its children is nondeterministic.
+    pub nondeterministic: bool,
+}
+
+/// Check a complete exchange through phase 6, including the lock and rights.
+/// Returns every region by digest, including the root and definition bodies.
+/// Use [`read_with_approvals`] to also check the root as a program (phase 7).
+pub fn read_regions(
+    bytes: &[u8],
+    pins: &[Pin],
+    rights: &Approvals,
+) -> Result<BTreeMap<Digest, RegionSummary>> {
+    let (_, checked) = check_exchange(bytes, pins, rights)?;
+    Ok(checked
+        .into_iter()
+        .map(|(id, region)| {
+            (
+                id,
+                RegionSummary {
+                    can_stop: region.stops.any(),
+                    nondeterministic: region.nondeterministic,
+                },
+            )
+        })
+        .collect())
+}
+
+fn check_exchange<'a>(
+    bytes: &'a [u8],
+    pins: &[Pin],
+    rights: &Approvals,
+) -> Result<(Exchange<'a>, BTreeMap<Digest, region::Summary>)> {
     let exchange = inspect(bytes)?;
     Pin::new(PROFILE, Some(*schema()), Codec::Se3)?.check_lock(pins)?;
     let root = exchange.entries[&(Tag::Region, *exchange.root())];
     let at_root = |e: Error| e.at(Some(bytes), root);
     let checked = regions(&exchange, true).map_err(at_root)?;
     rights.check(&exchange.entries, &checked).map_err(at_root)?;
-    check_program(&checked[exchange.root()], false).map_err(at_root)?;
-    Ok(exchange)
+    Ok((exchange, checked))
 }
 
 fn check_program(program: &region::Summary, submitted_open: bool) -> Result<()> {

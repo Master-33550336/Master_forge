@@ -11,6 +11,7 @@ pub(super) struct Summary {
     pub strict: bool,
     pub token: bool,
     pub stops: Stops,
+    pub nondeterministic: bool,
     pub key_ops: bool,
     pub polymorphic: bool,
     depth: usize,
@@ -155,6 +156,7 @@ pub(super) fn check(
             .collect::<Vec<_>>();
         for child in &children {
             summary.depth = summary.depth.max(child.depth + 1);
+            summary.nondeterministic |= child.nondeterministic;
             summary.key_ops |= child.key_ops;
             summary.polymorphic |= child.polymorphic;
         }
@@ -227,8 +229,10 @@ pub(super) fn check(
         let forced = row.forced();
         bad_order |= row.children.iter().any(|c| c.token != (forced || c.strict));
         let effects = field(m, 8);
+        let nondeterministic = field(effects, 2) == [0];
+        summary.nondeterministic |= nondeterministic;
         let required = stop.any()
-            || field(effects, 2) == [0]
+            || nondeterministic
             || items(field(effects, 0)).next().is_some()
             || row.children.iter().any(|c| c.token);
         summary.stops.merge(&stop);

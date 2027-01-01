@@ -495,6 +495,10 @@ fn strict_reader_distinguishes_admission_from_structure() {
     for _ in 0..2 {
         let e = se3::read_program(&bad, &[pin]).unwrap_err();
         assert_eq!((e.name, e.reason), ("Dangling", "port"));
+        assert_eq!(
+            se3::read_regions(&bad, &[pin], &Default::default()).unwrap_err(),
+            e
+        );
         assert_eq!(e.offset, bad.len() - 8);
         assert_eq!(
             se3::read_program(&plain, &[pin]).unwrap().root(),
@@ -935,6 +939,11 @@ fn a_counted_key_split_has_separate_rights() {
             .encode(),
         bytes
     );
+    assert_eq!(
+        se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap_err(),
+        se3::read_program(&bytes, &[pin()]).unwrap_err()
+    );
+    se3::read_regions(&bytes, &[pin()], &rights).unwrap();
     for n in [0, 1, 3, 65537, 1 << 32] {
         d.regions[0].rows[0].attributes.settings = vec![num(n)];
         refuse(&d, "PortMismatch", "count")
@@ -1038,7 +1047,16 @@ fn switch_binds_the_literal_and_forces_every_arm() {
     });
     root.yields[0].1 = se3::Input::Result(1, 0);
     d.regions.insert(0, identity(value));
-    checked(&d).unwrap();
+    let bytes = checked(&d).unwrap();
+    let program = se3::read_program(&bytes, &[pin()]).unwrap();
+    let summaries = se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap();
+    // Both arms use one identity region. Its token is forced by its parent.
+    assert_eq!(summaries.len(), 2);
+    for (id, summary) in summaries {
+        assert!(program.preimage(Tag::Region, id).is_some());
+        assert_eq!(summary.can_stop, &id == program.root());
+        assert!(!summary.nondeterministic);
+    }
     for n in [-1, 2, i32::MAX] {
         d.regions[1].rows[0].attributes.settings = c(n);
         refuse(&d, "SwitchIndexOutside", "index");
@@ -1931,4 +1949,74 @@ fn writer_names_the_first_fresh_bound_unless_a_length_is_dangling() {
         assert_eq!((err.name, err.reason), (name, reason));
         assert_eq!(err.source.unwrap().binder, Some(k));
     }
+}
+
+#[test]
+fn region_summaries_match_program_checks_and_storage_flags() {
+    use mf_air::DType;
+    let rights = se3::Approvals::default();
+    for (program, expected) in [
+        (one_weight(), [0, 0]),
+        (binary("core.scalar/add@1", DType::F32), [0, 0]),
+        (binary("core.scalar/add@1", DType::I64), [1, 0]),
+    ] {
+        let bytes = checked(&program).unwrap();
+        let exchange = se3::read_program(&bytes, &[pin()]).unwrap();
+        let summaries = se3::read_regions(&bytes, &[pin()], &rights).unwrap();
+        assert_eq!(summaries.len(), 1);
+        let summary = summaries[exchange.root()];
+        assert_eq!(
+            [
+                u8::from(summary.can_stop),
+                u8::from(summary.nondeterministic)
+            ],
+            expected
+        );
+        for pins in [&[][..], &[pin(), pin()]] {
+            assert_eq!(
+                se3::read_regions(&bytes, pins, &rights).unwrap_err(),
+                se3::read_program(&bytes, pins).unwrap_err()
+            );
+        }
+        let short = &bytes[..bytes.len() - 1];
+        assert_eq!(
+            se3::read_regions(short, &[pin()], &rights).unwrap_err(),
+            se3::read_program(short, &[pin()]).unwrap_err()
+        );
+    }
+}
+
+#[test]
+fn region_reader_stops_before_the_program_check() {
+    let x = port(&s(1, &[&n(0)]), &e(0));
+    let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+    let r = Record::encode(
+        Tag::Region,
+        &[
+            &t(&[&x]),
+            &t(&[&n(0), &n(0)]),
+            &n(0),
+            &n(0),
+            &n(0),
+            &t(&[&t(&[&e(0)]), &n(0)]),
+            &t(&[&t(&[&x, &t(&[&e(1), p.digest(), &n(0)])])]),
+        ],
+    )
+    .unwrap();
+    let bytes = exchange(
+        se3::PROFILE.as_bytes(),
+        se3::schema(),
+        r.digest(),
+        &[&p, &r],
+    );
+    let err = se3::read_program(&bytes, &[pin()]).unwrap_err();
+    assert_eq!((err.name, err.reason), ("Unsupported", "open program"));
+    let summaries = se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap();
+    assert_eq!(
+        summaries[r.digest()],
+        se3::RegionSummary {
+            can_stop: false,
+            nondeterministic: false
+        }
+    );
 }
