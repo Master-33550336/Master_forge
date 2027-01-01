@@ -248,6 +248,31 @@ fn wrapper(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn axes_list(args: &[&str]) {
+    use crate::{AirBuilder, Dim, Op, Type, registry};
+    let mask: u64 = args[0].parse().unwrap();
+    let setting = decode::setting(&value("setting", args[1]));
+    let axes: Vec<_> = (0..64).filter(|i| mask & (1u64 << i) != 0).collect();
+    assert_eq!(setting, Setting::Axes(axes));
+    // The legacy reduction has only one u32 mask. A wider list is
+    // checked above as a typed setting, without truncating the mask.
+    let Ok(word) = u32::try_from(mask) else {
+        return;
+    };
+    let mut builder = AirBuilder::new();
+    let x = builder.op(
+        Op::builtin("input", Type::f32(vec![Dim::Lit(2); 8]), 0),
+        &[],
+    );
+    let def = registry::lookup("reduce_max", 1).unwrap().clone();
+    let shape = vec![Dim::Lit(2); 8 - word.count_ones() as usize];
+    let y = builder.op(Op::new(def, Type::f32(shape), [word, 0]), &[x]);
+    let root = builder.region(&[], &[y]);
+    let converted = Program::from_inventory(&builder, root, &[External::Input(0)]).unwrap();
+    let row = converted.regions.last().unwrap().rows.last().unwrap();
+    assert_eq!(row.attributes.settings, [Some(setting)]);
+}
+
 fn check(site: &str, args: &[&str]) -> Result<()> {
     let scope = Scope {
         lengths: vec![Length::Open(None); 3],
@@ -275,6 +300,7 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
             }
             assert_eq!(Value::read(args[0], &data)?.encode(), data);
         }
+        "axes-list" => axes_list(args),
         "split" => uses::split(args)?,
         "closure" => exchange::replay_closure(&value("exchange", args[0]))?,
         "counted" => {
@@ -344,12 +370,15 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
             if site == "counts" {
                 row.counts(args[2].parse().unwrap(), args[3].parse().unwrap())?;
             } else {
-                table::expand(
+                let stop = table::expand(
                     &row,
                     &types(args[1]),
                     &types(args[2]),
                     &mut Checks::default(),
                 )?;
+                if let Some(bit) = args.get(3) {
+                    assert_eq!(u8::from(stop), bit.parse::<u8>().unwrap());
+                }
             }
         }
         "sources" => {
