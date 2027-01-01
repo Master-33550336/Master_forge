@@ -119,7 +119,18 @@ impl Control {
         children: &[Boundary],
         literal: Option<i128>,
     ) -> Result<Checks> {
-        let checks = self.check_ports(args, results, children, literal, None)?;
+        self.check_in(args, results, children, literal, None)
+    }
+    /// Check a standalone visit with the caller's length declarations.
+    pub fn check_in(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[Boundary],
+        literal: Option<i128>,
+        caller: Option<&Scope>,
+    ) -> Result<Checks> {
+        let checks = self.check_ports(args, results, children, literal, caller)?;
         checks.constants.check()?;
         checks.constants.tokens()?;
         Ok(checks)

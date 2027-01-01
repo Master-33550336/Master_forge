@@ -4,7 +4,8 @@ use super::{
     Element, Error::*, MAX_ELEMENTS, Node, Number, Result, Tensor, Type, count, ops, types,
 };
 use mf_air::inspection::v3_types::{
-    Axis, AxisRole, Boundary, Control, Dim, Element as E, Precision, Stop, Type as Port,
+    Axis, AxisRole, Boundary, Checks, Control, Dim, Element as E, Fault, Length, Precision, Scope,
+    Stop, Type as Port, VisitLengths,
 };
 
 pub fn positions(n: i64) -> Result<Tensor> {
@@ -173,7 +174,7 @@ pub struct TypedControl<'a> {
     pub outputs: &'a [Port],
     pub children: &'a [Boundary],
 }
-fn matches_port(port: &Port, ty: &Type, lengths: &[i64]) -> Result<()> {
+fn matches_port(port: &Port, ty: &Type, lengths: &VisitLengths, output: bool) -> Result<()> {
     let Port::Tensor(p, axes) = port else {
         return Err(ShapeMismatch);
     };
@@ -182,19 +183,61 @@ fn matches_port(port: &Port, ty: &Type, lengths: &[i64]) -> Result<()> {
         return Err(ShapeMismatch);
     }
     for (axis, &width) in axes.iter().zip(d) {
-        let n = axis.dim.extent(lengths).map_err(|e| stop(e.into()))?;
-        if n as u64 != width as u64 {
-            return Err(ShapeMismatch);
+        match lengths.extent(&axis.dim)? {
+            Some(n) if n as u64 == width as u64 => (),
+            None if output => (),
+            _ => return Err(ShapeMismatch),
         }
     }
     Ok(())
 }
-fn stop(s: Stop) -> super::Error {
-    match s {
-        Stop::Limit => Budget,
-        Stop::Fault(_) => ShapeMismatch,
+impl From<Stop> for super::Error {
+    fn from(s: Stop) -> Self {
+        match s {
+            Stop::Limit => Budget,
+            Stop::Fault(f) => match f {
+                Fault::ShapeMismatch => ShapeMismatch,
+                Fault::AxisMissing => AxisMissing,
+                Fault::ElementCount => ElementCount,
+                Fault::NotPermutation => NotPermutation,
+                Fault::SettingInvalid => SettingInvalid,
+                Fault::EmptyAxis => EmptyAxis,
+                Fault::IntegerOverflow => IntegerOverflow,
+                Fault::NotExact => NotExact,
+                Fault::IndexOutside => IndexOutside,
+                Fault::DivisorNotPositive => DivisorNotPositive,
+                Fault::SwitchIndexOutside => SwitchIndexOutside,
+                Fault::LoopBoundExceeded => LoopBoundExceeded,
+                Fault::OpaqueFault => OpaqueFault,
+            },
+        }
     }
 }
+
+/// The checked operation supplies the computation. It sees only the
+/// selected operands. The caller can allocate results only after success.
+pub fn run_producer(
+    checks: &Checks,
+    args: &[Tensor],
+    lengths: &[Option<i64>],
+    body: &[VisitLengths],
+    mut compute: impl FnMut(&str, &[&Tensor]) -> Result<i64>,
+) -> Result<VisitLengths> {
+    for arg in args {
+        input(arg)?;
+    }
+    checks.produce(lengths, body, |name, selectors| {
+        let selected = selectors
+            .iter()
+            .map(|&k| {
+                args.get(usize::try_from(k).map_err(|_| InvalidProgram)?)
+                    .ok_or(InvalidProgram)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        compute(name, &selected)
+    })
+}
+
 impl TypedControl<'_> {
     pub fn run(
         &self,
@@ -203,10 +246,57 @@ impl TypedControl<'_> {
         lengths: &[i64],
         mut visit: impl FnMut(usize, usize, &[Tensor]) -> Result<Vec<Tensor>>,
     ) -> Result<Vec<Tensor>> {
+        let inputs = lengths.iter().copied().map(Some).collect::<Vec<_>>();
+        self.execute(None, args, results, &inputs, |i, j, frame, produced| {
+            let ys = visit(i, j, frame)?;
+            // A bare result axis exposes a computed value directly. Do
+            // not infer a length by inverting an expression.
+            let boundary = &self.children[i];
+            let mut seen = std::collections::BTreeSet::new();
+            for (formal, y) in boundary.yields.iter().zip(&ys) {
+                let Port::Tensor(_, axes) = formal else {
+                    continue;
+                };
+                for (axis, &width) in axes.iter().zip(y.ty.array()?.1) {
+                    if let Dim::Length(k) = axis.dim
+                        && matches!(
+                            boundary.scope.lengths.get(k as usize),
+                            Some(Length::Fresh(_))
+                        )
+                        && seen.insert(k)
+                    {
+                        produced.push((k, i64::try_from(width).map_err(|_| Budget)?));
+                    }
+                }
+            }
+            Ok(ys)
+        })
+    }
+    /// Use caller declarations to distinguish new result names from
+    /// checks against independent inputs. Report one value per child
+    /// producer, including private ones, in the selected visit only.
+    pub fn run_in(
+        &self,
+        caller: &Scope,
+        args: &[Tensor],
+        results: &[Type],
+        lengths: &[Option<i64>],
+        visit: impl FnMut(usize, usize, &[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
+    ) -> Result<Vec<Tensor>> {
+        self.execute(Some(caller), args, results, lengths, visit)
+    }
+    fn execute(
+        &self,
+        caller: Option<&Scope>,
+        args: &[Tensor],
+        results: &[Type],
+        lengths: &[Option<i64>],
+        mut visit: impl FnMut(usize, usize, &[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
+    ) -> Result<Vec<Tensor>> {
         let control = self.op;
         let children = self.children;
         let checks = control
-            .check(self.inputs, self.outputs, children, None)
+            .check_in(self.inputs, self.outputs, children, None, caller)
             .map_err(|err| match err.kind {
                 "AxisMissing" => AxisMissing,
                 "SettingInvalid" => SettingInvalid,
@@ -216,20 +306,29 @@ impl TypedControl<'_> {
         if self.inputs.len() != args.len() || self.outputs.len() != results.len() {
             return Err(ShapeMismatch);
         }
-        checks.run(lengths).map_err(stop)?;
+        let entry = checks.entry_values(lengths)?;
         for (p, t) in self.inputs.iter().zip(args) {
             input(t)?;
-            matches_port(p, &t.ty, lengths)?;
+            matches_port(p, &t.ty, &entry, false)?;
         }
         for (p, t) in self.outputs.iter().zip(results) {
-            matches_port(p, t, lengths)?;
+            matches_port(p, t, &entry, true)?;
         }
         let mut enter = |i: usize, j, frame: &[Tensor], expected: &[Type]| {
             let child = checks.children.get(i).ok_or(InvalidProgram)?;
             if control != Control::Call {
-                child.run(lengths).map_err(stop)?;
+                child.entry_values(lengths)?;
             }
-            let ys = visit(i, j, frame)?;
+            let mut produced = Vec::new();
+            let ys = visit(i, j, frame, &mut produced)?;
+            if control == Control::Call {
+                let values = checks.return_values(lengths, &produced)?;
+                for (p, t) in self.outputs.iter().zip(results) {
+                    matches_port(p, t, &values, false)?;
+                }
+            } else {
+                child.return_values(lengths, &produced)?;
+            }
             verify(&ys, expected)?;
             Ok(ys)
         };
