@@ -1,6 +1,9 @@
 //! Cross-crate storage test. The argument is the freshly built platform
 //! unit-test binary. Only that binary can publish the disposable fixture.
-use mf_air::{Error, se3, side::*};
+use mf_air::{
+    Error, se3,
+    side::{Address, Answer, Attachment, Authority, Entry, Kind, Revision, Snapshot},
+};
 use mf_platform::store::record::{Manifest, profile};
 use mf_types::{ObjectType, ProjectId};
 use std::{collections::BTreeMap, fs, io, path::PathBuf, process::Command};

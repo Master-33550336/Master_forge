@@ -1,7 +1,9 @@
 """Materialize the local comparison inputs at their specified check boundaries."""
+from copy import deepcopy
 from direct import case, rows
 from inputs import raw
-from records import builtin, length, port, tensor
+from records import Operation, Region, builtin, exchange, length, port, same, tensor
+from verify import split, tag, table_check
 from audit_stages import staged
 
 N = length(0)
@@ -171,8 +173,37 @@ def materialize(site, v):
         return special(site, v)
 
 
-def checks():
+def private_id(data):
+    entries = split(split(bytes.fromhex(data))[3])
+    [digest] = [h for k, h, m in map(split, entries) if tag(k) == 0 and split(m)[1] == b'mf.test']
+    return digest
+
+
+def rights_inputs():
+    # Section 13.1 visits meanings by digest. Preserve the original exchanges
+    # and vary just the private promise name to exercise the opposite order.
     rights = {r['id']: r['hex'] for r in rows('refusals') if r['id'] in ('unapproved-promise', 'key-right')}
+    original, key = rights['unapproved-promise'], rights['key-right']
+    key_id = private_id(key)
+    promises = {}
+    for i in range(100):
+        m = deepcopy(same().value)
+        m[2] = 'copy_fixture' + (str(i) if i else '')
+        m[14] = [True] * 13
+        op = Operation(m, same().body)
+        g = Region([port(tensor('f32', 3))])
+        g.finish(g.row(op, g.params, [g.params[0].port]))
+        data = raw('exchange', exchange(g))
+        assert i or data == original
+        assert table_check(bytes.fromhex(data)) is None
+        promises.setdefault(private_id(data) < key_id, data)
+        if len(promises) == 2:
+            return original, key, promises
+    raise AssertionError('expected both meaning orders')
+
+
+def checks():
+    original, key, promises = rights_inputs()
     tests = {r['id']: r['expected'] for r in rows('definition-tests')}
     for r in rows('graphs'):
         if r['id'] in tests:
@@ -180,7 +211,8 @@ def checks():
     for name, a, b, answer in [('unapproved-promise', 0, 1, tests['unapproved-promise']),
                                ('key-right', 1, 0, tests['key-right']),
                                ('approved-both', 1, 1, 'accept')]:
-        case(name, 'local', 'rights', answer, rights['unapproved-promise'], rights['key-right'], a, b)
+        case(name, 'local', 'rights', answer, original, key, a, b, int(original == promises[True]))
+    case('key-before-promise', 'local', 'rights', tests['key-right'], promises[False], key, 0, 0, 0)
     for i, r in enumerate(rows('elements')):
         for field, answer in [('hex', 'accept'), ('longer', r['answer'])]:
             case(f'element-{i}-{field}', 'local', 'number', answer, r[field])
@@ -191,8 +223,8 @@ def checks():
         result = materialize(c['stage'], c['input'])
         if c['stage'] == 'rights':
             v = c['input']
-            result = ('rights', rights['unapproved-promise'], rights['key-right'],
-                      int(v['M[0] promise approval']), int(v['M[1] key_open approval']))
+            result = ('rights', promises[True], key,
+                      int(v['M[0] promise approval']), int(v['M[1] key_open approval']), 1)
         if result:
             hits = list(staged(c['stage'], c['input']))
             assert [place for place, _ in hits] == c['defects']

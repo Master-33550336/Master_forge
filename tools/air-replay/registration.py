@@ -4,6 +4,7 @@ from direct import case, rows
 from inputs import raw
 from local_rows import row_settings, row_types
 from records import Operation, Region, builtin, exchange, port, same, tensor
+from stages import rights_inputs
 from verify import table_check
 
 
@@ -23,6 +24,10 @@ def checks():
     for op, label, answer in [(add, 'stock', 'accept'), (edited, 'same-name', 'Unsupported/operation')]:
         g = Region([p])
         check(label, g.finish(g.row(op, g.params * 2, [p])), answer)
+
+    original, _, promises = rights_inputs()
+    [renamed] = [data for data in promises.values() if data != original]
+    case('renamed-promise', 'program', 'exchange', 'Unsupported/operation', renamed)
 
     # The fixture has no v1 registration. Put each staged input behind
     # the lookup, without claiming that it reaches the later checks here.

@@ -212,7 +212,11 @@ fn rights(args: &[&str]) -> Result<()> {
             }
         }
     }
-    assert!(ids[0] < ids[1]);
+    match args[4] {
+        "1" => assert!(ids[0] < ids[1]),
+        "0" => assert!(ids[1] < ids[0]),
+        _ => panic!("expected the promise order"),
+    }
     rights.check(&entries, &checked)
 }
 
