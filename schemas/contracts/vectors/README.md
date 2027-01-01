@@ -92,3 +92,37 @@ The two checker examples in `tests/revisions.rs` are p@1 with flag f
 and p@200 with continuous x and token outputs t and z. Use the raw bytes
 with `schema_digest` to reproduce `policy_id` under `w1 policy/1`.
 The generator checks both published digest lists before writing vectors.
+
+## recipe-admission.jsonl
+
+Run only the named `check` on `inputs`. Compare its `disposition` and the
+details in `expected`. Fields ending in `_hex` are exact bytes in plain hex.
+Use the record names in the tables for decoding. In particular the table
+name QuarantineShard carries the version string Quarantine@1.
+
+* `pair` tests framing, transform and ordered schema together. A null
+  transform means none. Empty Fields, a duplicate occurrence and invalid
+  Purpose pairs already fail decoding in negative.jsonl.
+* `sources` checks uniqueness by revision and split. `order` checks coverage
+  against the one source and framed count given. Positions may be reordered.
+* `manifest` compares only the seven shared inputs. The tolerance comparison
+  distinguishes 0/1 from 0/2. Other references are opaque for this check.
+* `tolerance` assumes all other publication conditions hold. Compare
+  `left` (quarantined times denominator) with `right` (numerator times
+  framed) as exact unsigned 128-bit integers. Preserve the JSON integers.
+* `metadata` uses a fields/1 record with line and note. Color is external.
+  Compare the plain BLAKE3 duplicate key and the manifest blob ID before
+  and after each edit. Check that the manifest names the DuplicateKeys
+  bytes. Blob IDs hash the length-prefixed tag `mf-object/1 blob` and
+  length-prefixed bytes, with u64 little-endian lengths and no tuple count.
+* `decoded` checks an already decoded numeric/1 row against OrderedSchema.
+  Each `f64_bits` word is written most significant digit first. The source
+  examples store the words in little-endian order. Two exact halfway
+  decimals round in opposite directions. Negative zero keeps its sign.
+* `source` uses synthetic data rows. A refused header stops the whole source.
+  Otherwise compare completeness, each row's disposition and half-open
+  byte span, normalized bytes when decoded, skipped ordinals, SuppliedOrder,
+  DuplicateKeys, ValidationReport and any Quarantine shard. `content` is
+  the blob ID of all source bytes, including any header. Complete describes
+  framing only. A CSV row short of its header is quarantined. Eleven cells
+  under eleven names decode and are rejected against shape [12].

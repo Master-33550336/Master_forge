@@ -27,6 +27,10 @@ for filename, data in FILES.items():
                 FIELDS[name] = [part.partition(':')[::2] for part in spec.split()]
 
 
+def version(t):
+    return b'Quarantine@1' if t == 'QuarantineShard' else (t + '@1').encode()
+
+
 def cases(t):
     return [('Absent', ''), ('Present', t[1:])] if t.startswith('?') else FIELDS[t]
 

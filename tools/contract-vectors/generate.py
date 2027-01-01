@@ -13,6 +13,7 @@ from delivery import admission
 from examples import encode, identity, samples
 from negatives import refusals
 from policy import policies
+from recipe import recipes
 from schema import BASE, FIELDS, KINDS, blob_id, digest, fingerprints
 
 
@@ -85,6 +86,9 @@ def main():
     args = parser.parse_args()
     hashes = fingerprints()
     check_digests(BASE, hashes)
+    recipe = digest('w1 contracts/1 schema', (BASE / 'recipe/README.md').read_bytes())
+    require(f'# README digest = {recipe.hex()}' in (BASE / 'recipe.toml').read_text().splitlines(),
+            'recipe README digest')
     policy = BASE / 'policy'
     definition = (policy / 'definition.toml').read_bytes()
     schema = digest('w1 contracts/1 schema', (BASE / 'README.md').read_bytes(), definition)
@@ -100,9 +104,12 @@ def main():
     check_refusals(negative)
     delivery = list(admission(hashes))
     require(len(delivery) == len({r['case'] for r in delivery}) == 18, 'delivery cases')
+    cases = list(recipes())
+    require(len({r['case'] for r in cases}) == len(cases) == 72, 'recipe cases')
+    require(sum(r['check'] == 'pair' for r in cases) == 26, 'recipe pairing matrix')
     directory = BASE / 'vectors'
     for name, rows in [('positive', positive), ('negative', negative),
-                       ('delivery-admission', delivery), ('policy-id', ids)]:
+                       ('recipe-admission', cases), ('delivery-admission', delivery), ('policy-id', ids)]:
         path = directory / (name + '.jsonl')
         data = ''.join(json.dumps(r, separators=(',', ':'), allow_nan=False) + '\n' for r in rows)
         if args.write:
@@ -112,7 +119,7 @@ def main():
             raise SystemExit(f'Check {path.name} against regenerated vectors.')
     print(f'{len(hashes)} family digests + 1 policy digest, {len({r["record"] for r in positive})} records, '
           f'{len(positive)} positive, {len(negative)} negative, '
-          f'{len(delivery)} delivery cases, {len(ids)} policy IDs')
+          f'{len(cases)} recipe cases, {len(delivery)} delivery cases, {len(ids)} policy IDs')
 
 
 if __name__ == '__main__':

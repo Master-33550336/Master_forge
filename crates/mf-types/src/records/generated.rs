@@ -1401,6 +1401,92 @@ structure!(ReadHandle, Some(ReadHandle::NAME), 5,
     actual: Vec<ObservedRead>,
 );
 
+structure!(NumericLayout, None, 2,
+    dtype: String,
+    shape: Vec<u64>,
+);
+
+structure!(QuarantineRow, None, 6,
+    occurrence: Occurrence,
+    raw_start: u64,
+    raw_end: u64,
+    raw: Box<[u8]>,
+    reason: String,
+    disposition: Disposition,
+);
+
+alternatives!(FrameKind,
+    0 => TextLines(v: Option<NonEmpty<String>>),
+    1 => Numeric(v: Box<NumericLayout>),
+    2 => Structured(v: [u8; 32]),
+);
+
+alternatives!(SchemaKind,
+    0 => Fields(v: NonEmpty<String>),
+    1 => Numeric(v: Box<NumericLayout>),
+    2 => Text,
+);
+
+structure!(Purpose, Some(Purpose::NAME), 3,
+    text: String,
+    id: u64,
+);
+
+structure!(ManifestSpec, Some(ManifestSpec::NAME), 8,
+    sources: NonEmpty<DataSource>,
+    transforms: Vec<Transform>,
+    framing: [u8; 32],
+    ordered_schema: [u8; 32],
+    normalization: [u8; 32],
+    supplied_order: [u8; 32],
+    tolerance: Fraction,
+);
+
+structure!(Framing, Some(Framing::NAME), 2,
+    kind: FrameKind,
+);
+
+structure!(OrderedSchema, Some(OrderedSchema::NAME), 2,
+    kind: SchemaKind,
+);
+
+structure!(Normalization, Some(Normalization::NAME), 2,
+    transform: String,
+);
+
+structure!(ValidationReport, Some(ValidationReport::NAME), 8,
+    ordered_schema: [u8; 32],
+    framed: u64,
+    accepted: u64,
+    rejected: u64,
+    quarantined: u64,
+    reasons: Set<ReasonCount>,
+    input_complete: bool,
+);
+
+structure!(QuarantineShard, Some(QuarantineShard::NAME), 2,
+    rows: Vec<QuarantineRow>,
+);
+
+structure!(DedupParams, Some(DedupParams::NAME), 3,
+    normalization: [u8; 32],
+    ordered_schema: [u8; 32],
+);
+
+structure!(DedupStats, Some(DedupStats::NAME), 4,
+    accepted: u64,
+    unique: u64,
+    repeats: u64,
+);
+
+structure!(DuplicateKeys, Some(DuplicateKeys::NAME), 2,
+    keys: Vec<[u8; 32]>,
+);
+
+structure!(SuppliedOrder, Some(SuppliedOrder::NAME), 2,
+    occurrences: Vec<Occurrence>,
+);
+
 structure!(PolicySource, None, 2,
     policy: [u8; 32],
     source: [u8; 32],
@@ -1880,6 +1966,17 @@ messages!(
     JudgeResult => PROOF_SCHEMA,
     ReadDeclaration => READS_SCHEMA,
     ReadHandle => READS_SCHEMA,
+    Purpose => RECIPE_SCHEMA,
+    ManifestSpec => RECIPE_SCHEMA,
+    Framing => RECIPE_SCHEMA,
+    OrderedSchema => RECIPE_SCHEMA,
+    Normalization => RECIPE_SCHEMA,
+    ValidationReport => RECIPE_SCHEMA,
+    QuarantineShard => RECIPE_SCHEMA,
+    DedupParams => RECIPE_SCHEMA,
+    DedupStats => RECIPE_SCHEMA,
+    DuplicateKeys => RECIPE_SCHEMA,
+    SuppliedOrder => RECIPE_SCHEMA,
     ReferenceRequest => REFERENCE_SCHEMA,
     ReferenceCapture => REFERENCE_SCHEMA,
     ReferenceGroup => REFERENCE_SCHEMA,
