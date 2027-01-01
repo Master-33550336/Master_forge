@@ -167,6 +167,17 @@ impl Control {
                 out.call = true;
                 out.fresh.clone_from(&check.fresh);
                 out.local.clone_from(&check.local);
+                for &k in &check.local {
+                    if let Length::Fresh(range) = &child.scope.lengths[index(k)?] {
+                        for end in range.ends() {
+                            for v in end.variables()? {
+                                if check.local.contains(&v) {
+                                    out.precedes.push((v, k));
+                                }
+                            }
+                        }
+                    }
+                }
                 out.children.push(check);
             }
             (Cond | Switch, branches)

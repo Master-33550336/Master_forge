@@ -65,14 +65,8 @@ impl RowSources<'_> {
             if new.insert(k, producer).is_some() {
                 return Err(MULTIPLE.at(k, &[]));
             }
-            let Some(Length::Fresh(range)) = self.scope.lengths.get(index(k)?) else {
-                return Err(UNBOUND.at(k, &[]));
-            };
-            available(&range.low)?;
-            if let Some(h) = &range.high {
-                available(h)?;
-            }
         }
+        let order = self.range_order(checks, &new)?;
         let mut found = BTreeSet::new();
         let mut places = vec![];
         for (i, t) in results.iter().enumerate() {
@@ -113,11 +107,67 @@ impl RowSources<'_> {
             return Err(UNBOUND.at(k, &[]));
         }
         checks.check_index()?;
-        self.next = self.next.checked_add(1).ok_or(LIMIT)?;
+        let row = self.next;
+        self.next = row.checked_add(1).ok_or(LIMIT)?;
+        for (i, producer) in order.into_iter().enumerate() {
+            self.producers.order.insert((row, producer), (row, i));
+        }
         self.constants.merge(checks.constants);
         self.producers.sites.extend(places);
         self.supplied.extend(new.into_keys());
         Ok(())
+    }
+    // Check the joint order before publishing anything. A call may return
+    // its producers in any port order. A builtin cannot reorder its guards.
+    fn range_order(&self, checks: &Checks, new: &BTreeMap<u64, u64>) -> Result<Vec<u64>> {
+        if new.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut pending = BTreeMap::<u64, usize>::new();
+        let mut after = BTreeMap::<u64, Vec<u64>>::new();
+        let mut require = |a, b| {
+            after.entry(a).or_default().push(b);
+            *pending.entry(b).or_default() += 1;
+        };
+        for &(a, b) in &checks.precedes {
+            require(a, b);
+        }
+        for (&k, &producer) in new {
+            let Some(Length::Fresh(range)) = self.scope.lengths.get(index(k)?) else {
+                return Err(UNBOUND.at(k, &[]));
+            };
+            for end in range.ends() {
+                for v in end.variables()? {
+                    if !self.supplied.contains(&v) {
+                        require(*new.get(&v).ok_or_else(|| UNBOUND.at(v, &[]))?, producer);
+                    }
+                }
+            }
+        }
+        let mut ready: Vec<_> = checks
+            .local
+            .iter()
+            .copied()
+            .filter(|k| !pending.contains_key(k))
+            .collect();
+        let mut order = vec![];
+        while let Some(k) = ready.pop() {
+            order.push(k);
+            for v in after.get(&k).into_iter().flatten() {
+                let count = pending.get_mut(v).ok_or(UNBOUND)?;
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(*v);
+                }
+            }
+        }
+        if let Some((&k, _)) = new
+            .iter()
+            .find(|(_, p)| pending.get(*p).is_some_and(|n| *n != 0))
+        {
+            return Err(UNBOUND.at(k, &[]));
+        }
+        Ok(order)
     }
     /// Run after state links and before checking key uses.
     pub fn check_constants(&self) -> Result<()> {
@@ -145,6 +195,7 @@ impl RowSources<'_> {
 #[derive(Default, Clone)]
 pub(crate) struct Producers {
     sites: BTreeMap<(u64, u64, Vec<u64>), (u64, u64)>,
+    pub(super) order: BTreeMap<(u64, u64), (u64, usize)>,
 }
 impl Producers {
     pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<(u64, u64)> {

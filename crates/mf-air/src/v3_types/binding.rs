@@ -26,6 +26,8 @@ pub struct Checks {
     pub(super) required: Vec<Dim>,
     pub(super) source_error: Option<Refusal>,
     pub(super) local: BTreeSet<u64>,
+    // Predecessor and successor in local producer numbers, not port order.
+    pub(super) precedes: Vec<(u64, u64)>,
     // A product limit never creates a strict edge.
     shapes: Vec<Vec<Dim>>,
 }
@@ -836,6 +838,12 @@ impl Signature {
         for c in &self.constraints {
             out.predicate(c.replace(&|k| out.substitute(k), 1)?)?;
         }
+        if let Some(body) = body {
+            out.producers.sort_by_key(|(_, p)| match p {
+                Producer::Body { row, binder } => body.order[&(*row, *binder)],
+                Producer::Builtin { .. } => unreachable!("builtins follow below"),
+            });
+        }
         let mut guards = BTreeMap::new();
         for (i, sites) in self.lengths.iter().enumerate() {
             let k = i as u64;
@@ -880,6 +888,8 @@ impl Signature {
             }
             out.producers.push((k, producer));
         }
+        out.precedes
+            .extend(out.producers.windows(2).map(|p| (p[0].0, p[1].0)));
         out.receiving_ranges(caller)?;
         Ok(out)
     }
