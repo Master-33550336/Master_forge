@@ -877,4 +877,85 @@ mod mutations {
         assert!(stops.any());
         assert_eq!(checks.fresh, [(0, 0)]);
     }
+
+    fn check_internal_range(name: &str, rank: usize) {
+        let m = meaning(name).unwrap().bytes();
+        let sig = decode::signature(field(m, 4));
+        let ty = |dims: Vec<Dim>| {
+            Type::Tensor(
+                Precision {
+                    element: Element::Concrete(DType::I32),
+                    unit: None,
+                    floor: None,
+                },
+                dims.into_iter()
+                    .map(|dim| Axis {
+                        dim,
+                        role: AxisRole::None,
+                    })
+                    .collect(),
+            )
+        };
+        let mut summary = region::Summary::default();
+        let b = &mut summary.boundary;
+        b.parameters.push(ty(vec![Dim::Length(0)]));
+        b.yields = b.parameters.clone();
+        b.scope.lengths = vec![
+            Length::Open(None),
+            Length::Fresh(Range {
+                low: Dim::Literal(2),
+                high: Some(Dim::Length(0)),
+            }),
+        ];
+        let ys = [ty(vec![Dim::Length(1)])];
+        let mut rows = b.scope.rows().unwrap();
+        let c = Control::Call
+            .check_row(
+                &[],
+                &ys,
+                &[Boundary {
+                    yields: vec![ty(vec![Dim::Length(0)])],
+                    scope: Scope {
+                        lengths: vec![Length::Fresh(Range {
+                            low: Dim::Literal(0),
+                            high: None,
+                        })],
+                        constraints: vec![],
+                    },
+                    ..Default::default()
+                }],
+                None,
+                &b.scope,
+            )
+            .unwrap();
+        rows.admit(&[], &ys, &[], &c).unwrap();
+        rows.finish().unwrap();
+        summary.producers = rows.into_producers();
+        let row = operation::Row {
+            m,
+            sig: &sig,
+            settings: &[],
+            children: vec![],
+            body: Some(&summary),
+        };
+        for n in [2, 1] {
+            let mut dims = vec![Dim::Literal(1); rank];
+            dims[rank - 1] = Dim::Literal(n);
+            let args = [ty(dims)];
+            let check = row.check(&args, &args, &Boundary::default(), None);
+            if n == 2 {
+                check.unwrap();
+            } else {
+                assert_eq!(check.err().map(|e| e.reason), Some("empty range"));
+            }
+        }
+    }
+    #[test]
+    fn elementwise_body_uses_the_aligned_product_for_internal_ranges() {
+        check_internal_range("core.tensor/stop_gradient@1", 2);
+    }
+    #[test]
+    fn table_body_uses_the_emitted_view_for_internal_ranges() {
+        check_internal_range("core.tensor/reshape@1", 2);
+    }
 }
