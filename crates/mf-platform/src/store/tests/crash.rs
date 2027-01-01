@@ -1432,6 +1432,20 @@ fn side_table_fixture() {
             .unwrap()
             .starts_with("mf-side-")
     );
+    if action.starts_with("worked-") {
+        // Reserving all 70 objects plus the manifest exceeds the small
+        // store fixture's 1 MiB quota even with 4 KiB volume units.
+        let cfg = Config::new(
+            Some(2.0),
+            Bytes::new(64),
+            Bytes::new(16 << 20),
+            Bytes::new(1 << 30),
+            Bytes::new(1 << 20),
+        )
+        .unwrap();
+        let mut store = Store::open(&dir, Grant::fixed(DOMAIN), cfg).unwrap();
+        return worked_record(&mut store, &action);
+    }
     let mut store = Store::open(&dir, Grant::fixed(DOMAIN), config()).unwrap();
     let mut manifests = vec![];
     let mut ids = vec![];
@@ -1506,4 +1520,111 @@ fn side_table_fixture() {
     // Export the exact checked manifest to the caller, without user paths.
     let mut out = fs::File::create_new(dir.join("checked")).unwrap();
     std::io::Write::write_all(&mut out, &rev.manifest.encode().unwrap()).unwrap();
+}
+
+// Only the test binary can publish the private writer fixture. Read back
+// every region and its actual input and exit links in a separate process.
+fn worked_record(store: &mut Store, action: &str) {
+    use record::Link;
+    use std::io::Write;
+    if action == "worked-write" {
+        let mut archive = record::Archive::new();
+        let mut manifest = None;
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            let [name, expected, data] = &*line.split_ascii_whitespace().collect::<Vec<_>>() else {
+                panic!("supply type, ID and bytes");
+            };
+            let ty = ObjectType::ALL
+                .into_iter()
+                .find(|k| k.name() == *name)
+                .unwrap();
+            let data = (0..data.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&data[i..i + 2], 16).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ty.id_of(&data).to_hex(), *expected);
+            if ty == ObjectType::MANIFEST {
+                assert!(
+                    manifest
+                        .replace(record::Manifest::parse(&data).unwrap())
+                        .is_none()
+                );
+            } else {
+                archive.put(ty, data).unwrap();
+            }
+        }
+        store.create_project(PROJECT).unwrap();
+        let publication = record::Publication {
+            project: PROJECT,
+            expected: Head::EMPTY,
+            request: RequestId::from_raw(1),
+            license: "fixture",
+            manifest: &manifest.unwrap(),
+        };
+        let head = store
+            .publish_record(publication, &archive, &record::AddFixture)
+            .unwrap();
+        assert_eq!(head.generation, 1);
+        return;
+    }
+    assert_eq!(action, "worked-read");
+    let id = store
+        .snapshot()
+        .unwrap()
+        .head(PROJECT)
+        .unwrap()
+        .revision
+        .unwrap();
+    let rev = store
+        .load_record(
+            PROJECT,
+            id,
+            &mut record::Uses::default(),
+            &record::AddFixture,
+        )
+        .unwrap();
+    let mut out = fs::File::create_new("checked").unwrap();
+    let links = |list: &[Link]| {
+        list.iter()
+            .map(|l| match l {
+                Link::Parameter(i) => format!("p{i}"),
+                Link::Result(i, j) => format!("r{i}.{j}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    writeln!(out, "manifest {}", recorded_parent(&rev.manifest).to_hex()).unwrap();
+    for (key, loaded) in rev.regions {
+        let r = loaded.region;
+        assert!(loaded.uses.validate(&r));
+        writeln!(
+            out,
+            "region {} {} {} {} {} {}",
+            key.to_hex(),
+            loaded.root.to_hex(),
+            r.parameters.len(),
+            loaded.summary.can_stop as u8,
+            loaded.summary.nondeterministic as u8,
+            links(&r.exits)
+        )
+        .unwrap();
+        for (i, row) in r.rows.iter().enumerate() {
+            let kids = row
+                .children
+                .iter()
+                .map(|k| k.to_hex())
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                out,
+                "row {i} {} {} {} {}",
+                row.meaning.to_hex(),
+                row.results.len(),
+                links(&row.inputs),
+                kids
+            )
+            .unwrap();
+        }
+    }
 }
