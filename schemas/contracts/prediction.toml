@@ -1,0 +1,39 @@
+version = 1
+
+[record]
+PredictionPlan = "mode:PredictionMode route:digest objective:digest controls:*digest"
+Predict = "input:PredictInput"
+Capture = """
+trajectory:digest attempt:u64 epoch:u64 generation:u64 visit:Visit lane:u64
+inputs:+InputSlice predecessor:digest prediction:digest next_states:*digest
+targets:digest call:digest"""
+Loss = "capture:digest target_views:+PredictionValue"
+
+[sum]
+PredictionMode = "S WScan WParallel O:ObservationView"
+ObservationView = "Masked Paired Latent"
+PredictInput = "S:StepInput WScan:StepInput WParallel:WindowInput O:VisibleInput"
+VisitStep = "Call:VisitCall Branch:VisitBranch Loop:VisitLoop"
+VisitSource = "Parameter LocalDefinition"
+
+[tuple]
+StepInput = "frame:PredictionValue carry:*PredictionValue parameters:*PredictionValue constants:*PredictionValue"
+WindowInput = "prefix:+PredictionValue prior:*PredictionValue context:*PredictionValue parameters:*PredictionValue constants:*PredictionValue"
+VisibleInput = "views:+PredictionValue public_mask:?PredictionValue pairing:?PredictionValue parameters:*PredictionValue constants:*PredictionValue"
+PredictionValue = "type_id:digest shape:*u64 words:bytes"
+Visit = "root:digest path:*VisitStep source:VisitSource site:u64 port:u64 estimator_port:?u64 draw:?u64"
+VisitCall = "site:u64 callee:digest"
+VisitBranch = "site:u64 arm:u64"
+VisitLoop = "site:u64 index:u64"
+InputSlice = "manifest:digest record:u64 start:u64 end:u64"
+
+# Decode: start < end. Capture@1 here is the prediction commitment, distinct
+# from the existing worker Capture in Frame. Bind one traced visit and lane,
+# slice order, exact completed call and state-port order. Recheck the fence.
+# Copy only allowed typed values to fresh storage. Never give the predictor
+# a record handle, source key, target, free index or another lane's state.
+# S uses this step only. Reset between sequences. Store the prediction and
+# both next states of the fixture before release. Loss uses that stored
+# capture. No substitute or guessed occurrence. For O wait for every linked
+# prediction. No counted W or O before controls for mode, route and objective.
+# WParallel additionally requires proven causality, checked spans and audit.

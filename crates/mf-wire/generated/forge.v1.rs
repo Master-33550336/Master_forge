@@ -7,7 +7,7 @@ pub struct Frame {
     pub request_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(
         oneof = "frame::Body",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
     )]
     pub body: ::core::option::Option<frame::Body>,
 }
@@ -69,6 +69,8 @@ pub mod frame {
         Proposal(super::Proposal),
         #[prost(message, tag = "29")]
         ProposalAnswer(super::ProposalAnswer),
+        #[prost(bytes, tag = "30")]
+        Canonical(::prost::alloc::vec::Vec<u8>),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

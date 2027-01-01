@@ -103,8 +103,45 @@ jobs:
       - name: Tests of the Python SDK, offline
         run: cargo xtask python
 
+  workers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Fetch the locked dependencies
+        run: cargo fetch --locked --config net.offline=false
+      - name: Import and data worker tests
+        run: cargo xtask workers
+
+  lean:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Fetch the locked dependencies
+        run: cargo fetch --locked --config net.offline=false
+      - name: Prepare the pinned proof toolchain
+        if: hashFiles('formal/lakefile.lean', 'formal/lakefile.toml') != ''
+        run: |
+          archive=lean-4.36.0-linux_aarch64.tar.zst
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$archive"
+          echo "35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lean-4.36.0-linux_aarch64/bin" >> "$GITHUB_PATH"
+      - name: Proof build and axiom check
+        run: cargo xtask lean
+
   ci:
-    needs: [rules, rust, advisories, python]
+    needs: [rules, rust, advisories, python, workers, lean]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -115,6 +152,8 @@ jobs:
           RUST: ${{ needs.rust.result }}
           ADVISORIES: ${{ needs.advisories.result }}
           PYTHON: ${{ needs.python.result }}
+          WORKERS: ${{ needs.workers.result }}
+          LEAN: ${{ needs.lean.result }}
         run: |
-          echo "rules: $RULES, rust: $RUST, advisories: $ADVISORIES, python: $PYTHON"
-          [ "$RULES $RUST $ADVISORIES $PYTHON" = "success success success success" ]
+          echo "rules: $RULES, rust: $RUST, advisories: $ADVISORIES, python: $PYTHON, workers: $WORKERS, lean: $LEAN"
+          [ "$RULES $RUST $ADVISORIES $PYTHON $WORKERS $LEAN" = "success success success success success success" ]

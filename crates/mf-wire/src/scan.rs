@@ -87,7 +87,8 @@ fn may_miss(name: &str, field: &str) -> bool {
 }
 fn byte_length(name: &str, field: &str, n: usize) -> Result<(), Reason> {
     match (name, field) {
-        ("Value", "words") => Ok(()), // checked against its shape
+        ("Frame", "canonical") => Ok(()), // bounded by the frame and the record reader
+        ("Value", "words") => Ok(()),     // checked against its shape
         ("Chunk", "data") | ("Contract", "body") if n <= MAX_PART_BYTES => Ok(()),
         ("Chunk", "data") | ("Contract", "body") => Err(Reason::Size),
         (_, "grant" | "parent" | "campaign") if n == 16 => Ok(()),
