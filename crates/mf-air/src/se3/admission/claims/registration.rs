@@ -9,6 +9,16 @@ pub(in crate::se3::admission) fn exchange_for(
     earlier: bool,
     unused: bool,
 ) -> (Vec<u8>, usize) {
+    exchange_with(m, earlier, unused, &[], None)
+}
+
+pub(in crate::se3::admission) fn exchange_with(
+    m: &[u8],
+    earlier: bool,
+    unused: bool,
+    extra: &[Record],
+    attributes: Option<&[u8]>,
+) -> (Vec<u8>, usize) {
     let meaning_record =
         Record::encode(Tag::Meaning, &items(m).skip(1).collect::<Vec<_>>()).unwrap();
     let zero = 0u64.to_le_bytes();
@@ -22,7 +32,7 @@ pub(in crate::se3::admission) fn exchange_for(
             &[
                 id,
                 &tuple(&[&port]),
-                &tuple(&[&zero, &unit(0)]),
+                attributes.unwrap_or(&tuple(&[&zero, &unit(0)])),
                 &zero,
                 inputs,
             ],
@@ -51,7 +61,8 @@ pub(in crate::se3::admission) fn exchange_for(
     )
     .unwrap();
     let root = *region.digest();
-    let records = [meaning_record, row, param, region, bad, sqrt.clone()];
+    let mut records = vec![meaning_record, row, param, region, bad, sqrt.clone()];
+    records.extend_from_slice(extra);
     let mut exchange = assemble(root, &records).unwrap();
     if unused {
         exchange

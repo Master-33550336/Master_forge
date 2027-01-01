@@ -1,8 +1,9 @@
 use super::*;
+mod subjects;
 use boundary::{Projection, list, option};
 use claims::{
     field_changed as change,
-    registration::{changed_builtin, exchange_for, refusal, view as stride},
+    registration::{changed_builtin, exchange_for, view as stride},
 };
 
 fn shape(s: &str) -> Vec<Dim> {
@@ -154,8 +155,12 @@ fn published(c: &Case) -> Result<()> {
     let emit = field(instructions, last);
     let arguments = arg(emit, 1);
     let view = field(arguments, 0);
-    let groups =
-        registry::test_expression("list(list(digit),[list(digit,[digit(int(2),int(2))])])");
+    let groups = arg(view, 1);
+    let group = field(arg(groups, 1), 0);
+    let digit = field(arg(group, 1), 0);
+    let digit = sum(27, &[arg(digit, 0), &encoded(c["step"])]);
+    let group = sum(5, &[arg(group, 0), &change(arg(group, 1), 0, &digit)]);
+    let groups = sum(5, &[arg(groups, 0), &change(arg(groups, 1), 0, &group)]);
     let changed = sum(0, &[arg(view, 0), &groups]);
     let emit = sum(4, &[arg(emit, 0), &change(arguments, 0, &changed)]);
     let t = change(t, 1, &change(instructions, last, &emit));
@@ -278,7 +283,7 @@ fn malformed_slot(c: &Case) -> Vec<u8> {
 }
 fn row(c: &Case) -> Result<()> {
     match c["step"] {
-        "1" => Err(refusal(&changed_builtin(), false, false).0),
+        "1" => subjects::open_use(c),
         "3" | "5" if c.contains_key("requested") => split(c),
         "5" if c.contains_key("lengths") => count_row(c),
         "5" => table::arity(&expr(c["repeat"]), &[]).map(drop),
@@ -338,22 +343,11 @@ fn local(c: &Case) -> Result<()> {
             let m = rule(&m, &[sum(2, &[&unit(3)]), inst]);
             claims::definition(&m).map(drop)
         }
-        "first-missing" | "cache-earlier" => Err(refusal(&stride(2, 2), false, true).0),
+        "first-missing" => subjects::missing(&stride(2, 2), &mut ProofReader::default()),
         "first-view" => claims::definition(&stride(2, 2)).map(drop),
         "first-surplus" => Err(refusal(&changed_builtin(), false, true).0),
         "first-dependencies" => claims::definition(&change(reshape(), 16, &tuple(&[]))).map(drop),
-        "fixed-dependencies" | "fixed-body-row" | "fixed-missing-digest" => {
-            let sig = field(reshape(), 4);
-            let one = field(field(sig, 2), 0);
-            let mut m = change(reshape(), 4, &change(sig, 2, &tuple(&[one, one])));
-            if id == "fixed-dependencies" {
-                m = change(&m, 16, &tuple(&[]));
-            }
-            if id == "fixed-missing-digest" {
-                return Err(refusal(&m, false, true).0);
-            }
-            claims::checked_definition(&m, Some(1), &mut ProofReader::default()).map(drop)
-        }
+        "fixed-dependencies" | "fixed-body-row" | "fixed-missing-digest" => subjects::body(c),
         "reshape-rename" | "reshape-changed" | "rng_split-rename" | "rng_split-changed" => {
             published(c)
         }
@@ -404,16 +398,17 @@ fn surplus_with_view() -> Result<()> {
 }
 
 pub(super) fn run(c: &Case, all: &Cases) -> String {
+    if c["id"] == "cache-earlier" {
+        return answer(subjects::cache_earlier(c, all));
+    }
     let Some(order) = c.get("order") else {
         return answer(local(c));
     };
     match array(order).as_slice() {
-        ["first-missing", "first-slot"] => answer::<()>(Err(refusal(
+        ["first-missing", "first-slot"] => answer(subjects::missing(
             &malformed_slot(&all["first-slot"]),
-            false,
-            true,
-        )
-        .0)),
+            &mut ProofReader::default(),
+        )),
         ["first-surplus", "first-view"] => answer(surplus_with_view()),
         ["first-slot", "first-view"] => {
             answer(claims::definition(&malformed_slot(&all["first-slot"])))
@@ -423,7 +418,9 @@ pub(super) fn run(c: &Case, all: &Cases) -> String {
         }
         // An isolated row meter and direct rights cannot be submitted
         // in an exchange. Exercise those local checks in phase order.
-        [first, second] => answer(local(&all[*first]).and_then(|_| local(&all[*second]))),
+        ["first-view", "first-row"] | ["first-row", "first-rights"] => {
+            answer(subjects::ordered(c, all))
+        }
         _ => panic!("bad order {order}"),
     }
 }
