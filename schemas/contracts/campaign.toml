@@ -1,0 +1,19 @@
+version = 1
+
+[record]
+MakePinRequest = "project:u64 campaign:handle cell:u64 expected_object:digest expected_generation:u64"
+ShowPinRequest = "project:u64 campaign:handle"
+InvalidatePinRequest = "project:u64 campaign:handle"
+
+# Command.object is the blob ObjectId of the complete versioned record,
+# as for ComparisonRequest. Match project to Command.project. The campaign
+# handle is the 16 little-endian bytes of Pin.campaign, not a request ID.
+# Pin replies use the existing wire Pin.
+#
+# Make requires Promote and Read. For a new pin the cell must still match
+# both expected_object and expected_generation or the broker returns Conflict.
+# A replay returns the same pin while valid, even if the cell has moved.
+# Show requires Read and reports the stored pin with its current validity.
+# Invalidate requires Cancel. It stops new work without comparing the cell
+# or granting read access. Replaying the stop does not renew the pin.
+# Show and invalidate return NotFound for an unknown campaign.
