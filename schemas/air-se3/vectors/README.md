@@ -47,7 +47,8 @@ short answer separates these two parts.
 | depth | Decode nested values at depths 64 and 65. Only the region cases ask for full exchange admission. |
 | structure, stored-fields | Delete, add, repeat or swap fields. A swap can produce a different legal value. A nullary case has no field to delete or repeat. A single field has no neighbour to swap. The sole guard tag has an unknown-tag test. |
 | meanings, bodies, opaque | Rebuild all primitives and five weight definitions, including their body exchanges. Opaque worker code is synthetic and unregistered. Its dependency order is checked separately. |
-| graphs | Compare ordered root, view and storage ID. Use the stated context. The two strict passthrough children need their switch context. Long chains have a construction recipe in place of a large exchange. |
+| graphs | Compare ordered root, view and storage ID. Use the stated context. When present, `expected` and `phase` give the exchange refusal. The two strict passthrough children need their switch context. Long chains have a construction recipe in place of a large exchange. |
+| definition-tests | Build the definition directly for each case. The `source` file and `id` identify its fixture. |
 | objects, revisions | Look up objects by ID. Load only the indicated closure for each case. Follow a revision's manifest through its record and attachments. Never treat the whole pool as one proof list. |
 | boundary | Compare signature and State bytes without adding a hash or strict port. |
 | cuts, layouts | Compute one-based inclusive page ends from deciding bytes. Load the packed bytes and compare logical bytes and both digests. |
@@ -55,6 +56,25 @@ short answer separates these two parts.
 | J-pending | Proposals for integration only. Each has status `not yet validated`. Keep them out of evidence and pass counts until independently settled. |
 | pairs | Compare the stated digest domain, even when a mutation makes the preimage inadmissible. For a type outside the identity domains the plain checksum tests only its bytes. External metadata is supplied separately on the same graph. |
 | scenarios | Run each specified admission, retry, control, length or fault case. Each reader sequence shares one reader. Match requests to retries by root. Each fresh answer also applies in isolation. G2-1 through G2-12 use fixture operations where version 1 has no fresh producer. |
+
+## Depth and registration
+
+Region depth counts calls from a root at level zero (§10.5). The passing
+chain has 64 calls and a leaf. Constraint depth includes dimensions (§13.4).
+The final `divisible` and its `length` count as two, so 62 enclosing
+`conditioned` values reach the limit of 64.
+
+Registration uses the meaning digest (§1.1). Phase 4 checks definitions
+before phase 5 checks each operation at its use (§13.1). The exchanges for
+`unapproved-promise`, `key-right`, `scan-observes` and `while-observes`
+each use an unregistered definition. All four fail with
+`Unsupported/operation` before rights or observation can be tested.
+
+For `definition-tests.jsonl`, look up the same ID in `<source>.jsonl`.
+Build the definition in test code and call the usual rights or observer
+functions directly. Leave the registry unchanged. Only these separate
+tests expect inspection to succeed with empty rights or the observer
+programs to pass.
 
 ## Refusal replay
 
