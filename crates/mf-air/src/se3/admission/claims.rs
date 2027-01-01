@@ -132,6 +132,35 @@ fn source_error(k: usize, sites: &[Source], reason: &'static str) -> Error {
     }
     .into()
 }
+fn check_sources(sig: &Signature, _registered: Option<&[u8]>) -> Result<()> {
+    for (k, sources) in sig.lengths.iter().enumerate() {
+        if sources.is_empty() {
+            return Err(source_error(k, sources, "unbound length"));
+        }
+        for source in sources {
+            let found = match source {
+                Source::Operand { port, path } => {
+                    matches!(sig.operands.get(*port as usize),Some(OperandRule::One(p)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
+                }
+                Source::Result { port, path } => {
+                    matches!(sig.results.get(*port as usize),Some(ResultRule::One(p)|ResultRule::Repeat(p,_)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
+                }
+                Source::Setting(i) => {
+                    sig.settings.get(*i as usize) == Some(&SettingType::Length(k as u64))
+                }
+                // Version 1 has no registered fresh producer (§5.5).
+                Source::Fresh(_) => false,
+            };
+            if !found {
+                return Err(source_error(k, sources, "unbound length"));
+            }
+        }
+    }
+    if let Some((k, sites)) = sig.lengths.iter().enumerate().find(|(_, v)| v.len() > 1) {
+        return Err(source_error(k, sites, "multiple length sources"));
+    }
+    Ok(())
+}
 pub(super) fn definition(m: &[u8]) -> Result<Signature> {
     let rule = field(m, 6);
     let meaning_field = field(m, 13);
@@ -210,36 +239,12 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
         ports::check(p, ports::Place::Formal, &boundary)?;
     }
     numbering?;
-    for (k, sources) in sig.lengths.iter().enumerate() {
-        if sources.is_empty() {
-            return Err(source_error(k, sources, "unbound length"));
-        }
-        for source in sources {
-            let found = match source {
-                Source::Operand { port, path } => {
-                    matches!(sig.operands.get(*port as usize),Some(OperandRule::One(p)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
-                }
-                Source::Result { port, path } => {
-                    matches!(sig.results.get(*port as usize),Some(ResultRule::One(p)|ResultRule::Repeat(p,_)) if p.ty.axis(path)==Ok(&Dim::Length(k as u64)))
-                }
-                Source::Setting(i) => {
-                    sig.settings.get(*i as usize) == Some(&SettingType::Length(k as u64))
-                }
-                // Version 1 has no registered fresh producer (§5.5).
-                Source::Fresh(_) => false,
-            };
-            if !found {
-                return Err(source_error(k, sources, "unbound length"));
-            }
-        }
-    }
-    if let Some((k, sites)) = sig.lengths.iter().enumerate().find(|(_, v)| v.len() > 1) {
-        return Err(source_error(k, sites, "multiple length sources"));
-    }
+    let registered = meaning(&name).map(|record| record.bytes());
+    check_sources(&sig, registered)?;
     boundary.scope.validate(&[])?;
     // Only built-in rules have a registration proof. Do not run a caller's
     // expressions, even to work out how many results a rule would emit.
-    let registered = meaning(&name).ok_or_else(unsupported)?.bytes();
+    let registered = registered.ok_or_else(unsupported)?;
     rules::check(m, &sig, registered)?;
     let mut deps = vec![];
     let mut add = |kind, digest: &[u8]| {
@@ -493,13 +498,63 @@ mod mutations {
             ],
         );
         let row = sum(1, &[&zero, &zero, &tuple(&[&zero])]);
-        for producer in [builtin, row] {
+        for (producer, expected) in [
+            (
+                builtin,
+                Fresh::Builtin {
+                    computation: "count".into(),
+                    inputs: vec![0],
+                    range: Range {
+                        low: Dim::Literal(0),
+                        high: None,
+                    },
+                    guard: Guard::WithinRange,
+                    fault: Fault::ShapeMismatch,
+                    site: 0,
+                },
+            ),
+            (
+                row,
+                Fresh::Row {
+                    row: 0,
+                    result: 0,
+                    path: vec![0],
+                },
+            ),
+        ] {
             let fresh = sum(3, &[&producer]);
             // An unavailable source also precedes a duplicate-source error.
             for sites in [tuple(&[&fresh]), tuple(&[first, &fresh])] {
                 let declarations = field_changed(lengths, 0, &sites);
                 let bad = field_changed(m, 4, &field_changed(sig, 4, &declarations));
-                refusal(&bad, "ShapeMismatch", "unbound length");
+                // The bytes are structural. Phase 4 checks availability
+                // against the registered meaning, before source count.
+                Value::read("meaning", &bad).unwrap();
+                let decoded = decode::signature(field(&bad, 4));
+                assert_eq!(
+                    decoded.lengths[0].last(),
+                    Some(&Source::Fresh(expected.clone()))
+                );
+                let e = definition(&bad).unwrap_err();
+                assert_eq!((e.name, e.reason), ("ShapeMismatch", "unbound length"));
+                let detail = e.source.unwrap();
+                assert_eq!(detail.binder, Some(0));
+                assert_eq!(detail.sites, decoded.lengths[0]);
+                if decoded.lengths[0].len() == 1 {
+                    // Exercise the same comparison with a matching declaration
+                    // without installing a new operation in this profile.
+                    check_sources(&decoded, Some(&bad)).unwrap();
+                    let mut different = decoded.clone();
+                    match &mut different.lengths[0][0] {
+                        Source::Fresh(Fresh::Builtin { site, .. }) => *site = 1,
+                        Source::Fresh(Fresh::Row { row, .. }) => *row = 1,
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(
+                        check_sources(&different, Some(&bad)).unwrap_err().reason,
+                        "unbound length"
+                    );
+                }
             }
         }
     }
