@@ -1,0 +1,29 @@
+# Transport-only local test vectors. No live authorization or model input.
+# In a separately authorized session replace each synthetic 32-byte prefix
+# with a fresh challenge. Compare each reply against the original request.
+# The remaining bytes are a little-endian u64 seed followed by 24 zeros.
+# One request at a time in the listed order. Require three matching replies
+# and a clean close. Never start a model, accept a command or retry a pair.
+version = 1
+allowed = ["echo"]
+reject = [
+    "unknown operation", "wrong frame length", "trailing bytes",
+    "wrong seed or order", "changed challenge", "nonzero padding",
+    "repeated request", "extra request", "changed reply", "missing reply",
+    "wrong request binding", "stale or absent grant", "unclean close",
+]
+
+[[pair]]
+seed = 211
+input = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fd300000000000000000000000000000000000000000000000000000000000000"
+reply = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fd300000000000000000000000000000000000000000000000000000000000000"
+
+[[pair]]
+seed = 222
+input = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3fde00000000000000000000000000000000000000000000000000000000000000"
+reply = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3fde00000000000000000000000000000000000000000000000000000000000000"
+
+[[pair]]
+seed = 232
+input = "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5fe800000000000000000000000000000000000000000000000000000000000000"
+reply = "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5fe800000000000000000000000000000000000000000000000000000000000000"

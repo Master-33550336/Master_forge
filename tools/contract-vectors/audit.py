@@ -1,0 +1,178 @@
+"""Read back complete records and audit the cases the bytes actually reach."""
+import json
+import math
+import struct
+import sys
+from pathlib import Path
+
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from schema import BASE, FIELDS, KINDS, LITERALS, cases
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def fields(raw):
+    require(len(raw) >= 8, 'short count')
+    count, = struct.unpack_from('<Q', raw)
+    require(count <= (len(raw) - 8) // 8, 'excessive count')
+    offset = 8
+    parts = []
+    for _ in range(count):
+        require(offset + 8 <= len(raw), 'short length')
+        size, = struct.unpack_from('<Q', raw, offset)
+        offset += 8
+        require(size <= len(raw) - offset, 'impossible length')
+        parts.append(raw[offset:offset + size])
+        offset += size
+    require(offset == len(raw), 'trailing byte')
+    return parts
+
+
+def local_checks(t, v):
+    if t == 'CutManifest':
+        end = 0
+        for span in v['ranges']:
+            require(span['start'] == end and span['end'] > end, 'range')
+            end = span['end']
+    if t == 'InputSlice':
+        require(v['start'] < v['end'], 'slice')
+    if t == 'Validation':
+        require(v['accepted'] + v['rejected'] + v['quarantined'] == v['framed'], 'total')
+        seen = set()
+        totals = {'Rejected': 0, 'Quarantined': 0}
+        for item in v['reasons']:
+            disposition, = item['disposition']
+            key = disposition, item['reason']
+            require(key not in seen, 'repeated reason')
+            seen.add(key)
+            totals[disposition] += item['count']
+        for name, count in totals.items():
+            require(count == v[name.lower()], 'disposition')
+        require(not v['quarantined'] or v['quarantine'] is not None, 'quarantine')
+        f = v['tolerance']
+        require(0 < f['denominator'] and f['numerator'] <= f['denominator'], 'fraction')
+
+
+def read(t, raw, coverage, site):
+    def child(kind, data, location=site):
+        return read(kind, data, coverage, location)
+
+    if t[0] in '*+%':
+        items = fields(raw)
+        require(items or t[0] != '+', 'empty required list')
+        values = [child(t[1:], item) for item in items]
+        if t[0] == '%':
+            for a, b in zip(items, items[1:]):
+                require(a != b, 'duplicate')
+                require(a < b, 'descending')
+        coverage.add((site, bool(items)))
+        return values
+    if t.startswith('?') or KINDS.get(t) == 'sum':
+        require(len(raw) >= 4, 'short tag')
+        tag, = struct.unpack_from('<I', raw)
+        arms = cases(t)
+        require(tag < len(arms), 'unknown tag')
+        name, target = arms[tag]
+        payload = fields(raw[4:])
+        require(len(payload) == bool(target), 'payload count')
+        if t.startswith('?'):
+            coverage.add((site, bool(tag)))
+            return child(target, payload[0]) if tag else None
+        coverage.add((t, name))
+        return [name, child(target, payload[0], (t, name))] if target else [name]
+    if KINDS.get(t) in ('record', 'tuple'):
+        parts = fields(raw)
+        if KINDS[t] == 'record':
+            require(parts and parts.pop(0) == (t + '@1').encode(), 'version')
+        require(len(parts) == len(FIELDS[t]), 'field count')
+        obj = {k: child(kind, part, (t, k)) for (k, kind), part in zip(FIELDS[t], parts)}
+        local_checks(t, obj)
+        return obj
+    if t in LITERALS:
+        require(raw == LITERALS[t].encode(), 'literal')
+        return LITERALS[t]
+    if t == 'text':
+        try:
+            return raw.decode()
+        except UnicodeDecodeError:
+            raise ValueError('utf8') from None
+    if t == 'bytes':
+        return '0x' + raw.hex()
+    width = dict(handle=16, uuid=16, digest=32, u32=4, bool=1, false=1).get(t, 8)
+    require(len(raw) == width, 'width')
+    if t in ('digest', 'uuid', 'handle'):
+        return '0x' + raw.hex()
+    if t in ('false', 'bool'):
+        require(raw[0] <= int(t == 'bool'), 'bool')
+        return bool(raw[0])
+    value, = struct.unpack({'u32': '<I', 'u64': '<Q', 'i64': '<q', 'f64': '<d'}[t], raw)
+    require(math.isfinite(value), 'finite')
+    return value
+
+
+def audit(positive, negative, encode):
+    required = set()
+    for t, entries in FIELDS.items():
+        for name, kind in entries:
+            if KINDS[t] == 'sum':
+                required.add((t, name))
+            if kind.startswith(('?', '*', '%', '+')):
+                required.add(((t, name), True))
+                if not kind.startswith('+'):
+                    required.add(((t, name), False))
+    coverage = set()
+    for row in positive:
+        t = row['record']
+        raw = bytes.fromhex(row['hex'])
+        actual = read(t, raw, coverage, t)
+        require(encode(t, actual) == raw, row['id'])
+        # Numeric equality alone would accept +0.0 for -0.0 and 1 for true.
+        require(json.dumps(actual) == json.dumps(row['value']), row['id'])
+    require(required <= coverage, f'uncovered fields or cases {required - coverage}')
+    for row in negative:
+        try:
+            read(row['record'], bytes.fromhex(row['hex']), set(), row['record'])
+        except ValueError as error:
+            require(str(error) == row['reason'], f"{row['id']} rejected for {error}")
+        else:
+            raise ValueError(f"accepted {row['id']}")
+
+
+def check_refusals(negative):
+    labels = {row['id'] for row in negative}
+    required = {'DataManifest.Quarantine.extra', 'DataManifest.Quarantine.short',
+                'DataManifest.DataSource.split.utf8', 'DataManifest.DataSource.split.missing'}
+    targets = set()
+    for t, kind in KINDS.items():
+        if kind == 'record':
+            for error in ('version', 'missing', 'extra', 'short_length', 'count', 'length', 'trailing'):
+                required.add(f'{t}.{t}.{error}')
+        if kind == 'sum':
+            targets.add((t, 'tag'))
+            targets.update((t, 'payload' if k else 'bare') for _, k in FIELDS[t])
+        for name, k in FIELDS.get(t, []):
+            for error in {'%': ['duplicate', 'descending'], '?': ['tag', 'bare', 'payload'],
+                          '+': ['empty']}.get(k[:1], []):
+                targets.add((t + '.' + name, error))
+    require(required <= labels, f'missing refusal tests {required - labels}')
+    actual = {label.split('.', 1)[1] for label in labels}
+    missing = {t + '.' + error for t, error in targets} - actual
+    require(not missing, f'missing rejection tests {missing}')
+
+
+if __name__ == '__main__':
+    from examples import encode
+
+    def rows(name):
+        path = BASE / 'vectors' / (name + '.jsonl')
+        return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+    positive, negative = rows('positive'), rows('negative')
+    audit(positive, negative, encode)
+    check_refusals(negative)
+    print(f'{len(positive)} positive, {len(negative)} negative')
