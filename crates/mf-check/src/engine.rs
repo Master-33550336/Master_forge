@@ -2,6 +2,7 @@
 //! a registry, a decoded candidate, a cached plan or a caller's verdict.
 use forge_decision::{Checks, Document, Plan, Registry, gate};
 use forge_decision_j2 as j2;
+use forge_decision_j3 as j3;
 
 const BOOLEAN: &str = j2::boolean::CHECK;
 
@@ -342,7 +343,7 @@ pub fn consume<'a>(receipts: &'a [NumericReceipt], required: &Requirements) -> D
     let delivered: Vec<_> = receipts.iter().map(|r| &r.0).collect();
     let fold = match required.revision {
         Revision::J1 => gate::consume,
-        Revision::J2 => j2::gate::consume,
+        Revision::J2 | Revision::J3 => j2::gate::consume,
     };
     let (status, items) = fold(&delivered, &required.items, &required.outputs);
     // The evaluator returns references to the original members. Join by
@@ -373,10 +374,12 @@ mod binding;
 mod evaluate;
 mod position;
 mod revision;
+mod rows;
 mod scope;
 pub use api::*;
 use mf_types::Diagnostic;
 pub use revision::*;
+pub use rows::{CutManifest, Cuts, OriginMissing, PolicyBinding};
 pub use scope::*;
 use std::collections::BTreeMap;
 
@@ -390,6 +393,20 @@ pub fn check(
     policy: &Policy,
     work: &Workload,
     ctx: &Context,
+) -> Result<Group, Diagnostic> {
+    check_rows(reference, candidate, policy, work, ctx, &[])
+}
+
+/// [`check`] for a group with outputs that were captured in parts. Observations
+/// and evidence stay the whole original documents. Each cut output gets one
+/// receipt, decided from all its rows, as without a cut.
+pub fn check_rows(
+    reference: &[Observation],
+    candidate: &[Observation],
+    policy: &Policy,
+    work: &Workload,
+    ctx: &Context,
+    cuts: &[Cuts],
 ) -> Result<Group, Diagnostic> {
     let run = &ctx.run;
     if run.workload != work.id
@@ -412,6 +429,7 @@ pub fn check(
     }
     let revision = Revision::named(&run.evaluator)?;
     revision.admits(policy)?;
+    let cuts = rows::select(revision, policy, cuts)?;
     let mut members = vec![];
     let mut rows = vec![];
     for side in [reference, candidate] {
@@ -513,7 +531,14 @@ pub fn check(
                     group: vec![],
                     committed: None,
                 });
-                let (receipt, index) = discrete(d, reference, candidate, &records, &key);
+                let cut = if revision < Revision::J3 {
+                    None
+                } else {
+                    let cuts = cuts.get(name).copied();
+                    rows::decide(d, reference, candidate, &records, &key, cuts)?
+                };
+                let (receipt, index) =
+                    cut.unwrap_or_else(|| discrete(d, reference, candidate, &records, &key));
                 receipts.push(record(receipt, Dispositions::default(), None, index));
             }
             Output::Continuous(spec) => {

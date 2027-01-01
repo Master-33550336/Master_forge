@@ -13,7 +13,7 @@ fn every_build_has_the_digest_of_its_sources() {
     assert!(pinned.contains(packages));
 
     let mut below = format!("packages {packages}\n");
-    for (revision, folder) in [("J1", "legacy"), ("J2", "j2")] {
+    for (revision, folder) in [("J1", "legacy"), ("J2", "j2"), ("J3", "j3")] {
         let root = checker.join(folder);
         let mut files: Vec<_> = fs::read_dir(root.join("src"))
             .unwrap()

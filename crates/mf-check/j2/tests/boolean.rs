@@ -282,7 +282,8 @@ fn the_shared_identity_sees_every_member() {
     let (t, f) = (flags(&[1], &[1]), flags(&[1], &[0]));
     let (p, q) = (map(&[("a", int(1))]), map(&[("a", int(2))]));
     let (x, y) = (int(1), text("z"));
-    let cases: Vec<(&[u8], Vec<&[u8]>, &[u8], &[u8])> = vec![
+    type Case<'a> = (&'a [u8], Vec<&'a [u8]>, &'a [u8], &'a [u8]);
+    let cases: Vec<Case<'_>> = vec![
         (&d, vec![], &t, &t),
         (&d, vec![], &t, &f),
         (&d, vec![], &f, &t),
