@@ -1358,3 +1358,40 @@ fn record_registered_size_checked_before_staging() {
     publication::assert_sync_count(Path::new("before stage"), 0);
     assert_unchanged(&mut s, Head::EMPTY, before);
 }
+
+#[test]
+fn record_upload_reservation_stops_growth_with_spare_quota() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let mut b = candidate(0, None);
+    let head = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &b).unwrap();
+    // The child reuses all dependencies. Only its manifest needs an upload.
+    b.1.parents.push(recorded_parent(&b.1));
+    b.1.generation = 1;
+    let path = s.files.path(recorded_parent(&b.1));
+    let before = s.files.measure().unwrap();
+    let unit = mf_os::storage_unit(&root.0).unwrap();
+    let reservation = record_reservation(&s, &b);
+    assert_eq!(reservation, 5 * unit);
+    // Some volumes charge no blocks for directories. On those, include
+    // the open upload directory in the simulated allocation too.
+    let extra = if mf_os::allocated(&fs::metadata(&s.files.objects).unwrap()).unwrap() == 0 {
+        5 * unit
+    } else {
+        4 * unit
+    };
+    assert!(before + reservation + extra < s.quota().unwrap());
+    let err = publication::with_rename_growth(path.parent().unwrap(), extra, || {
+        publish_candidate(&mut s, head, 72, "fixture", &b)
+    })
+    .unwrap_err();
+    assert!(!path.exists());
+    assert_unchanged(&mut s, head, before);
+    check_record(&mut s, 1);
+    assert_eq!(err.code.get(), 6053);
+    assert_eq!(
+        err.message,
+        "The upload exceeded its storage reservation. The published store is unchanged. Reserve more space for the upload."
+    );
+}
