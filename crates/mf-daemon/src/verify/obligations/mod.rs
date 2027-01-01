@@ -339,6 +339,7 @@ pub struct ObligationGraph {
     keys: BTreeMap<String, ObjectId>,
     subjects: BTreeMap<String, ObjectId>,
     scope: Scope,
+    sign_off_workload: Option<ObjectId>,
     contracts: Contracts,
     preset: Preset,
 }
@@ -623,6 +624,7 @@ pub fn obligations(
         keys: BTreeMap::new(),
         subjects: BTreeMap::new(),
         scope: Scope::default(),
+        sign_off_workload: None,
         contracts: contracts.clone(),
         preset,
     };
@@ -705,5 +707,11 @@ pub fn generate(root: &Node) -> Result<ObligationGraph, &'static str> {
 }
 
 pub fn reverify(prev: &ObligationGraph, new_root: &Node) -> Result<ObligationGraph, &'static str> {
-    prev.rebind(new_root, &prev.contracts, prev.preset, prev.scope)
+    prev.rebind(
+        new_root,
+        &prev.contracts,
+        prev.preset,
+        prev.scope,
+        prev.sign_off_workload,
+    )
 }

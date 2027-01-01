@@ -73,6 +73,11 @@ impl ObligationGraph {
         let obligation = self.key(id)?;
         let o = self.checks.get(id)?;
         let mut scope = self.scope;
+        if o.class == Class::SignOff
+            && let Some(workload) = self.sign_off_workload
+        {
+            scope.workload = workload;
+        }
         if !matches!(
             o.class,
             Class::Numerical | Class::Equivalence | Class::SignOff
@@ -104,10 +109,19 @@ impl ObligationGraph {
         contracts: &Contracts,
         preset: Preset,
         scope: Scope,
+        sign_off_workload: Option<ObjectId>,
     ) -> Result<Self, &'static str> {
         let mut next = obligations(root, contracts, preset)?;
         next.scope = scope;
+        next.sign_off_workload = sign_off_workload;
         for (id, o) in &self.checks {
+            // Even an identical digest can be current at a different generation.
+            // Require fresh resolution, including transitions to a legacy scope.
+            if o.class == Class::SignOff
+                && (self.sign_off_workload.is_some() || sign_off_workload.is_some())
+            {
+                continue;
+            }
             if let Some(binding) = self.binding(id)
                 && next.binding(id) == Some(binding)
             {
@@ -145,6 +159,7 @@ pub struct Receipt {
     binding: Binding,
     state: State,
     evidence: Evidence,
+    decision_generation: Option<u64>,
     #[cfg(test)]
     test_only: bool,
 }
@@ -252,7 +267,15 @@ impl Receipt {
             binding: g.binding(id).unwrap(),
             state,
             evidence,
+            decision_generation: None,
             test_only: true,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn test_sign_off(g: &ObligationGraph, id: &str, generation: u64) -> Self {
+        Self {
+            decision_generation: Some(generation),
+            ..Self::test(g, id, State::Unverified, Evidence::SignedReview)
         }
     }
     pub fn binding(&self) -> Binding {
@@ -270,6 +293,7 @@ impl Receipt {
 pub(super) enum Source {
     Delivery,
     Dispatch,
+    ResolvedSignOff,
 }
 
 impl ObligationGraph {
@@ -279,6 +303,33 @@ impl ObligationGraph {
     pub fn record(&mut self, id: &str, r: Receipt) -> Result<(), &'static str> {
         self.accept(id, r, Source::Delivery).map(|_| ())
     }
+    /// JOIN: the training verifier supplies the admitted trajectory bytes
+    /// and live decision generation from the same authority snapshot.
+    pub fn record_sign_off<'a>(
+        &mut self,
+        id: &str,
+        r: Receipt,
+        resolve: impl FnOnce(ObjectId) -> Option<(&'a [u8], u64)>,
+    ) -> Result<(), &'static str> {
+        if self
+            .checks
+            .get(id)
+            .is_none_or(|o| o.class != Class::SignOff)
+            || self.binding(id) != Some(r.binding)
+        {
+            return Err("Request sign-off for the current claim");
+        }
+        let digest = self
+            .sign_off_workload
+            .ok_or("Bind the training trajectory first")?;
+        let (bytes, generation) =
+            resolve(digest).ok_or("Resolve the current trajectory before sign-off")?;
+        if ObjectType::BLOB.id_of(bytes) != digest || r.decision_generation != Some(generation) {
+            return Err("Obtain a decision for the current trajectory and generation");
+        }
+        self.accept(id, r, Source::ResolvedSignOff).map(|_| ())
+    }
+
     // Return an interruption to the scheduler so that a budget stop also
     // applies to subsequent checks in this dispatch.
     pub(super) fn accept(
@@ -291,6 +342,12 @@ impl ObligationGraph {
             return Err("Request a receipt for the current claim");
         }
         let o = self.checks.get_mut(id).ok_or("Select a known obligation")?;
+        if o.class == Class::SignOff
+            && (self.sign_off_workload.is_some() || r.decision_generation.is_some())
+            && !matches!(source, Source::ResolvedSignOff)
+        {
+            return Err("Resolve the current trajectory and generation before sign-off");
+        }
         if o.route == Route::Unresolved || o.failed_rule() {
             return Err("Resolve the missing route or use the whole claim");
         }
@@ -406,11 +463,17 @@ mod tests {
             ..Scope::default()
         };
         let next = g
-            .rebind(&width5(4), &g.contracts, Preset::Balanced, scope)
+            .rebind(&width5(4), &g.contracts, Preset::Balanced, scope, None)
             .unwrap();
         assert_eq!(next.status("x/shape"), Some(&State::Proven));
         let next = g
-            .rebind(&width5(4), &g.contracts, Preset::Strict, Scope::default())
+            .rebind(
+                &width5(4),
+                &g.contracts,
+                Preset::Strict,
+                Scope::default(),
+                None,
+            )
             .unwrap();
         assert_eq!(next.status("x/shape"), Some(&State::Unverified));
     }

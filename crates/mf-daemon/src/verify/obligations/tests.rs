@@ -743,7 +743,7 @@ fn executable_claims_rebind_every_input() {
         },
         Scope { oracle: x, ..base },
     ] {
-        let next = g.rebind(&n, &db, Preset::Frontier, scope).unwrap();
+        let next = g.rebind(&n, &db, Preset::Frontier, scope, None).unwrap();
         for id in claims {
             assert!(next.checks[id].receipts().is_empty());
             assert_eq!(next.status(id), Some(&State::Unverified));
@@ -776,4 +776,91 @@ fn only_causality_consumers_reach_the_fallback() {
             assert_eq!(g.checks[&format!("x.out/{name}")].selectors(), ["*", "out"]);
         }
     }
+}
+
+#[test]
+fn trajectory_only_scopes_frontier_consent() {
+    let n = Node::new("x", Kind::Token, 4, 4, vec![])
+        .with_rewrites(vec![Rewrite::Insert])
+        .unwrap();
+    let mut db = Contracts::default();
+    let mut c = Contract::standard(false);
+    c.clauses.insert(Clause::Numeric("out".into()));
+    let key = db.put_contract(c).unwrap();
+    db.attach(n.subject(), key).unwrap();
+    let base = obligations(&n, &db, Preset::Frontier).unwrap();
+    let digest = |bytes: &[u8]| ObjectType::BLOB.id_of(bytes);
+    let first = digest(b"first trajectory");
+    let second = digest(b"changed budget");
+    let sign = "x/sign_off";
+    let numeric = "x.out/numeric";
+    let eq = "x.out/equivalence.insert_identity";
+    let mut histories = Vec::new();
+    for workload in [digest(b"workload a"), digest(b"workload b")] {
+        let scope = Scope {
+            workload,
+            ..Scope::default()
+        };
+        let mut old = obligations(&n, &db, Preset::Frontier).unwrap();
+        old.scope = scope;
+        let absent = base.rebind(&n, &db, Preset::Frontier, scope, None).unwrap();
+        let mut g = absent
+            .rebind(&n, &db, Preset::Frontier, scope, Some(first))
+            .unwrap();
+        for id in old.checks.keys() {
+            let mut expected = old.binding(id).unwrap();
+            assert_eq!(absent.binding(id), Some(expected));
+            if id == sign {
+                assert_eq!(expected.scope.workload, workload);
+                expected.scope.workload = first;
+            }
+            assert_eq!(g.binding(id), Some(expected));
+        }
+        for id in [numeric, eq] {
+            let receipt = Receipt::test(
+                &g,
+                id,
+                State::EmpiricallyValidated,
+                Evidence::Eve {
+                    workload: true,
+                    numerical: true,
+                },
+            );
+            assert_eq!(receipt.binding().scope.workload, workload);
+            g.record(id, receipt).unwrap();
+        }
+        let consent = Receipt::test_sign_off(&g, sign, 3);
+        assert!(g.record(sign, consent.clone()).is_err());
+        for current in [
+            None,
+            Some((&b"wrong"[..], 3)),
+            Some((&b"first trajectory"[..], 4)),
+        ] {
+            assert!(
+                g.record_sign_off(sign, consent.clone(), |_| current)
+                    .is_err()
+            );
+            assert!(g.checks[sign].receipts().is_empty());
+        }
+        g.record_sign_off(sign, consent.clone(), |id| {
+            assert_eq!(id, first);
+            Some((&b"first trajectory"[..], 3))
+        })
+        .unwrap();
+        assert_eq!(g.checks[sign].receipts(), std::slice::from_ref(&consent));
+        let same = reverify(&g, &n).unwrap();
+        assert_eq!(same.binding(sign), g.binding(sign));
+        assert!(same.checks[sign].receipts().is_empty());
+        let mut changed = g
+            .rebind(&n, &db, Preset::Frontier, scope, Some(second))
+            .unwrap();
+        assert_eq!(changed.binding(sign).unwrap().scope.workload, second);
+        assert!(changed.checks[sign].receipts().is_empty());
+        assert!(changed.record(sign, consent).is_err());
+        for id in [numeric, eq] {
+            assert_eq!(changed.checks[id].receipts(), g.checks[id].receipts());
+        }
+        histories.push(changed.checks[numeric].receipts()[0].clone());
+    }
+    assert_ne!(histories[0], histories[1]);
 }
