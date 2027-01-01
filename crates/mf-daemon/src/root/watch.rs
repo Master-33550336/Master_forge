@@ -56,7 +56,9 @@ impl Stream for Events {
         let Some(read) = self.pending.as_mut() else {
             return Poll::Ready(None);
         };
-        let result = std::task::ready!(Pin::new(read).poll(cx));
+        let Poll::Ready(result) = Pin::new(read).poll(cx) else {
+            return Poll::Pending;
+        };
         self.pending = None;
         let item = match result {
             Ok(Ok((_, None))) => return Poll::Ready(None),
