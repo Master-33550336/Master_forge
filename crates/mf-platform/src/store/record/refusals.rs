@@ -237,3 +237,28 @@ fn bounded_expansion() {
     assert_eq!(a.measure(id, 0), Err(Error::Limit));
     assert!(a.measure(id, MAX_OBJECT).is_ok());
 }
+
+#[test]
+fn strict_before_port_link() {
+    let mut a = Archive::new();
+    for line in include_str!("../../../../../schemas/air-se3/vectors/objects.jsonl").lines() {
+        let mut fields = line.split('"');
+        let bytes = fields.nth(3).unwrap();
+        let key = fields.nth(3).unwrap();
+        let kind = fields.nth(3).unwrap();
+        let ty = ObjectType::ALL
+            .into_iter()
+            .find(|t| t.name() == kind)
+            .unwrap();
+        assert_eq!(a.put(ty, unhex(bytes)).unwrap(), id(key));
+    }
+
+    // The two single faults and their pair from the storage refusal vectors.
+    // Key 11, port 1 names the last strict result even with an i32 label.
+    let strict = id("5e3773f9883e5e9d12a843e36bb3b4b11b9a01098a8d55bf7e64c333aac2f4ef");
+    let port = id("b494393151a2cb055316444a18fcacd085796df2a8cb402f8c8b2d524f1b551a");
+    let both = id("8c9346a951df69b9ef0e61263c225c53b6c5f394e3ac6837680a077bdf6eee78");
+    assert_eq!(read(&a, strict), STRICT);
+    assert_eq!(read(&a, port), LINK);
+    assert_eq!(read(&a, both), STRICT);
+}

@@ -447,24 +447,27 @@ fn target(values: &Values, id: ObjectId) -> Result<ObjectId> {
 }
 impl WireLink {
     fn resolve(&self, r: &Region, shared: &[usize], exits: bool) -> Result<Link> {
-        if self.port == Some(0) {
-            return Err(LINK);
-        }
         let i = usize::try_from(self.key >> 3).map_err(|_| LINK)?;
         let port = usize::try_from(self.port.unwrap_or(0)).map_err(|_| LINK)?;
-        let source = match (self.key >> 1) & 3 {
+        let kind = (self.key >> 1) & 3;
+        let source = match kind {
             0 if port == 0 => Link::Parameter(i),
-            1 if i > 0 => {
-                let index = r.rows.len().checked_sub(i).ok_or(LINK)?;
-                if !exits && shared.binary_search(&index).is_ok() {
-                    return Err(LINK);
-                }
-                Link::Result(index, port)
-            }
-            2 if !exits => Link::Result(*shared.get(i).ok_or(LINK)?, port),
+            1 if i > 0 => Link::Result(r.rows.len().checked_sub(i).ok_or(LINK)?, port),
+            2 => Link::Result(*shared.get(i).ok_or(LINK)?, port),
             _ => return Err(LINK),
         };
-        if self.schema != r.port(source, r.rows.len())? {
+        let actual = r.port(source, r.rows.len())?;
+        if is_strict(actual) {
+            return Err(STRICT);
+        }
+        if (exits && kind == 2) || self.schema != actual || self.port == Some(0) {
+            return Err(LINK);
+        }
+        if let Link::Result(index, _) = source
+            && !exits
+            && kind == 1
+            && shared.binary_search(&index).is_ok()
+        {
             return Err(LINK);
         }
         Ok(source)
@@ -513,38 +516,49 @@ impl Head {
         let yields = boundary(&self.boundary)?;
         let strict = region.parameters.last().is_some_and(|p| is_strict(p));
         let exits = links(values, self.exits)?;
-        if strict != yields.last().is_some_and(|p| is_strict(p))
-            || exits.iter().any(|l| is_strict(&l.schema))
-        {
+        if strict != yields.last().is_some_and(|p| is_strict(p)) {
             return Err(STRICT);
         }
         for row in &packed {
             if row.strict && !strict
                 || row.strict != row.results.last().is_some_and(|p| is_strict(p))
-                || links(values, row.inputs)?
-                    .iter()
-                    .any(|l| is_strict(&l.schema))
             {
                 return Err(STRICT);
             }
         }
         let mut shared = vec![];
         let mut gap_hashes = vec![];
-        let mut previous = 0usize;
-        for v in &gaps.leaves {
+        // Strict spelling precedes every link error across the whole region.
+        // Keep scanning for explicit token references even after a bad gap or link.
+        let mut bad_link = false;
+        let mut previous = 0u64;
+        'pages: for v in &gaps.leaves {
             let Value::Gaps(list) = v else {
                 return Err(TREE);
             };
             for &n in list {
-                let step = usize::try_from(n).map_err(|_| LINK)?;
-                previous = previous.checked_add(step).ok_or(LINK)?;
-                if step == 0 || previous > packed.len() {
-                    return Err(LINK);
+                previous = previous.saturating_add(n);
+                if previous > packed.len() as u64 {
+                    bad_link = true;
+                    break 'pages;
                 }
-                shared.push(previous - 1);
+                bad_link |= n == 0;
+                // A zero first gap has no target. Preserve its slot as out of range.
+                shared.push((previous as usize).checked_sub(1).unwrap_or(packed.len()));
                 gap_hashes.push(gap_hash(n));
             }
         }
+        let mut resolve = |list: &[WireLink], r: &Region, exits| -> Result<Vec<Link>> {
+            let mut out = Vec::with_capacity(list.len());
+            for link in list {
+                match link.resolve(r, &shared, exits) {
+                    Ok(source) => out.push(source),
+                    Err(LINK) => bad_link = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(out)
+        };
         let mut token = region
             .parameters
             .len()
@@ -552,10 +566,7 @@ impl Head {
             .filter(|_| strict)
             .map(Link::Parameter);
         for (i, row) in packed.iter().enumerate() {
-            let mut inputs: Vec<_> = links(values, row.inputs)?
-                .iter()
-                .map(|l| l.resolve(&region, &shared, false))
-                .collect::<Result<_>>()?;
+            let mut inputs = resolve(links(values, row.inputs)?, &region, false)?;
             if row.strict {
                 inputs.push(token.ok_or(STRICT)?);
                 token = Some(Link::Result(i, row.results.len() - 1));
@@ -574,12 +585,9 @@ impl Head {
                 inputs,
             });
         }
-        region.exits = exits
-            .iter()
-            .map(|l| l.resolve(&region, &shared, true))
-            .collect::<Result<_>>()?;
+        region.exits = resolve(exits, &region, true)?;
         region.exits.extend(token);
-        if region.exits.len() != yields.len() || region.shared() != shared {
+        if bad_link || region.exits.len() != yields.len() || region.shared() != shared {
             return Err(LINK);
         }
         region.order()?;
@@ -789,6 +797,39 @@ mod tests {
         assert_eq!(check_cycle(&open, profile()), Err(Error::Cyclic));
         open.remove(&profile());
         assert_eq!(check_cycle(&open, profile()), Ok(()));
+    }
+    fn strict_port() -> Data {
+        let ty = [2u32.to_le_bytes().as_slice(), &tuple(&[&[0; 12]])].concat();
+        tuple(&[&ty, &[0; 12], &[0; 12]])
+    }
+    #[test]
+    fn strict_exit_targets() {
+        let (_, mut r) = super::super::tests::chain(4, 0);
+        let token = strict_port();
+        r.parameters.push(token.clone());
+        r.rows[3].results.push(token.clone());
+        // Gap 4 maps shared slot 0 to the final row. Only port 1 is strict.
+        let exit = |key, port, schema| WireLink { key, port, schema }.resolve(&r, &[3], true);
+        assert_eq!(exit(11, Some(1), token.clone()), Err(STRICT));
+        assert_eq!(exit(4, None, r.rows[3].results[0].clone()), Err(LINK));
+        assert_eq!(exit(13, Some(1), token.clone()), Err(LINK)); // absent slot 1
+        assert_eq!(exit(5, Some(1), token), Err(STRICT));
+    }
+    #[test]
+    fn strict_operand_targets() {
+        let (_, mut r) = super::super::tests::chain(1, 0);
+        let token = strict_port();
+        r.parameters.push(token.clone());
+        r.rows[0].results.push(token.clone());
+        let operand = |key, port, schema| WireLink { key, port, schema };
+        let plain = &r.parameters[0];
+        // Parameter 1, previous result 1, shared result 1.
+        for (key, port, shared) in [(8, None, &[][..]), (11, Some(1), &[]), (5, Some(1), &[0])] {
+            let link = operand(key, port, plain.clone());
+            assert_eq!(link.resolve(&r, shared, false), Err(STRICT), "key {key}");
+        }
+        // A strict label on a plain parameter does not name the token.
+        assert_eq!(operand(0, None, token).resolve(&r, &[], false), Err(LINK));
     }
     #[test]
     fn wrong_cut_with_fresh_ids() {
