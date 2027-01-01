@@ -3,7 +3,7 @@ from copy import deepcopy
 import struct
 
 from examples import encode
-from schema import FIELDS, KINDS, LITERALS, cases, frame
+from schema import FIELDS, KINDS, LITERALS, version, cases, frame
 
 
 def walk(t, v, path='', site=None):
@@ -24,9 +24,13 @@ def walk(t, v, path='', site=None):
 
 def defects(t, v, path):
     if KINDS.get(t) == 'record':
-        header = (t + '@1').encode()
+        header = version(t)
         parts = [header] + [encode(kind, v[key]) for key, kind in FIELDS[t]]
         yield 'version', 'version', frame([header[:-1] + b'2', *parts[1:]])
+        if t in ('PreviewRecord', 'ConsentRecord'):
+            yield 'table_name', 'version', frame([(t + '@1').encode(), *parts[1:]])
+            yield 'unversioned', 'version', frame(parts[1:])
+            yield 'wrapped', 'field count', frame([header, frame(parts[1:])])
         if not path:
             raw = frame(parts)
             yield 'missing', 'field count', frame(parts[:-1])
