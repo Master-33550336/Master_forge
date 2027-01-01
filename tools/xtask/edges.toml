@@ -138,6 +138,8 @@ tests = ["mf-client", "mf-sdk"]
 "schemas/ops" = ["mf-air", "mf-client", "proposal-harness"]
 "schemas/library" = ["mf-air", "mf-client", "mf-sdk", "proposal-harness"]
 "schemas/recorded" = ["mf-wire", "mf-platform", "mf-client", "mf-sdk", "mf-worker", "mf-eve", "mf-os"]
+"schemas/air-se3" = ["mf-air", "mf-platform"]
+"schemas/air-storage" = ["mf-platform"]
 
 [licences]
 # Share-alike licences are refused anywhere in the locked graph (licence rule, point 1).
