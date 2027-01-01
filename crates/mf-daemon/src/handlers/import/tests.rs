@@ -41,6 +41,12 @@ fn packed_weights_bind_the_tensor_name_and_both_digests() {
     assert!(check_packed("w", &record[1..], &stored).is_err());
     assert!(check_packed("w", &record, &stored[1..]).is_err());
     assert!(check_packed("w", &record, &hex("783f01")).is_err());
+    // A name is counted in UTF-8 bytes. Exercise both lengths of the prefix.
+    let port = "λ".repeat(64);
+    let mut wide = record.clone();
+    wide.splice(19..21, [0x80, 0x01].into_iter().chain(port.bytes()));
+    assert!(check_packed(&port, &wide, &stored).is_ok());
+    assert!(check_packed(&port[..126], &wide, &stored).is_err());
     let mut wrong = record;
     *wrong.last_mut().unwrap() ^= 1;
     assert!(check_packed("w", &wrong, &stored).is_err());
