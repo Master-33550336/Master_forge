@@ -52,6 +52,17 @@ fn check(fields: &[&str]) -> Result<String, se3::Error> {
             }
             hex(&g.view()?)
         }
+        "floor" => {
+            use mf_air::DType::*;
+            let dtype = |text: &str| {
+                [F64, F32, BF16, F16, F8E4M3, F8E5M2]
+                    .into_iter()
+                    .find(|d| format!("{d:?}").eq_ignore_ascii_case(text))
+                    .unwrap()
+            };
+            let held = dtype(kind).with_floor(dtype(fields[5])).unwrap();
+            format!("{held:?}").to_lowercase()
+        }
         "value" => accepted(Value::read(kind, &data)?.encode() == data),
         "swap" => {
             let before = bytes(fields[5]);
@@ -74,6 +85,25 @@ fn check(fields: &[&str]) -> Result<String, se3::Error> {
             assert_eq!(hex(g.root()), kind);
             assert_eq!(g.encode(), data);
             hex(&g.view()?)
+        }
+        "roll" => {
+            let mut rights = se3::Approvals::default();
+            rights
+                .promises
+                .insert(*se3::meaning("core.tensor/roll@1").unwrap().digest());
+            accepted(se3::read_with_approvals(&data, &[pin], &rights)?.encode() == data)
+        }
+        "padded" => {
+            let mut input = vec![0; fields[5].parse().unwrap()];
+            input[..data.len()].copy_from_slice(&data);
+            accepted(se3::inspect(&input)?.encode() == input)
+        }
+        "submission" => {
+            let mut program = nested::program(64, 0, 17);
+            let root = program.regions.last_mut().unwrap();
+            root.rows[0].operation = kind.into();
+            program.encode(&[pin], &se3::Approvals::default())?;
+            accepted(true)
         }
         "program" => accepted(se3::read_program(&data, &[pin])?.encode() == data),
         _ => panic!("unknown test entry point {mode}"),
