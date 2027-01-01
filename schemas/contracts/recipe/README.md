@@ -47,13 +47,16 @@ Match OrderedSchema to the decoded records. Refuse every other pairing.
   empty row between them. A final delimiter adds no row. Keep a final
   unterminated row. Text is exact UTF-8 after the declared transform.
   Quarantine malformed text. Raw spans include delimiters.
-* A present header carries the ordered column names. Consume one matching
-  header before counting rows. A missing or mismatched header refuses the
-  source. The source content digest covers its bytes. The first data row
-  has ordinal zero. Split Wine CSV on semicolons. Convert each decimal
-  to f64, rounding to nearest with ties to even. An empty, malformed or
-  non-finite field quarantines the row. Check the resulting numeric record
-  against the declared dtype and shape.
+* A present header declares the ordered cells as raw bytes between
+  semicolons, quotes included. Compare each cell byte for byte. There is
+  no quoting grammar. The Wine header quotes every name. A missing header
+  or any difference, including omitted quotes, refuses the source by name.
+  Consume the header before counting rows. The source content digest
+  covers its bytes. The first data row has ordinal zero.
+* Split Wine CSV on semicolons. A double quote in a data cell quarantines
+  the row. Convert each decimal to f64, rounding to nearest with ties to
+  even. An empty, malformed or non-finite field quarantines the row.
+  Check the resulting numeric record against the declared dtype and shape.
 * Raw Numeric uses fixed-width little-endian row-major words of the declared
   dtype and shape. A normalized numeric record is a tuple of ASCII
   numeric/1, ASCII dtype, a counted list of u64 dimensions and one byte
