@@ -609,3 +609,138 @@ fn a_cut_keeps_the_position_of_the_first_failure() {
     }
     assert!(failures > 1000);
 }
+
+/// One small policy and every single change of it.
+fn definitions() -> Vec<Vec<u8>> {
+    let base = || {
+        let d = |name| match discrete(name, "tokens", "int8", &[3]) {
+            Output::Discrete(d) => d,
+            Output::Continuous(_) => unreachable!(),
+        };
+        let c = Continuous {
+            name: "x".into(),
+            reference_dtype: "float64".into(),
+            candidate_dtype: "float32".into(),
+            shape: vec![2],
+            expect_nonfinite: false,
+            bound_id: None,
+            checks: vec![Check::AccuracyTarget {
+                metric: Metric::AbsoluteL2,
+                threshold: 0.5,
+                units: "u".into(),
+            }],
+        };
+        (c, d("t"), d("z"))
+    };
+    let make = |id: &str, version, (c, t, z): (Continuous, Discrete, Discrete)| {
+        let outputs = vec![
+            Output::Continuous(c),
+            Output::Discrete(t),
+            Output::Discrete(z),
+        ];
+        Policy::new(id, version, outputs).unwrap().definition()
+    };
+    let number = |change: fn(&mut Continuous)| {
+        let mut all = base();
+        change(&mut all.0);
+        make("p", 200, all)
+    };
+    let ids = |change: fn(&mut Discrete)| {
+        let mut all = base();
+        change(&mut all.1);
+        make("p", 200, all)
+    };
+    let target = |metric, threshold, units: &str| {
+        let mut all = base();
+        all.0.checks = vec![Check::AccuracyTarget {
+            metric,
+            threshold,
+            units: units.into(),
+        }];
+        make("p", 200, all)
+    };
+    let screen = |id: &str, threshold, joint, device: &str| {
+        let mut all = base();
+        all.0.checks = vec![Check::EmpiricalScreen {
+            calibration: Calibration {
+                id: id.into(),
+                workload: Workload {
+                    device: device.into(),
+                    ..work()
+                },
+                threshold,
+            },
+            joint,
+        }];
+        make("p", 200, all)
+    };
+    let (c, t, z) = base();
+    vec![
+        make("p", 200, base()),
+        make("q", 200, base()),
+        make("p", 201, base()),
+        make("p", 200, (c, z, t)),
+        number(|c| c.name = "y".into()),
+        number(|c| c.reference_dtype = "float32".into()),
+        number(|c| c.candidate_dtype = "float64".into()),
+        number(|c| c.shape = vec![1, 2]),
+        number(|c| c.expect_nonfinite = true),
+        number(|c| c.bound_id = Some("b".into())),
+        number(|c| c.checks.push(Check::WithinCertifiedBound)),
+        number(|c| {
+            c.checks = vec![Check::ScheduleConformance {
+                schedule: "s".into(),
+            }]
+        }),
+        target(Metric::RelativeL2, 0.5, "u"),
+        target(Metric::AbsoluteL2, 0.25, "u"),
+        target(Metric::AbsoluteL2, 0.5, "v"),
+        screen("k", 0.5, false, "cpu"),
+        screen("l", 0.5, false, "cpu"),
+        screen("k", 0.25, false, "cpu"),
+        screen("k", 0.5, true, "cpu"),
+        screen("k", 0.5, false, "mps"),
+        ids(|d| d.name = "s".into()),
+        ids(|d| d.check = "argmax".into()),
+        ids(|d| d.declaration = vec![]),
+        ids(|d| d.accepted_scopes = vec![]),
+    ]
+}
+
+#[test]
+fn a_policy_has_one_definition() {
+    let all = definitions();
+    assert_eq!(all, definitions());
+    let different: std::collections::BTreeSet<_> = all.iter().collect();
+    assert_eq!(different.len(), all.len());
+
+    // The same bytes framed here, field by field.
+    let text = |s: &str| frame(b's', s.as_bytes());
+    let list = |parts: &[Vec<u8>]| frame(b'l', &parts.concat());
+    let ids = |name: &str| {
+        let declaration = [field("dtype", text("int8")), field("shape", dims(&[3]))];
+        list(&[
+            text(name),
+            text("tokens"),
+            frame(b'y', &frame(b'm', &declaration.concat())),
+            list(&[text("exact")]),
+        ])
+    };
+    let criterion = [
+        text("AbsoluteL2"),
+        frame(b'y', &0.5f64.to_le_bytes()),
+        text("u"),
+    ];
+    let number = list(&[
+        text("x"),
+        text("float64"),
+        text("float32"),
+        dims(&[2]),
+        frame(b'b', &[0]),
+        frame(b'n', &[]),
+        list(&[list(&[text("AccuracyTarget"), list(&criterion)])]),
+    ]);
+    let outputs = list(&[number, ids("t"), ids("z")]);
+    let version = frame(b'i', &[0, 200]);
+    assert_eq!(all[0], list(&[text("p"), version, outputs]));
+}

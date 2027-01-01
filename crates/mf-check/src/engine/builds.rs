@@ -11,7 +11,7 @@ pub(super) const LIBRARIES: [&str; 3] = [
 /// Each library together with the front of the checker. The front computes
 /// numbers, scopes and positions, so a change to it is a new build as well.
 pub(super) const BUILDS: [&str; 3] = [
-    "010a5ac92caa274a0c5faffda08f48a6e7feda07441ef1ff5f186c21dccc8111",
-    "22196b86d011d95aaa9def724919d3e7738d1e1839e7ea9012062d8c1c98f045",
-    "69cd0f5d72880f0f83c7b418df2060c696b75923afdb1adbe0fe7d533c91b87c",
+    "c8159ac8f73bcc0f3cc52d2d7787679d163dfc6eda1077a0bd29c253540cc3cd",
+    "2bccfbf1c6fc8ae375e7439d1dbfeca3279fd1d34b9e130ed612218b30573192",
+    "cc93e0d4bee25b33040c3e544a9af7363cc630c211767db8738967d30765ba83",
 ];
