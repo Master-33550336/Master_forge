@@ -221,7 +221,7 @@ impl Snapshot {
     }
 }
 
-pub(super) fn project_key(db: &Connection, domain: i64, project: ProjectId) -> Result<Option<i64>> {
+pub(crate) fn project_key(db: &Connection, domain: i64, project: ProjectId) -> Result<Option<i64>> {
     db.query_row(
         "SELECT id FROM project WHERE domain=? AND external=?",
         params![domain, project.raw() as i64],
@@ -281,9 +281,13 @@ impl Store {
         migration::upgrade(&mut db, &path, &quotas, conflict, managed, config.room)?;
         if !managed
             || !db
-                .query_row("SELECT EXISTS(SELECT 1 FROM writer_scope)", [], |r| {
-                    r.get::<_, bool>(0)
-                })
+                // An interrupted creation can already have a project. Leave its
+                // domain untouched until the broker checks the exact pair.
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM writer_scope) OR EXISTS(SELECT 1 FROM project)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
                 .map_err(sql)?
         {
             let id = files.domain.raw() as i64;
@@ -355,13 +359,20 @@ impl Store {
 
     pub fn create_project(&mut self, project: ProjectId) -> Result<()> {
         self.reap();
-        commit::write_new(
-            &self.db,
-            self.config.room,
-            "project",
-            "INSERT INTO project(domain,external,label,manifest_version) VALUES(?,?,'',1)",
-            params![self.domain(), project.raw() as i64],
-        )
+        let domain = self.domain();
+        let tx = self.db.transaction().map_err(sql)?;
+        let before = self.config.room.begin(&tx)?;
+        Self::insert_project(&tx, domain, project)?;
+        self.config.room.end(&tx, before)?;
+        tx.commit().map_err(sql)?;
+        cut("after project");
+        Ok(())
+    }
+
+    pub(crate) fn insert_project(db: &Connection, domain: i64, project: ProjectId) -> Result<i64> {
+        cut("before project");
+        db.query_row("INSERT INTO project(domain,external,label,manifest_version) VALUES(?,?,'',1) RETURNING id",
+            params![domain,project.raw() as i64],|r|r.get(0)).map_err(sql)
     }
 
     pub fn put(

@@ -71,6 +71,11 @@ operations! {
     Effect "effect",
     #[cfg(test)]
     WithdrawRead "withdraw read",
+    StageIntent "stage intent",
+    CommitIntent "commit intent",
+    ReceiptOf "receipt of",
+    Events "events",
+    View "view",
 }
 impl Operation {
     /// What it uses the catalog for. Only a closing write may use the space that
@@ -105,6 +110,8 @@ impl Operation {
             | Self::Submit
             | Self::Publish
             | Self::Seal
+            | Self::StageIntent
+            | Self::CommitIntent
             | Self::SealReplay => Purpose::New,
             // It takes nothing away. A decision checks the deadline again.
             Self::ExpireReviews => Purpose::New,
@@ -117,6 +124,9 @@ impl Operation {
             | Self::Campaign
             | Self::RunningPin
             | Self::Budget
+            | Self::ReceiptOf
+            | Self::Events
+            | Self::View
             | Self::Holds => Purpose::Read,
             // A check before any other effect. A stop checks its right itself.
             Self::RightRead
@@ -216,6 +226,11 @@ fn stored_names_never_change() {
         "RIGHT_POLICY_ADMIN",
         "effect",
         "withdraw read",
+        "stage intent",
+        "commit intent",
+        "receipt of",
+        "events",
+        "view",
     ];
     let sorted = |mut names: Vec<&'static str>| {
         names.sort();

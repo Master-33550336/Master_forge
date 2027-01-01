@@ -108,7 +108,10 @@ fn strict() -> Port {
 #[derive(Default)]
 struct Builder {
     records: BTreeMap<Key, Record>,
-    boundaries: BTreeMap<Digest, region::Summary>,
+    // Two submissions can become identical after pruning. Each may also
+    // be used both with and without a forced passthrough token.
+    submitted: BTreeMap<(usize, Digest), region::Summary>,
+    retained: BTreeMap<Digest, region::Summary>,
     signatures: BTreeMap<Digest, Signature>,
     ids: BTreeMap<usize, Digest>,
 }
@@ -128,10 +131,10 @@ impl Builder {
         let semantics = field(m, 13);
         if tag(semantics) == 2 {
             let body = digest(arg(semantics, 0));
-            if !self.boundaries.contains_key(&body) {
+            if !self.retained.contains_key(&body) {
                 let tree = assemble(body, &[])?;
                 let summaries = regions(&tree, false)?;
-                self.boundaries.extend(summaries);
+                self.retained.extend(summaries);
             }
         }
         self.signatures.insert(*rec.digest(), sig);
@@ -140,8 +143,8 @@ impl Builder {
     }
     // An otherwise non-strict child of a forced branch has a passthrough.
     // Its uses outside that branch still refer to the unmodified child.
-    fn force(&mut self, id: Digest) -> Result<Digest> {
-        if self.boundaries[&id].token {
+    fn force(&mut self, index: usize, id: Digest) -> Result<Digest> {
+        if self.submitted[&(index, id)].token {
             return Ok(id);
         }
         let b = self.records[&(Tag::Region, id)].bytes();
@@ -173,9 +176,14 @@ impl Builder {
         )?;
         self.insert(p);
         let new = self.insert(forced);
-        let mut summary = self.boundaries[&id].clone();
+        let mut summary = self.retained[&id].clone();
         summary.token = true;
-        self.boundaries.insert(new, summary);
+        self.retained.insert(new, summary);
+        if !self.submitted.contains_key(&(index, new)) {
+            let mut forced = self.submitted[&(index, id)].clone();
+            forced.token = true;
+            self.submitted.insert((index, new), forced);
+        }
         Ok(new)
     }
 
@@ -241,16 +249,18 @@ impl Builder {
         let mut takes_token = false;
         let mut nodes = vec![];
         let mut literals = vec![];
-        let resolve = |source: Input, nodes: &[Digest]| -> Result<(Reference, Type)> {
+        let mut prepared = vec![];
+        let mut choices = operation::Choices::default();
+        let resolve = |source: Input, nodes: &[Digest]| -> Result<Reference> {
             Ok(match source {
-                Input::Parameter(i) => (
-                    Reference((Tag::Parameter, *ids.get(i).ok_or_else(dangling)?), 0),
-                    r.parameters[i].ty.clone(),
-                ),
-                Input::Result(i, k) => (
-                    Reference((Tag::Node, *nodes.get(i).ok_or_else(dangling)?), k),
-                    r.rows[i].results.get(k).ok_or_else(dangling)?.ty.clone(),
-                ),
+                Input::Parameter(i) => {
+                    Reference((Tag::Parameter, *ids.get(i).ok_or_else(dangling)?), 0)
+                }
+                Input::Result(i, k) => {
+                    let d = *nodes.get(i).ok_or_else(dangling)?;
+                    r.rows[i].results.get(k).ok_or_else(dangling)?;
+                    Reference((Tag::Node, d), k)
+                }
             })
         };
         for n in &r.rows {
@@ -284,10 +294,14 @@ impl Builder {
                 })
                 .collect::<Result<Vec<_>>>()?;
             if matches!(name, "switch" | "while")
-                || name == "cond" && children.iter().any(|i| self.boundaries[i].strict)
+                || name == "cond"
+                    && n.children
+                        .iter()
+                        .zip(&children)
+                        .any(|(&i, &id)| self.submitted[&(i, id)].strict)
             {
-                for child in &mut children {
-                    *child = self.force(*child)?
+                for (&i, child) in n.children.iter().zip(&mut children) {
+                    *child = self.force(i, *child)?
                 }
             }
             let sig = &self.signatures[op.digest()];
@@ -296,16 +310,23 @@ impl Builder {
                 m,
                 sig,
                 settings: &settings,
-                children: children.iter().map(|id| &self.boundaries[id]).collect(),
-                body: (tag(semantics) == 2).then(|| &self.boundaries[&digest(arg(semantics, 0))]),
+                children: n
+                    .children
+                    .iter()
+                    .zip(&children)
+                    .map(|(&i, &id)| &self.submitted[&(i, id)])
+                    .collect(),
+                body: (tag(semantics) == 2).then(|| &self.retained[&digest(arg(semantics, 0))]),
             };
             row.counts(n.inputs.len(), n.results.len())?;
-            let mut refs = vec![];
             let mut args = vec![];
             for &source in &n.inputs {
-                let (reference, ty) = resolve(source, &nodes)?;
-                refs.push(reference.bytes());
-                args.push(ty)
+                let port = match source {
+                    Input::Parameter(i) => r.parameters.get(i),
+                    Input::Result(i, k) if i < prepared.len() => r.rows[i].results.get(k),
+                    Input::Result(..) => None,
+                };
+                args.push(port.ok_or_else(dangling)?.ty.clone());
             }
             for port in &n.results {
                 ports::check(port, ports::Place::result(name), &boundary)?;
@@ -316,7 +337,7 @@ impl Builder {
             } else {
                 None
             };
-            let (checks, stops) = row.check(&args, &results, &boundary, literal)?;
+            let (checks, stops) = row.check(&args, &results, &boundary, literal, &mut choices)?;
             sources.admit(&args, &results, &settings, &checks)?;
             let value = if name == "const"
                 && let Some(Setting::Literal(bytes)) = &settings[0]
@@ -335,10 +356,22 @@ impl Builder {
             };
             literals.push(value);
             let effects = field(m, 8);
-            let required = stops.any()
-                || field(effects, 2) == [0]
+            let forced = field(effects, 2) == [0]
                 || items(field(effects, 0)).next().is_some()
                 || row.children.iter().any(|c| c.token);
+            prepared.push((*op.digest(), attributes, children, stops, forced));
+        }
+        sources.finish()?;
+        // Later rows can narrow an earlier row to non-stopping choices.
+        // Wait until all submitted rows have contributed before encoding.
+        for (n, (op, attributes, children, mut stops, forced)) in r.rows.iter().zip(prepared) {
+            stops.restrict(&choices);
+            let required = forced || stops.any();
+            let mut refs = n
+                .inputs
+                .iter()
+                .map(|&src| Ok(resolve(src, &nodes)?.bytes()))
+                .collect::<Result<Vec<_>>>()?;
             let mut out = n.results.clone();
             if required {
                 out.push(strict());
@@ -349,7 +382,7 @@ impl Builder {
             let d = self.insert(Record::encode(
                 Tag::Node,
                 &[
-                    op.digest(),
+                    &op,
                     &p.ports(&out)?,
                     &attributes,
                     &list(&children),
@@ -357,11 +390,10 @@ impl Builder {
                 ],
             )?);
             if required {
-                chain = Reference((Tag::Node, d), results.len())
+                chain = Reference((Tag::Node, d), n.results.len())
             }
             nodes.push(d)
         }
-        sources.finish()?;
         let mut observations = r
             .interface
             .observations
@@ -379,7 +411,7 @@ impl Builder {
             if ports::strict(&port.ty) {
                 return Err(order());
             }
-            let (id, _) = resolve(*source, &nodes)?;
+            let id = resolve(*source, &nodes)?;
             yields.push(tuple(&[&p.port(port)?, &id.bytes()]));
         }
         if takes_token {
@@ -413,10 +445,35 @@ impl Builder {
             &nodes,
             &entries,
             &self.signatures,
-            &self.boundaries,
+            |site, d| match site {
+                Some((i, j)) => &self.submitted[&(r.rows[i].children[j], *d)],
+                None => &self.retained[d],
+            },
             root,
             None,
         )?;
+        // A retained row's token must still be right without the constraints
+        // of dropped rows, including dropped rows in a child (§6.3).
+        if !self.retained.contains_key(&id) {
+            let kept = rows(entries[&(Tag::Region, id)], &entries)?;
+            let retained = region::check(
+                id,
+                &kept,
+                &entries,
+                &self.signatures,
+                |_, d| &self.retained[d],
+                root,
+                None,
+            )
+            .map_err(|e| {
+                if e.name == "OrderMismatch" {
+                    error("DefinitionInvalid", "binders")
+                } else {
+                    e
+                }
+            })?;
+            self.retained.insert(id, retained);
+        }
         if first && !r.scope.lengths.is_empty() {
             let mut order = numbers::Order::default();
             for port in &r.parameters {
@@ -438,7 +495,7 @@ impl Builder {
                 return self.region(index, &r.renumber(&indices)?, root, false);
             }
         }
-        self.boundaries.insert(id, summary);
+        self.submitted.insert((index, id), summary);
         self.ids.insert(index, id);
         Ok(id)
     }
@@ -551,9 +608,7 @@ impl Program {
                     continue;
                 }
                 let id = builder.region(i, r, i == last, true)?;
-                // Two submissions may have the same digest after pruning.
-                // Keep this fact even if another summary replaces that one.
-                let summary = &builder.boundaries[&id];
+                let summary = &builder.submitted[&(i, id)];
                 open |= summary.key_ops || summary.polymorphic;
             }
         }
@@ -563,8 +618,8 @@ impl Program {
             .iter()
             .map(|(k, v)| (*k, v.bytes()))
             .collect();
-        rights.check(&entries, &builder.boundaries)?;
-        check_program(&builder.boundaries[&root], open)?;
+        rights.check(&entries, &builder.retained)?;
+        check_program(&builder.retained[&root], open)?;
         let records = builder.records.into_values().collect::<Vec<_>>();
         let bytes = assemble(root, &records)?.encode();
         read_with_approvals(&bytes, pins, rights)?;
@@ -654,6 +709,7 @@ mod setting_tests {
                     &[],
                     std::slice::from_ref(&ty),
                     &[Some(result)],
+                    &mut Default::default(),
                 );
                 if len == 16 {
                     assert_eq!(check, Ok(false));
@@ -724,3 +780,6 @@ mod setting_tests {
         assert_eq!(error(&region), limit());
     }
 }
+
+#[cfg(test)]
+mod elements;
