@@ -108,7 +108,9 @@ impl ObligationGraph {
         let mut next = obligations(root, contracts, preset)?;
         next.scope = scope;
         for (id, o) in &self.checks {
-            if self.binding(id) == next.binding(id) {
+            if let Some(binding) = self.binding(id)
+                && next.binding(id) == Some(binding)
+            {
                 for r in o.receipts() {
                     next.record(id, r.clone())?;
                 }

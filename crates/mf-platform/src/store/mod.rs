@@ -8,6 +8,7 @@ mod room;
 pub use queries::{Discovery, Filter};
 mod handles;
 mod migration;
+pub mod record;
 mod segment;
 pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};

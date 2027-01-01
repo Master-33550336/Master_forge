@@ -47,7 +47,7 @@ impl Store {
             .map_err(sql)
             .map_err(unavailable)
     }
-    fn registered(&self, id: ObjectId) -> Result<bool> {
+    pub(super) fn registered(&self, id: ObjectId) -> Result<bool> {
         self.db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM object WHERE domain=? AND digest=?)",

@@ -183,21 +183,20 @@ fn read_ordered_design_and_decline_ambiguity() {
         let root = arena.intern(&b, r).unwrap();
         let n = from_air(&arena.read(root).unwrap()).unwrap();
         assert_eq!(n.subject(), Subject::Air(b.ordered(r).unwrap()));
-        assert_eq!(
-            n.kind,
-            if count == 1 {
-                Kind::Region
-            } else {
-                Kind::Unknown
-            }
-        );
+        // §53.12, line 6538, narrowing 20. Keep both uses but
+        // withhold an ambiguous scalar claim on the whole boundary.
+        assert_eq!(n.kind, Kind::Region);
+        assert_eq!(n.children().len(), count);
+        assert!(n.children().iter().all(|c| c.id() == "n0"));
+        let g = generate(&n).unwrap();
+        assert!(!g.checks.keys().any(|k| k.ends_with("/ContractMissing")));
+        let check = &g.checks["n1/shape"];
         if count == 2 {
-            assert!(
-                generate(&n)
-                    .unwrap()
-                    .checks
-                    .contains_key(&format!("{}/ContractMissing", n.id))
-            );
+            assert_eq!(check.diagnostic(), Some("AmbiguousPort"));
+            assert_eq!(check.route(), Route::Unresolved);
+            assert!(!check.premises);
+        } else {
+            assert!(check.premises);
         }
     }
 }

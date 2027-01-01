@@ -141,12 +141,7 @@ pub(super) fn register(
     air: Option<AirIdentity>,
 ) -> Result<BackingId> {
     let spec = object.spec;
-    let length = i64::try_from(spec.length.get()).map_err(|_| {
-        error(
-            26,
-            "Object too large for this catalog. Use a smaller object.",
-        )
-    })?;
+    let length = catalog_length(spec)?;
     let domain = object.domain.raw() as i64;
     write(
         db,
@@ -165,6 +160,20 @@ pub(super) fn register(
             air.map(|a| *a.ordered_root.as_bytes())
         ],
     )?;
+    backing(db, domain, spec)
+}
+
+fn catalog_length(spec: ObjectSpec) -> Result<i64> {
+    i64::try_from(spec.length.get()).map_err(|_| {
+        error(
+            26,
+            "Object too large for this catalog. Use a smaller object.",
+        )
+    })
+}
+
+pub(super) fn backing(db: &Connection, domain: i64, spec: ObjectSpec) -> Result<BackingId> {
+    let length = catalog_length(spec)?;
     db.query_row(
         "SELECT backing FROM object WHERE domain=? AND digest=? AND kind=? AND bytes=?",
         params![domain, spec.expected.as_bytes(), spec.kind.name(), length],
@@ -180,6 +189,147 @@ pub(super) fn finish(tx: Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn payload(
+    prior: Head,
+    air: Option<AirIdentity>,
+    objects: impl Iterator<Item = ObjectId>,
+    discovery: Option<Discovery>,
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend(prior.generation.to_le_bytes());
+    payload.push(prior.revision.is_some() as u8);
+    payload.extend(prior.revision.map_or(0, RevisionId::raw).to_le_bytes());
+    payload.push(air.is_some() as u8);
+    if let Some(air) = air {
+        payload.extend(air.ordered_root.as_bytes());
+    }
+    for id in objects {
+        payload.extend(id.as_bytes());
+    }
+    if let Some(keys) = discovery {
+        // The extra discriminator distinguishes this suffix from three more object IDs.
+        payload.push(1);
+        payload.extend(keys.execution);
+        payload.extend(keys.subject);
+        payload.extend(keys.workload);
+    }
+    payload
+}
+
+pub(super) fn replay(
+    db: &Connection,
+    key: i64,
+    request: RequestId,
+    revision_type: RevisionType,
+    license_id: &str,
+    payload: &[u8],
+) -> Result<Option<Head>> {
+    let replay = db
+        .query_row(
+            "SELECT r.revision,e.payload,v.type,a.license_id
+            FROM receipt r JOIN event e USING(project,seq)
+            JOIN revision v ON v.project=r.project AND v.id=r.revision
+            JOIN artifact a ON a.project=v.project AND a.id=v.body
+            WHERE r.project=? AND r.request=?",
+            params![key, request.raw().to_le_bytes()],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some((n, bytes, kind, license)) = replay {
+        return if bytes == payload && kind == revision_type.name() && license == license_id {
+            Ok(Some(Head::at(n)))
+        } else {
+            Err(error(
+                22,
+                "Request already used for a different change. Use a fresh request ID.",
+            ))
+        };
+    }
+    Ok(None)
+}
+
+fn check_license(license: &str) -> Result<()> {
+    if license.trim().is_empty() {
+        return Err(error(27, "Artifact license missing. Supply a license ID."));
+    }
+    Ok(())
+}
+
+fn license_conflict() -> Diagnostic {
+    error(
+        28,
+        "Artifact license differs. Check the original license ID.",
+    )
+}
+
+pub(super) fn check_artifacts(
+    db: &Connection,
+    key: i64,
+    ids: impl Iterator<Item = ObjectId>,
+    license: &str,
+) -> Result<()> {
+    check_license(license)?;
+    let mut query = db
+        .prepare("SELECT license_id FROM artifact WHERE project=? AND id=?")
+        .map_err(sql)?;
+    for id in ids {
+        let mut rows = query.query(params![key, id.as_bytes()]).map_err(sql)?;
+        if let Some(row) = rows.next().map_err(sql)?
+            && row.get_ref(0).map_err(sql)? != rusqlite::types::ValueRef::Text(license.as_bytes())
+        {
+            return Err(license_conflict());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_identity(
+    db: &Connection,
+    domain: i64,
+    body: ObjectId,
+    air: Option<AirIdentity>,
+) -> Result<bool> {
+    // The first registration fixes both presence and value, including
+    // registrations made by pins and dependencies in other projects.
+    let registered = db
+        .query_row(
+            "SELECT semantic_root FROM identity_decision WHERE domain=? AND digest=?",
+            params![domain, body.as_bytes()],
+            |r| r.get::<_, Option<[u8; 32]>>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if registered.is_some_and(|root| root != air.map(|air| *air.ordered_root.as_bytes())) {
+        return Err(error(
+            25,
+            "The AIR identity differs from the registered body. Check the original identity.",
+        ));
+    }
+    Ok(registered.is_some())
+}
+
+pub(super) fn check_head(db: &Connection, key: i64, prior: Head) -> Result<i64> {
+    if head(db, key)? != prior {
+        return Err(error(
+            23,
+            "The project head changed. Read a new snapshot before committing.",
+        ));
+    }
+    prior
+        .generation
+        .checked_add(1)
+        .and_then(|n| i64::try_from(n).ok())
+        .ok_or_else(|| error(24, "No generation remains. Keep the prior revision."))
+}
+
 impl Store {
     /// Publish the closure only after each object is installed and independently verified.
     /// One local branch per project. Its revision number advances with its generation.
@@ -189,15 +339,35 @@ impl Store {
         expected: Option<Head>,
         change: Change<'_>,
     ) -> Result<Head> {
+        if change.body.spec.kind == ObjectType::MANIFEST {
+            return Err(error(
+                25,
+                "Publish a typed revision with its verified record.",
+            ));
+        }
+        self.commit_validated(
+            id,
+            expected,
+            change,
+            "air-se/2",
+            expected.and_then(|h| h.revision).as_slice(),
+        )
+    }
+    pub(super) fn commit_validated(
+        &mut self,
+        id: ProjectId,
+        expected: Option<Head>,
+        change: Change<'_>,
+        schema: &str,
+        parents: &[RevisionId],
+    ) -> Result<Head> {
         let prior = expected.ok_or_else(|| {
             error(
                 21,
                 "Expected head missing. Supply the observed head or an explicit empty head.",
             )
         })?;
-        if change.license_id.trim().is_empty() {
-            return Err(error(27, "Artifact license missing. Supply a license ID."));
-        }
+        check_license(change.license_id)?;
         if (change.revision_type == RevisionType::Architecture) != change.air.is_some() {
             return Err(error(
                 25,
@@ -208,25 +378,15 @@ impl Store {
         let request = change.request.raw().to_le_bytes();
         let body = change.body.id();
         let objects = || std::iter::once(change.body).chain(change.dependencies.iter().copied());
-        let mut payload = Vec::new();
-        payload.extend(prior.generation.to_le_bytes());
-        payload.push(prior.revision.is_some() as u8);
-        payload.extend(prior.revision.map_or(0, RevisionId::raw).to_le_bytes());
-        payload.push(change.air.is_some() as u8);
-        if let Some(air) = change.air {
-            payload.extend(air.ordered_root.as_bytes());
-        }
         for object in objects() {
             self.files.durable(object)?;
-            payload.extend(object.id().as_bytes());
         }
-        if let Some(keys) = change.discovery {
-            // The extra discriminator distinguishes this suffix from three more object IDs.
-            payload.push(1);
-            payload.extend(keys.execution);
-            payload.extend(keys.subject);
-            payload.extend(keys.workload);
-        }
+        let payload = payload(
+            prior,
+            change.air,
+            objects().map(VerifiedObject::id),
+            change.discovery,
+        );
         let mut hash = blake3::Hasher::new();
         hash.update(&payload);
         hash.update(change.revision_type.name().as_bytes());
@@ -238,68 +398,20 @@ impl Store {
         let tx = self.db.transaction().map_err(sql)?;
         cut("after begin");
         let key = project(&tx, domain, id)?;
-        // The first registration fixes both presence and value, including
-        // registrations made by pins and dependencies in other projects.
-        let registered = tx
-            .query_row(
-                "SELECT semantic_root FROM identity_decision WHERE domain=? AND digest=?",
-                params![domain, body.as_bytes()],
-                |r| r.get::<_, Option<[u8; 32]>>(0),
-            )
-            .optional()
-            .map_err(sql)?;
-        if registered.is_some_and(|root| root != change.air.map(|air| *air.ordered_root.as_bytes()))
-        {
-            return Err(error(
-                25,
-                "The AIR identity differs from the registered body. Check the original identity.",
-            ));
+        let registered = check_identity(&tx, domain, body, change.air)?;
+        if let Some(result) = replay(
+            &tx,
+            key,
+            change.request,
+            change.revision_type,
+            change.license_id,
+            &payload,
+        )? {
+            return Ok(result);
         }
-        let replay = tx
-            .query_row(
-                "SELECT r.revision,e.payload,v.type,a.license_id
-            FROM receipt r JOIN event e USING(project,seq)
-            JOIN revision v ON v.project=r.project AND v.id=r.revision
-            JOIN artifact a ON a.project=v.project AND a.id=v.body
-            WHERE r.project=? AND r.request=?",
-                params![key, request],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)? as u64,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql)?;
-        if let Some((n, bytes, kind, license)) = replay {
-            return if bytes == payload
-                && kind == change.revision_type.name()
-                && license == change.license_id
-            {
-                Ok(Head::at(n))
-            } else {
-                Err(error(
-                    22,
-                    "Request already used for a different change. Use a fresh request ID.",
-                ))
-            };
-        }
-        if head(&tx, key)? != prior {
-            return Err(error(
-                23,
-                "The project head changed. Read a new snapshot before committing.",
-            ));
-        }
+        let next = check_head(&tx, key, prior)?;
         cut("after guard");
         let before = self.config.room.begin(&tx)?;
-        let next = prior
-            .generation
-            .checked_add(1)
-            .and_then(|n| i64::try_from(n).ok())
-            .ok_or_else(|| error(24, "No generation remains. Keep the prior revision."))?;
         for o in objects() {
             register(&tx, o, if o == change.body { change.air } else { None })?;
             let written = write(
@@ -311,18 +423,15 @@ impl Store {
                 params![key, domain, o.id().as_bytes(), o.spec.kind.name(),change.license_id],
             )?;
             if written != 1 {
-                return Err(error(
-                    28,
-                    "Artifact license differs. Check the original license ID.",
-                ));
+                return Err(license_conflict());
             }
         }
-        if let (None, Some(air)) = (registered, change.air) {
+        if let (false, Some(air)) = (registered, change.air) {
             write(
                 &tx,
                 "air_identity",
-                "INSERT INTO air_identity VALUES(?,?,'ordered','air-se/2',?)",
-                params![domain, body.as_bytes(), air.ordered_root.as_bytes()],
+                "INSERT INTO air_identity VALUES(?,?,'ordered',?,?)",
+                params![domain, body.as_bytes(), schema, air.ordered_root.as_bytes()],
             )?;
         }
         write(
@@ -347,7 +456,7 @@ impl Store {
                 params![key, next, i as i64, dep.id().as_bytes()],
             )?;
         }
-        if let Some(parent) = prior.revision {
+        for parent in parents {
             write(
                 &tx,
                 "edge",

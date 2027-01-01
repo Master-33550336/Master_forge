@@ -35,7 +35,24 @@ impl ObjectType {
     pub const AIR_SEGMENT: Self = Self("air-segment");
 
     /// Every type of this version.
-    pub const ALL: [Self; 3] = [Self::BLOB, Self::MANIFEST, Self::AIR_SEGMENT];
+    pub const ALL: [Self; 9] = [
+        Self::BLOB,
+        Self::MANIFEST,
+        Self::AIR_SEGMENT,
+        Self::AIR_REGION,
+        Self::AIR_PARAMETERS,
+        Self::AIR_ROWS,
+        Self::AIR_LIST,
+        Self::AIR_GAPS,
+        Self::AIR_MEANING,
+    ];
+
+    pub const AIR_REGION: Self = Self("air-region");
+    pub const AIR_PARAMETERS: Self = Self("air-parameters");
+    pub const AIR_ROWS: Self = Self("air-rows");
+    pub const AIR_LIST: Self = Self("air-list");
+    pub const AIR_GAPS: Self = Self("air-gaps");
+    pub const AIR_MEANING: Self = Self("air-meaning");
 
     /// The type name, for example `blob`.
     pub const fn name(self) -> &'static str {
