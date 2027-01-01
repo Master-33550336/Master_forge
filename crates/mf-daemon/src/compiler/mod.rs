@@ -1,6 +1,8 @@
 //! Analysis and planning of checked designs.
 
 mod analysis;
+mod bindings;
+pub use bindings::{RecordLimits, compile_schedule, current_support};
 mod kernel;
 pub use kernel::{BinaryGuard, GuardError, Kernel, Operand};
 mod memory;

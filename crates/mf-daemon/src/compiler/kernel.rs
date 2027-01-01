@@ -109,7 +109,7 @@ impl BinaryGuard<'_> {
         Ok(arg.offset as usize..(arg.offset + size) as usize)
     }
 
-    /// JOIN: opening RegionSupport. The caller resolves the exact operation,
+    /// Use current_support with the reopened response. Bind the operation,
     /// inventory epoch, driver, device and candidate in this request. A
     /// fallback has a separate query. No answer grants execution authority.
     pub fn choose(

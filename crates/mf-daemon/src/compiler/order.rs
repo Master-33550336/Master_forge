@@ -134,7 +134,7 @@ impl<'a> Order<'a> {
         Ok(&self.regions[*child])
     }
 
-    /// JOIN: opening Program and DeliveryRecovery. A write inside a child
+    /// Retry needs dispatcher reconciliation of DeliveryRecovery. A child
     /// produces private draft values only. The root owns the sole commit.
     pub fn commit_plan(&self, draft: &[Input]) -> Result<CommitPlan, OrderError> {
         self.entry().check_exit(draft)?;

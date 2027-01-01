@@ -239,7 +239,7 @@ fn pack(
     Ok(frame)
 }
 
-/// JOIN: opening PhysicalBuffer and Capacity. This computes a local candidate
+/// Use MemoryPlan::bind_pool for a single pool. This is a local candidate
 /// only. Admission still needs the complete placement, reservations and fences.
 pub fn plan_state(
     root: se3::Digest,
