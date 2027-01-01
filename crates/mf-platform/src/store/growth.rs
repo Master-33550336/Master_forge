@@ -7,7 +7,7 @@
 //! neighbours over one page more, and the page above them gets one entry more.
 //! A full root moves down, which adds a level. So one entry adds at most one page
 //! for each level and one for the new level. This holds for entries shorter than
-//! a ninth of a page. All rows here are, except those of the chain.
+//! a ninth of a page. Long rows also count their overflow pages.
 //!
 //! The bound takes every page it does not know for full. It is far above the
 //! usual growth, and never below the real one.
@@ -148,6 +148,17 @@ impl<'a> Growth<'a> {
         tests::growth::counted(table, bytes);
         for tree in self.trees(table)? {
             self.pages += long(tree.levels, bytes, self.page);
+        }
+        Ok(())
+    }
+    /// Variable-length rows in an indexed table. Charge every tree for the
+    /// full entry. During a batch even the last insert may split to the root.
+    pub(super) fn long_rows(&mut self, table: &str, count: u64, bytes: u64) -> Result<()> {
+        #[cfg(test)]
+        tests::growth::counted(table, count);
+        let pages = count.saturating_mul(long(DEEPEST, bytes, self.page));
+        for _ in self.trees(table)? {
+            self.pages = self.pages.saturating_add(pages);
         }
         Ok(())
     }

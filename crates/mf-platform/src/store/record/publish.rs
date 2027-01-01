@@ -63,29 +63,59 @@ impl Archive {
 impl Store {
     fn stage_record(
         &mut self,
-        kind: ObjectType,
-        id: ObjectId,
-        b: &[u8],
+        spec: ObjectSpec,
+        bytes: &[u8],
+        new: &mut Vec<ObjectId>,
+        buckets: &mut BTreeSet<std::path::PathBuf>,
     ) -> store::Result<VerifiedObject> {
-        let length = Bytes::new(b.len() as u64);
-        let spec = ObjectSpec {
-            kind,
-            length,
-            expected: id,
-        };
-        let object = VerifiedObject {
-            domain: self.files.domain,
-            spec,
-        };
-        if self.files.path(id).try_exists().map_err(io_error)? {
-            if self.record_bytes(spec)? != b {
-                return Err(invalid(Error::Object));
-            }
-            return Ok(object);
+        let path = self.files.path(spec.expected);
+        if path.try_exists().map_err(io_error)? {
+            // Checked before admission under the store's writer lock.
+            return Ok(VerifiedObject {
+                domain: self.files.domain,
+                spec,
+            });
         }
         self.files.reserve(spec, self.quota()?)?;
-        self.files.put_checked(spec, b, length)
+        let bucket = path.parent().unwrap();
+        if !bucket.try_exists().map_err(io_error)? {
+            buckets.insert(bucket.to_owned());
+        }
+        // A sync can fail after the rename.
+        new.push(spec.expected);
+        self.files.put_checked(spec, bytes, spec.length)
     }
+
+    fn discard_record(
+        &mut self,
+        new: Vec<ObjectId>,
+        buckets: BTreeSet<std::path::PathBuf>,
+    ) -> store::Result<()> {
+        let mut result = Ok(());
+        for id in new {
+            result = result.and(self.drop_object(id));
+        }
+        if self.db.is_autocommit() {
+            for bucket in buckets {
+                // Remove only newly created, empty buckets. A committed
+                // object left by an ambiguous outcome keeps its directory.
+                match std::fs::remove_dir(bucket) {
+                    Ok(()) => {
+                        self.files.used = None;
+                        result = result.and(store::files::sync_dir(&self.files.objects));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) => {}
+                    Err(e) => result = result.and(Err(io_error(e))),
+                }
+            }
+        }
+        result
+    }
+
     fn record_bytes(&self, spec: ObjectSpec) -> store::Result<Vec<u8>> {
         if spec.length.get() > super::MAX_OBJECT as u64 {
             return Err(invalid(Error::Limit));
@@ -123,7 +153,7 @@ impl Store {
         key: i64,
         m: &Manifest,
         expected: Option<Head>,
-    ) -> store::Result<Option<RevisionId>> {
+    ) -> store::Result<Vec<RevisionId>> {
         let mut parents = BTreeMap::new();
         for &p in &m.parents {
             let (manifest, r) = self.parent_manifest(key, p)?;
@@ -135,7 +165,7 @@ impl Store {
         }
         m.check_generation(|id| Ok(parents[&id].0))
             .map_err(invalid)?;
-        Ok(first)
+        Ok(m.parents.iter().map(|p| parents[p].1).collect())
     }
 
     /// JOIN: the production writer stays off until the pinned language
@@ -158,36 +188,118 @@ impl Store {
         let (_, closure) = a
             .revision(m, codec, &mut Uses::default())
             .map_err(invalid)?;
-        self.generation(key, m, Some(p.expected))?;
-        if let Some(full) = self.admit(closure.len() as u64 + 1, |_| Ok(()))? {
-            return Err(catalog_full(full));
+        let body_id = ObjectType::MANIFEST.id_of(&bytes);
+        let air = Some(AirIdentity {
+            ordered_root: m.root,
+        });
+        let payload = commit::payload(
+            p.expected,
+            air,
+            std::iter::once(body_id).chain(closure.iter().copied()),
+            None,
+        );
+        let replay = commit::replay(
+            &self.db,
+            key,
+            p.request,
+            RevisionType::Architecture,
+            p.license,
+            &payload,
+        )?;
+        let parents = self.generation(key, m, Some(p.expected))?;
+        for &parent in &parents {
+            self.load_record(p.project, parent, &mut Uses::default(), codec)?;
         }
-        let mut dependencies = Vec::new();
+
+        // A retry reads the committed closure. It must never repair a
+        // missing object by installing the caller's copy.
+        if let Some(head) = replay {
+            let stored = self.load_record(
+                p.project,
+                head.revision.ok_or_else(|| invalid(super::MANIFEST))?,
+                &mut Uses::default(),
+                codec,
+            )?;
+            if stored.manifest != *m {
+                return Err(invalid(super::MANIFEST));
+            }
+            return Ok(head);
+        }
+        let mut parts = Vec::with_capacity(closure.len() + 1);
         for id in closure {
             let (kind, b) = &a.objects[&id];
-            dependencies.push(self.stage_record(*kind, id, b)?);
+            parts.push((*kind, id, b.as_slice()));
         }
-        let body = self.stage_record(
-            ObjectType::MANIFEST,
-            ObjectType::MANIFEST.id_of(&bytes),
-            &bytes,
-        )?;
-        self.commit_validated(
-            p.project,
-            Some(p.expected),
-            Change {
-                request: p.request,
-                revision_type: RevisionType::Architecture,
-                license_id: p.license,
-                body,
-                dependencies: &dependencies,
-                air: Some(AirIdentity {
-                    ordered_root: m.root,
-                }),
-                discovery: None,
-            },
-            "air-se/3",
-        )
+        parts.push((ObjectType::MANIFEST, body_id, bytes.as_slice()));
+        for &(kind, id, b) in &parts {
+            if (self.registered(id)? || self.files.path(id).try_exists().map_err(io_error)?)
+                && self.record_bytes(ObjectSpec {
+                    kind,
+                    expected: id,
+                    length: Bytes::new(b.len() as u64),
+                })? != b
+            {
+                return Err(invalid(Error::Object));
+            }
+        }
+        commit::check_head(&self.db, key, p.expected)?;
+        let count = parts.len() as u64;
+        if let Some(full) = self.admit(count, |growth| {
+            // Both rows have nine columns. Allow nine bytes per serial
+            // type and header size, and eight per integer. All remaining
+            // values are the exact BLOB and text fields in the inserts.
+            let header = 10 * 9;
+            let media = parts
+                .iter()
+                .map(|(kind, _, _)| kind.name().len())
+                .max()
+                .unwrap() as u64;
+            let artifact = header + 2 * 8 + 2 * 32 + media + 5 + p.license.len() as u64;
+            let event = header + 3 * 8 + 16 + 32 + 5 + 5 + 8 + payload.len() as u64;
+            growth.long_rows("artifact", count, artifact)?;
+            growth.long_rows("event", 1, event)?;
+            growth.rows("revision_object", count - 1)?;
+            growth.rows("edge", parents.len() as u64)?;
+            for table in ["air_identity", "revision", "head", "outbox", "receipt"] {
+                growth.rows(table, 1)?;
+            }
+            Ok(())
+        })? {
+            return Err(catalog_full(full));
+        }
+        let mut new = Vec::new();
+        let mut buckets = BTreeSet::new();
+        let result = (|| {
+            let mut objects = Vec::with_capacity(parts.len());
+            for (kind, id, b) in parts {
+                let spec = ObjectSpec {
+                    kind,
+                    expected: id,
+                    length: Bytes::new(b.len() as u64),
+                };
+                objects.push(self.stage_record(spec, b, &mut new, &mut buckets)?);
+            }
+            let body = objects.pop().unwrap();
+            self.commit_validated(
+                p.project,
+                Some(p.expected),
+                Change {
+                    request: p.request,
+                    revision_type: RevisionType::Architecture,
+                    license_id: p.license,
+                    body,
+                    dependencies: &objects,
+                    air,
+                    discovery: None,
+                },
+                "air-se/3",
+                &parents,
+            )
+        })();
+        if result.is_err() {
+            self.discard_record(new, buckets)?;
+        }
+        result
     }
 
     /// Select the exact revision. A semantic root is never an object locator.
@@ -258,7 +370,24 @@ impl Store {
             a.objects.insert(id, (spec.kind, b));
         }
         let (regions, _) = a.revision(&manifest, codec, uses).map_err(invalid)?;
-        let first = self.generation(key, &manifest, None)?;
+        let parents = self.generation(key, &manifest, None)?;
+        let mut edges = self
+            .db
+            .prepare("SELECT parent, relation FROM edge WHERE project=? AND child=?")
+            .map_err(sql)?;
+        let mut rows = edges.query(params![key, rev]).map_err(sql)?;
+        let mut expected: BTreeSet<_> = parents.iter().map(|p| p.raw() as i64).collect();
+        while let Some(row) = rows.next().map_err(sql)? {
+            if row.get::<_, String>(1).map_err(sql)? != "parent"
+                || !expected.remove(&row.get::<_, i64>(0).map_err(sql)?)
+            {
+                return Err(invalid(super::MANIFEST));
+            }
+        }
+        if !expected.is_empty() {
+            return Err(invalid(super::MANIFEST));
+        }
+        let first = parents.first().copied();
         if *manifest.root.as_bytes() != root {
             return Err(invalid(Error::Root));
         }

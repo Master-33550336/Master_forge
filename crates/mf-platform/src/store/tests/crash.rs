@@ -1102,3 +1102,34 @@ fn record_replay_needs_no_new_room() {
     assert!(publish_candidate(&mut s, Head::EMPTY, 71, "other", &a).is_err());
     assert_unchanged(&mut s, head, before);
 }
+
+#[test]
+fn record_growth_counts_every_index_for_the_whole_batch() {
+    require_local_store!();
+    let root = Fixture::new();
+    let s = seeded(&root);
+    for table in ["artifact", "event"] {
+        let mut batch = Growth::new(&s.db).unwrap();
+        let mut singles = Growth::new(&s.db).unwrap();
+        for count in [0, 1, 73] {
+            batch.long_rows(table, count, 65536).unwrap();
+            for _ in 0..count {
+                singles.long_rows(table, 1, 65536).unwrap();
+            }
+            assert_eq!(batch.bytes(), singles.bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn record_sync_failure_removes_earlier_uploads() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let before = s.files.measure().unwrap();
+    publication::fail_nth_sync(&root.0.join("domains/1/incoming"), 2);
+    assert!(publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).is_err());
+    assert_unchanged(&mut s, Head::EMPTY, before);
+}

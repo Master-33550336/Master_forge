@@ -180,6 +180,83 @@ pub(super) fn finish(tx: Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn payload(
+    prior: Head,
+    air: Option<AirIdentity>,
+    objects: impl Iterator<Item = ObjectId>,
+    discovery: Option<Discovery>,
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend(prior.generation.to_le_bytes());
+    payload.push(prior.revision.is_some() as u8);
+    payload.extend(prior.revision.map_or(0, RevisionId::raw).to_le_bytes());
+    payload.push(air.is_some() as u8);
+    if let Some(air) = air {
+        payload.extend(air.ordered_root.as_bytes());
+    }
+    for id in objects {
+        payload.extend(id.as_bytes());
+    }
+    if let Some(keys) = discovery {
+        // The extra discriminator distinguishes this suffix from three more object IDs.
+        payload.push(1);
+        payload.extend(keys.execution);
+        payload.extend(keys.subject);
+        payload.extend(keys.workload);
+    }
+    payload
+}
+
+pub(super) fn replay(
+    db: &Connection,
+    key: i64,
+    request: RequestId,
+    revision_type: RevisionType,
+    license_id: &str,
+    payload: &[u8],
+) -> Result<Option<Head>> {
+    let replay = db
+        .query_row(
+            "SELECT r.revision,e.payload,v.type,a.license_id
+            FROM receipt r JOIN event e USING(project,seq)
+            JOIN revision v ON v.project=r.project AND v.id=r.revision
+            JOIN artifact a ON a.project=v.project AND a.id=v.body
+            WHERE r.project=? AND r.request=?",
+            params![key, request.raw().to_le_bytes()],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some((n, bytes, kind, license)) = replay {
+        return if bytes == payload && kind == revision_type.name() && license == license_id {
+            Ok(Some(Head::at(n)))
+        } else {
+            Err(error(
+                22,
+                "Request already used for a different change. Use a fresh request ID.",
+            ))
+        };
+    }
+    Ok(None)
+}
+
+pub(super) fn check_head(db: &Connection, key: i64, prior: Head) -> Result<()> {
+    if head(db, key)? != prior {
+        return Err(error(
+            23,
+            "The project head changed. Read a new snapshot before committing.",
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     /// Publish the closure only after each object is installed and independently verified.
     /// One local branch per project. Its revision number advances with its generation.
@@ -195,7 +272,13 @@ impl Store {
                 "Publish a typed revision with its verified record.",
             ));
         }
-        self.commit_validated(id, expected, change, "air-se/2")
+        self.commit_validated(
+            id,
+            expected,
+            change,
+            "air-se/2",
+            expected.and_then(|h| h.revision).as_slice(),
+        )
     }
     pub(super) fn commit_validated(
         &mut self,
@@ -203,6 +286,7 @@ impl Store {
         expected: Option<Head>,
         change: Change<'_>,
         schema: &str,
+        parents: &[RevisionId],
     ) -> Result<Head> {
         let prior = expected.ok_or_else(|| {
             error(
@@ -223,25 +307,15 @@ impl Store {
         let request = change.request.raw().to_le_bytes();
         let body = change.body.id();
         let objects = || std::iter::once(change.body).chain(change.dependencies.iter().copied());
-        let mut payload = Vec::new();
-        payload.extend(prior.generation.to_le_bytes());
-        payload.push(prior.revision.is_some() as u8);
-        payload.extend(prior.revision.map_or(0, RevisionId::raw).to_le_bytes());
-        payload.push(change.air.is_some() as u8);
-        if let Some(air) = change.air {
-            payload.extend(air.ordered_root.as_bytes());
-        }
         for object in objects() {
             self.files.durable(object)?;
-            payload.extend(object.id().as_bytes());
         }
-        if let Some(keys) = change.discovery {
-            // The extra discriminator distinguishes this suffix from three more object IDs.
-            payload.push(1);
-            payload.extend(keys.execution);
-            payload.extend(keys.subject);
-            payload.extend(keys.workload);
-        }
+        let payload = payload(
+            prior,
+            change.air,
+            objects().map(VerifiedObject::id),
+            change.discovery,
+        );
         let mut hash = blake3::Hasher::new();
         hash.update(&payload);
         hash.update(change.revision_type.name().as_bytes());
@@ -270,44 +344,17 @@ impl Store {
                 "The AIR identity differs from the registered body. Check the original identity.",
             ));
         }
-        let replay = tx
-            .query_row(
-                "SELECT r.revision,e.payload,v.type,a.license_id
-            FROM receipt r JOIN event e USING(project,seq)
-            JOIN revision v ON v.project=r.project AND v.id=r.revision
-            JOIN artifact a ON a.project=v.project AND a.id=v.body
-            WHERE r.project=? AND r.request=?",
-                params![key, request],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)? as u64,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql)?;
-        if let Some((n, bytes, kind, license)) = replay {
-            return if bytes == payload
-                && kind == change.revision_type.name()
-                && license == change.license_id
-            {
-                Ok(Head::at(n))
-            } else {
-                Err(error(
-                    22,
-                    "Request already used for a different change. Use a fresh request ID.",
-                ))
-            };
+        if let Some(result) = replay(
+            &tx,
+            key,
+            change.request,
+            change.revision_type,
+            change.license_id,
+            &payload,
+        )? {
+            return Ok(result);
         }
-        if head(&tx, key)? != prior {
-            return Err(error(
-                23,
-                "The project head changed. Read a new snapshot before committing.",
-            ));
-        }
+        check_head(&tx, key, prior)?;
         cut("after guard");
         let before = self.config.room.begin(&tx)?;
         let next = prior
@@ -362,7 +409,7 @@ impl Store {
                 params![key, next, i as i64, dep.id().as_bytes()],
             )?;
         }
-        if let Some(parent) = prior.revision {
+        for parent in parents {
             write(
                 &tx,
                 "edge",
