@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct RowSources<'a> {
     scope: &'a Scope,
     next: u64,
+    constants: super::control::Constants,
     supplied: BTreeSet<u64>,
     producers: BTreeMap<(u64, u64, Vec<u64>), u64>,
 }
@@ -24,6 +25,7 @@ impl Scope {
         Ok(RowSources {
             scope: self,
             next: 0,
+            constants: Default::default(),
             supplied,
             producers: BTreeMap::new(),
         })
@@ -53,6 +55,11 @@ impl RowSources<'_> {
             if let Setting::Length(d) = s {
                 available(d)?;
             }
+        }
+        // A Result source, like an operand, must have a value before
+        // this row can propose any fresh lengths.
+        for d in &checks.required {
+            available(d)?;
         }
         for &(_, k) in &checks.fresh {
             if self.supplied.contains(&k) || !new.insert(k) {
@@ -88,9 +95,18 @@ impl RowSources<'_> {
             return Err(UNBOUND.at(k, &[]));
         }
         self.next = self.next.checked_add(1).ok_or(LIMIT)?;
+        self.constants.merge(checks.constants);
         self.producers.extend(places);
         self.supplied.extend(new);
         Ok(())
+    }
+    /// Run after state links and before checking key uses.
+    pub fn check_constants(&self) -> Result<()> {
+        self.constants.check()
+    }
+    /// Run after key uses and before checking token uses.
+    pub fn check_token_constants(&self) -> Result<()> {
+        self.constants.tokens()
     }
     pub fn finish(&self) -> Result<()> {
         for i in 0..self.scope.lengths.len() as u64 {

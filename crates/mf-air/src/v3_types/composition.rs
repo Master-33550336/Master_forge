@@ -23,13 +23,11 @@ pub enum Outcome {
 pub struct Decision {
     pub outcome: Outcome,
     pub guard: Option<Constraint>,
-    compared: [Dim; 2],
+    limits: Checks,
 }
 impl Decision {
     pub fn run(&self, lengths: &[i64]) -> std::result::Result<(), Stop> {
-        for dim in &self.compared {
-            Dim::specialise(std::slice::from_ref(dim), lengths)?;
-        }
+        self.limits.run(lengths)?;
         if self.outcome == Outcome::Inconsistent {
             return Err(Stop::Fault(Fault::ShapeMismatch));
         }
@@ -73,18 +71,32 @@ impl Scope {
         self.check_axes(std::slice::from_ref(a), entry)?;
         self.check_axes(std::slice::from_ref(b), entry)?;
         let comparison = a.compare(b)?;
-        let guard =
-            (comparison == Comparison::Unknown).then(|| Constraint::Equal(a.clone(), b.clone()));
         let outcome = match comparison {
             Comparison::False => Outcome::Inconsistent,
             _ => self
                 .prove(a, b, budget, entry)?
                 .unwrap_or(Outcome::Unknown(Unknown::SolverUnknown)),
         };
+        let guard = (comparison == Comparison::Unknown || matches!(outcome, Outcome::Unknown(_)))
+            .then(|| Constraint::Equal(a.clone(), b.clone()));
+        let mut limits = Checks::default();
+        for dim in [a, b] {
+            limits.shape(std::slice::from_ref(dim))?;
+        }
+        for c in self.constraints.iter().chain(entry) {
+            c.keep_products(&mut limits)?;
+        }
+        for l in &self.lengths {
+            if let Length::Open(Some(r)) | Length::Fresh(r) = l {
+                for d in r.ends() {
+                    d.keep_products(&mut limits)?;
+                }
+            }
+        }
         Ok(Decision {
             outcome,
             guard,
-            compared: [a.clone(), b.clone()],
+            limits,
         })
     }
     fn prove(
@@ -178,6 +190,13 @@ impl Scope {
             return Ok(Some(Implied(assumptions)));
         }
         if !direct && !supported {
+            return Ok(None);
+        }
+        // Sizes has a lower bound of zero. Applying it to a signed
+        // equation can quietly throw away satisfying assignments.
+        if equations.iter().any(|(x, y)| x.negative() || y.negative())
+            || (!direct && (a.negative() || b.negative()))
+        {
             return Ok(None);
         }
         let (left, right) = if direct {

@@ -119,6 +119,31 @@ impl Control {
         children: &[Boundary],
         literal: Option<i128>,
     ) -> Result<Checks> {
+        let checks = self.check_ports(args, results, children, literal, None)?;
+        checks.constants.check()?;
+        checks.constants.tokens()?;
+        Ok(checks)
+    }
+    /// A region checks constants after all rows and yields. Pass these
+    /// checks to its source ledger, including for unused rows.
+    pub fn check_row(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[Boundary],
+        literal: Option<i128>,
+        caller: &Scope,
+    ) -> Result<Checks> {
+        self.check_ports(args, results, children, literal, Some(caller))
+    }
+    fn check_ports(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        children: &[Boundary],
+        literal: Option<i128>,
+        caller: Option<&Scope>,
+    ) -> Result<Checks> {
         use Control::*;
         if results.is_empty() {
             return Err(COUNT);
@@ -126,7 +151,7 @@ impl Control {
         let mut out = Checks::default();
         match (self, children) {
             (Call, [child]) => {
-                let check = child.bind(args, results)?;
+                let check = child.bind_ports(args, results, caller)?;
                 out.fresh.clone_from(&check.fresh);
                 out.children.push(check);
             }
@@ -155,18 +180,10 @@ impl Control {
                     return Err(SHAPE);
                 }
                 for child in branches {
-                    let checks = child.bind(rest, results)?;
-                    if !checks.fresh.is_empty() {
-                        return Err(MULTIPLE);
-                    }
+                    let checks = child.bind_ports(rest, results, None)?;
                     out.children.push(checks);
                 }
-                if *self == Switch {
-                    if literal.is_some_and(|i| i < 0 || i >= branches.len() as i128) {
-                        return Err(Refusal::new("SwitchIndexOutside", "index"));
-                    }
-                    out.stops = true;
-                }
+                out.stops = *self == Switch;
             }
             (Map { sliced, axis }, [body]) => out.rounds(args, results, body, 0, *sliced, *axis)?,
             (
@@ -186,7 +203,7 @@ impl Control {
                 for (x, y) in args.iter().zip(results) {
                     same(x, y, &mut out)?;
                 }
-                constants(&args[n..])?;
+                out.constants.record(&args[n..]);
                 let ordinary = args
                     .iter()
                     .filter(|x| !matches!(x, Type::State(_) | Type::Key(..) | Type::Token(_)))
@@ -203,28 +220,66 @@ impl Control {
                     },
                     vec![],
                 );
-                out.children.push(test.bind(&ordinary, &[boolean])?);
-                out.children.push(body.bind(args, results)?);
+                out.children
+                    .push(test.bind_ports(&ordinary, &[boolean], None)?);
+                out.children.push(body.bind_ports(args, results, None)?);
                 out.stops = true;
             }
             _ => return Err(COUNT),
         }
+        // A cut axis still contributes factors to the full port.
+        out.ports(args)?;
+        out.ports(results)?;
         for t in results {
             t.walk_axes(|_, x| out.sign(x))?;
+        }
+        for child in &out.children {
+            child.sources()?;
+            if *self != Call && !child.local.is_empty() {
+                return Err(MULTIPLE);
+            }
+        }
+        if *self == Switch && literal.is_some_and(|i| i < 0 || i >= children.len() as i128) {
+            return Err(Refusal::new("SwitchIndexOutside", "index"));
         }
         Ok(out)
     }
 }
-fn constants(types: &[Type]) -> Result<()> {
-    for ty in types {
-        match ty {
-            Type::State(_) => return Err(STATE),
-            _ if ty.key() => return Err(Refusal::new("KeyReused", "key")),
-            Type::Token(_) => return Err(Refusal::new("TokenMisused", "token")),
-            _ => (),
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Constants {
+    state: bool,
+    key: bool,
+    token: bool,
+}
+impl Constants {
+    fn record(&mut self, types: &[Type]) {
+        for ty in types {
+            self.state |= matches!(ty, Type::State(_));
+            self.key |= ty.key();
+            self.token |= matches!(ty, Type::Token(_));
         }
     }
-    Ok(())
+    pub(super) fn merge(&mut self, other: Self) {
+        self.state |= other.state;
+        self.key |= other.key;
+        self.token |= other.token;
+    }
+    pub(super) fn check(&self) -> Result<()> {
+        if self.state {
+            return Err(STATE);
+        }
+        if self.key {
+            return Err(Refusal::new("KeyReused", "key"));
+        }
+        Ok(())
+    }
+    pub(super) fn tokens(&self) -> Result<()> {
+        if self.token {
+            return Err(Refusal::new("TokenMisused", "token"));
+        }
+        Ok(())
+    }
 }
 impl Checks {
     fn rounds(
@@ -261,11 +316,8 @@ impl Checks {
         for (x, y) in args[..c].iter().zip(&results[..c]) {
             same(x, y, self)?;
         }
-        constants(&args[end..])?;
-        let checks = body.bind(&params, &yields)?;
-        if !checks.fresh.is_empty() {
-            return Err(MULTIPLE);
-        }
+        self.constants.record(&args[end..]);
+        let checks = body.bind_ports(&params, &yields, None)?;
         self.children.push(checks);
         Ok(())
     }

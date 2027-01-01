@@ -513,3 +513,101 @@ fn zero_visits_do_not_remove_the_cut_axis_from_product_checks() {
         Error::Budget
     );
 }
+
+#[test]
+fn repeated_fresh_values_are_checked_after_the_callback() {
+    use mf_air::inspection::v3_types::{Length, Range, Scope};
+    let mut variable = ty(&[3]);
+    if let Port::Tensor(_, axes) = &mut variable {
+        axes[0].dim = Dim::Length(0);
+    }
+    let mut b = child(vec![], vec![variable; 2]);
+    b.scope = Scope {
+        lengths: vec![Length::Fresh(Range {
+            low: Dim::Literal(0),
+            high: Some(Dim::Literal(3)),
+        })],
+        constraints: vec![],
+    };
+    for n in [2, 3, 4] {
+        let mut visits = 0;
+        let result = run_control(
+            Control::Call,
+            &[],
+            &vec![Type::Array(Element::I32, vec![3]); 2],
+            std::slice::from_ref(&b),
+            |_, _, _| {
+                visits += 1;
+                Ok(vec![ints(&[n], &vec![1; n]); 2])
+            },
+        );
+        assert_eq!(visits, 1);
+        assert_eq!(result.is_ok(), n == 3);
+    }
+}
+
+#[test]
+fn shared_call_dimensions_follow_the_producer_in_both_orders() {
+    use mf_air::inspection::v3_types::{Length, Range};
+    let vector = |d| {
+        let mut v = ty(&[1]);
+        if let Port::Tensor(_, axes) = &mut v {
+            axes[0].dim = d;
+        }
+        v
+    };
+    let mut b = child(vec![], vec![vector(Dim::Length(0)); 2]);
+    b.scope.lengths.push(Length::Fresh(Range {
+        low: Dim::Literal(0),
+        high: Some(Dim::Literal(3)),
+    }));
+    let m = Dim::Length(0);
+    let q = Dim::Length(1);
+    let three = Dim::Literal(3);
+    for pair in [
+        [m.clone(), m.clone()],
+        [three.clone(), three.clone()],
+        [m.clone(), three.clone()],
+        [three.clone(), m.clone()],
+        [m, q],
+    ] {
+        let fixed = pair.contains(&three);
+        let outputs = pair.clone().map(vector);
+        let call = TypedControl {
+            op: Control::Call,
+            inputs: &[],
+            outputs: &outputs,
+            children: std::slice::from_ref(&b),
+        };
+        for n in [2, 3] {
+            let expected = pair
+                .clone()
+                .map(|d| Type::Array(Element::I32, vec![if d == three { 3 } else { n }]));
+            let mut visits = 0;
+            let result = call.run(&[], &expected, &[n as i64; 2], |_, _, _| {
+                visits += 1;
+                Ok(vec![ints(&[n], &vec![1; n]); 2])
+            });
+            assert_eq!(visits, 1);
+            assert_eq!(result.is_ok(), !fixed || n == 3);
+        }
+    }
+    b.yields = vec![vector(Dim::Add(
+        Box::new(Dim::Length(0)),
+        Box::new(Dim::Literal(1)),
+    ))];
+    let call = TypedControl {
+        op: Control::Call,
+        inputs: &[],
+        outputs: &[ty(&[3])],
+        children: &[b],
+    };
+    let expected = [Type::Array(Element::I32, vec![3])];
+    for n in [2, 3] {
+        let result = call.run_with_fresh(&[], &expected, &[2], |_, _, _, produced| {
+            produced.push((0, n));
+            Ok(vec![ints(&[3], &[1, 2, 3])])
+        });
+        assert_eq!(result.is_ok(), n == 2);
+    }
+}

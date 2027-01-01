@@ -102,7 +102,7 @@ impl Dim {
     pub fn compare(&self, other: &Self) -> Result<Comparison> {
         Ok(self.value(1)?.compare(&other.value(1)?))
     }
-    pub(super) fn specialise(shape: &[Dim], lengths: &[i64]) -> std::result::Result<(), Stop> {
+    pub fn specialise(shape: &[Dim], lengths: &[i64]) -> std::result::Result<(), Stop> {
         let concrete = shape
             .iter()
             .map(|x| x.at(lengths))
@@ -165,6 +165,17 @@ impl Dim {
             todo.extend(x.children().map(|c| (c, d + 1)));
         }
         Ok(out)
+    }
+    // Keep each original product, including products inside sums or
+    // quotients. A sum by itself is not an element count.
+    pub(super) fn keep_products(&self, checks: &mut Checks) -> Result<()> {
+        if matches!(self, Self::Scale(..) | Self::Product(..)) {
+            return checks.shape(std::slice::from_ref(self));
+        }
+        for child in self.children() {
+            child.keep_products(checks)?;
+        }
+        Ok(())
     }
     pub(super) fn negative(&self) -> bool {
         matches!(self,Self::Literal(n)|Self::Scale(n,_) if *n<0)
@@ -237,7 +248,7 @@ impl Comparison {
     }
 }
 impl Range {
-    fn ends(&self) -> Vec<&Dim> {
+    pub(super) fn ends(&self) -> Vec<&Dim> {
         std::iter::once(&self.low).chain(&self.high).collect()
     }
     pub(super) fn check(&self) -> Result<()> {
@@ -292,6 +303,17 @@ impl Constraint {
                     .collect::<Result<_>>()?,
             },
         })
+    }
+    pub(super) fn keep_products(&self, checks: &mut Checks) -> Result<()> {
+        for d in self.sides() {
+            d.keep_products(checks)?;
+        }
+        if let Self::Conditioned { premises, .. } = self {
+            for p in premises {
+                p.keep_products(checks)?;
+            }
+        }
+        Ok(())
     }
     pub fn compare(&self) -> Result<Comparison> {
         self.answer(1)

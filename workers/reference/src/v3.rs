@@ -4,7 +4,7 @@ use super::{
     Element, Error::*, MAX_ELEMENTS, Node, Number, Result, Tensor, Type, count, ops, types,
 };
 use mf_air::inspection::v3_types::{
-    Axis, AxisRole, Boundary, Control, Dim, Element as E, Precision, Stop, Type as Port,
+    Axis, AxisRole, Boundary, Control, Dim, Element as E, Length, Precision, Stop, Type as Port,
 };
 
 pub fn positions(n: i64) -> Result<Tensor> {
@@ -28,6 +28,16 @@ pub fn extent(d: &Dim, lengths: &[i64]) -> Result<Tensor> {
         data: [Number::Int(n.into())].into(),
     })
 }
+fn input(t: &Tensor) -> Result<()> {
+    let dims =
+        t.ty.array()?
+            .1
+            .iter()
+            .map(|&n| Ok(Dim::Literal(n.try_into().map_err(|_| Budget)?)))
+            .collect::<Result<Vec<_>>>()?;
+    Dim::check_product(&dims).map_err(|_| Budget)?;
+    t.check("input")
+}
 fn scalar(t: &Tensor) -> Result<i128> {
     let (_, []) = t.ty.array()? else {
         return Err(ShapeMismatch);
@@ -40,8 +50,8 @@ fn scalar(t: &Tensor) -> Result<i128> {
 /// A guarded prefix for a registered producer. No new operation is
 /// registered in the public profile by this computation.
 pub fn prefix(x: &Tensor, k: &Tensor) -> Result<Tensor> {
-    x.check("input")?;
-    k.check("input")?;
+    input(x)?;
+    input(k)?;
     let (Element::I32, [width]) = x.ty.array()? else {
         return Err(ShapeMismatch);
     };
@@ -62,7 +72,7 @@ pub fn arithmetic(name: &str, element: Element, args: &[Tensor]) -> Result<Tenso
         return Err(Unsupported(name.into()));
     }
     for t in args {
-        t.check("input")?;
+        input(t)?;
     }
     let dims = args.first().ok_or(ShapeMismatch)?.ty.array()?.1;
     let mut n = Node::new(name, 0);
@@ -172,7 +182,8 @@ fn matches_port(port: &Port, ty: &Type, lengths: &[i64]) -> Result<()> {
     if p.element != E::Concrete(types::dtype(e)?) || d.len() != axes.len() {
         return Err(ShapeMismatch);
     }
-    let mut concrete = Vec::with_capacity(d.len());
+    let original = axes.iter().map(|a| a.dim.clone()).collect::<Vec<_>>();
+    Dim::specialise(&original, lengths).map_err(stop)?;
     for (axis, &width) in axes.iter().zip(d) {
         let n = axis.dim.extent(lengths).map_err(|e| {
             if e.kind == "ProductTooLarge" {
@@ -184,9 +195,14 @@ fn matches_port(port: &Port, ty: &Type, lengths: &[i64]) -> Result<()> {
         if n as u64 != width as u64 {
             return Err(ShapeMismatch);
         }
-        concrete.push(Dim::Literal(n));
     }
-    Dim::check_product(&concrete).map_err(|_| Budget)
+    Ok(())
+}
+fn stop(s: Stop) -> super::Error {
+    match s {
+        Stop::Limit => Budget,
+        Stop::Fault(_) => ShapeMismatch,
+    }
 }
 impl TypedControl<'_> {
     pub fn run(
@@ -195,6 +211,40 @@ impl TypedControl<'_> {
         results: &[Type],
         lengths: &[i64],
         mut visit: impl FnMut(usize, usize, &[Tensor]) -> Result<Vec<Tensor>>,
+    ) -> Result<Vec<Tensor>> {
+        self.run_with_fresh(args, results, lengths, |i, j, frame, produced| {
+            let ys = visit(i, j, frame)?;
+            // A bare result axis exposes a computed value directly. Do
+            // not infer a length by inverting an expression.
+            let boundary = &self.children[i];
+            let mut seen = std::collections::BTreeSet::new();
+            for (formal, y) in boundary.yields.iter().zip(&ys) {
+                let Port::Tensor(_, axes) = formal else {
+                    continue;
+                };
+                for (axis, &width) in axes.iter().zip(y.ty.array()?.1) {
+                    if let Dim::Length(k) = axis.dim
+                        && matches!(
+                            boundary.scope.lengths.get(k as usize),
+                            Some(Length::Fresh(_))
+                        )
+                        && seen.insert(k)
+                    {
+                        produced.push((k, i64::try_from(width).map_err(|_| Budget)?));
+                    }
+                }
+            }
+            Ok(ys)
+        })
+    }
+    /// The visitor reports each fresh binder used by a yield once, even
+    /// when it appears only inside an expression.
+    pub fn run_with_fresh(
+        &self,
+        args: &[Tensor],
+        results: &[Type],
+        lengths: &[i64],
+        mut visit: impl FnMut(usize, usize, &[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
     ) -> Result<Vec<Tensor>> {
         let control = self.op;
         let children = self.children;
@@ -210,25 +260,19 @@ impl TypedControl<'_> {
             return Err(ShapeMismatch);
         }
         for (p, t) in self.inputs.iter().zip(args) {
-            t.check("input")?;
+            input(t)?;
             matches_port(p, &t.ty, lengths)?;
         }
         for (p, t) in self.outputs.iter().zip(results) {
             matches_port(p, t, lengths)?;
         }
-        let stop = |s| match s {
-            Stop::Limit => Budget,
-            Stop::Fault(_) => ShapeMismatch,
-        };
         checks.run(lengths).map_err(stop)?;
         let mut enter = |i: usize, j, frame: &[Tensor], expected: &[Type]| {
-            checks
-                .children
-                .get(i)
-                .ok_or(InvalidProgram)?
-                .run(lengths)
-                .map_err(stop)?;
-            let ys = visit(i, j, frame)?;
+            let child = checks.children.get(i).ok_or(InvalidProgram)?;
+            child.run_entry(lengths).map_err(stop)?;
+            let mut produced = Vec::new();
+            let ys = visit(i, j, frame, &mut produced)?;
+            child.run_with_fresh(lengths, &produced).map_err(stop)?;
             verify(&ys, expected)?;
             Ok(ys)
         };
@@ -321,7 +365,7 @@ impl TypedControl<'_> {
 }
 
 pub fn roll(x: &Tensor, axis: u8, shift: i32) -> Result<Tensor> {
-    x.check("input")?;
+    input(x)?;
     if !(-8388608..=8388607).contains(&shift) {
         return Err(SettingInvalid);
     }
@@ -331,7 +375,7 @@ pub fn roll(x: &Tensor, axis: u8, shift: i32) -> Result<Tensor> {
 }
 /// Keep the selected axes as a list. The older mask cannot name axis 32.
 pub fn reduce_max(x: &Tensor, axes: &[u8]) -> Result<Tensor> {
-    x.check("input")?;
+    input(x)?;
     let (e, shape) = x.ty.array()?;
     if !super::numbers::floating(e) {
         return Err(ShapeMismatch);

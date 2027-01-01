@@ -25,6 +25,29 @@ impl Authority for Access {
     fn verified(&self, r: &Revision, a: &[Entry]) -> bool {
         r.project == ProjectId::from_raw(1) && a.iter().all(|e| e.object == obj(7))
     }
+    fn load_first_parent(
+        &self,
+        r: &Revision,
+    ) -> Result<Option<(Revision, Vec<Entry>)>, mf_air::Error> {
+        if r == &rev(9) {
+            return Err(mf_air::Error::Invalid("missing first parent"));
+        }
+        if r == &rev(3) {
+            return Ok(Some((rev(2), vec![])));
+        }
+        if r != &rev(2) && r != &rev(8) {
+            return Ok(None);
+        }
+        let object = if r == &rev(8) { obj(9) } else { obj(7) };
+        Ok(Some((
+            rev(1),
+            vec![Entry::new(
+                Address::Region(rev(1).root),
+                object,
+                Name("old".into()),
+            )],
+        )))
+    }
     fn allows(&self, _: &Revision, _: &Address, _: Kind) -> bool {
         self.0.get()
     }
@@ -199,4 +222,25 @@ fn a_reopened_revision_has_the_same_deletion_answer() {
             .edit(rev(2), vec![Edit::Detach("different".into())], vec![])
             .is_err()
     );
+}
+
+#[test]
+fn only_a_verified_first_parent_can_supply_deletions() {
+    let access = Access(Cell::new(true));
+    for missing_or_unverified in [rev(9), rev(8)] {
+        assert!(Snapshot::open(&access, missing_or_unverified, vec![]).is_err());
+    }
+    let a = Address::Region(rev(1).root);
+    let child = Snapshot::open(&access, rev(2), vec![]).unwrap();
+    let grandchild = child.edit(rev(3), vec![], vec![]).unwrap();
+    assert_eq!(
+        grandchild.side::<Name>(&rev(3), &a, Kind::Names),
+        Answer::Absent
+    );
+    assert!(child.edit(rev(4), vec![], vec![]).is_err());
+    access.0.set(false);
+    assert!(matches!(
+        child.side::<Name>(&rev(2), &a, Kind::Names),
+        Answer::Refused(_)
+    ));
 }

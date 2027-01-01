@@ -1385,3 +1385,127 @@ fn port_errors_precede_constants_and_missing_sources() {
         "shape"
     );
 }
+
+#[test]
+fn one_fresh_producer_checks_each_result_at_return() {
+    let b = fresh_child(vec![Length(0); 2]);
+    for pair in [
+        [Length(0), Length(0)],
+        [Literal(3), Literal(3)],
+        [Length(0), Literal(3)],
+        [Literal(3), Length(0)],
+        [Length(0), Length(1)],
+    ] {
+        let fixed = pair.contains(&Literal(3));
+        let outputs = pair.map(|d| array(&[d]));
+        let c = b.bind(&[], &outputs).unwrap();
+        for n in [2, 3] {
+            let r = c.run_with_fresh(&[n, n], &[(0, n)]);
+            assert_eq!(r.is_ok(), !fixed || n == 3);
+        }
+        assert!(c.run_with_fresh(&[3, 3], &[(0, 3), (0, 3)]).is_err());
+        assert!(c.run_with_fresh(&[3, 3], &[]).is_err());
+    }
+    let b = fresh_child(vec![Add(Box::new(Length(0)), Box::new(Literal(1)))]);
+    let c = b.bind(&[], &[array(&[Literal(3)])]).unwrap();
+    assert!(c.run_with_fresh(&[9], &[(0, 2)]).is_ok());
+    assert!(c.run_with_fresh(&[2], &[(0, 3)]).is_err());
+}
+
+#[test]
+fn call_checks_the_declared_range_of_its_export() {
+    let mut caller = open(1);
+    caller.lengths[0] = Declaration::Fresh(fresh_range(1));
+    let b = fresh_child(vec![Length(0)]);
+    let ys = [array(&[Length(0)])];
+    let check = Control::Call
+        .check_row(&[], &ys, &[b], None, &caller)
+        .unwrap();
+    let mut rows = caller.rows().unwrap();
+    rows.admit(&[], &ys, &[], &check).unwrap();
+    assert!(check.children[0].run_entry(&[2]).is_ok());
+    assert!(check.run_with_fresh(&[1], &[(0, 1)]).is_ok());
+    assert!(check.run_with_fresh(&[2], &[(0, 2)]).is_err());
+}
+
+#[test]
+fn region_checks_survive_finish_in_phase_order() {
+    let s = open(0);
+    let mut rows = s.rows().unwrap();
+    let add = |rows: &mut RowSources<'_>, t: Type| {
+        let xs = [array(&[Literal(1)]), t.clone()];
+        let b = Boundary {
+            parameters: vec![array(&[]), t],
+            yields: vec![array(&[])],
+            ..Default::default()
+        };
+        let c = Control::Map { sliced: 1, axis: 0 }
+            .check_row(&xs, &xs[..1], &[b], None, &s)
+            .unwrap();
+        rows.admit(&xs, &xs[..1], &[], &c).unwrap();
+    };
+    add(&mut rows, Type::Token(Channel::Named("e".into())));
+    rows.finish().unwrap();
+    let check = |rows: &RowSources<'_>, links, uses| -> std::result::Result<(), &'static str> {
+        links?;
+        rows.check_constants().map_err(|e| e.kind)?;
+        uses?;
+        rows.check_token_constants().map_err(|e| e.kind)?;
+        Err("token use")
+    };
+    assert_eq!(check(&rows, Ok(()), Ok(())), Err("TokenMisused"));
+    assert_eq!(check(&rows, Ok(()), Err("key use")), Err("key use"));
+    add(&mut rows, Type::Key("rng".into(), 1));
+    rows.finish().unwrap();
+    assert_eq!(check(&rows, Ok(()), Err("key use")), Err("KeyReused"));
+    add(&mut rows, Type::State(Box::new(array(&[]))));
+    rows.finish().unwrap();
+    assert_eq!(check(&rows, Ok(()), Ok(())), Err("StateMisused"));
+    assert_eq!(check(&rows, Err("state link"), Ok(())), Err("state link"));
+}
+
+#[test]
+fn builtin_results_share_a_single_produced_value_even_when_literals_come_first() {
+    let caller = fresh_child(vec![]).scope;
+    let mut sig = producing_signature();
+    sig.results = vec![ResultRule::Repeat(port(array(&[Length(0)])), Expr::Int(2))];
+    for pair in [
+        [Literal(3), Length(0)],
+        [Length(0), Literal(3)],
+        [Literal(3), Literal(3)],
+    ] {
+        let named = pair.contains(&Length(0));
+        let ys = pair.map(|x| array(&[x]));
+        let c = sig.bind(&[], &ys, &[], &caller).unwrap();
+        assert_eq!(c.fresh.len(), usize::from(named));
+        assert!(c.run_with_fresh(&[3], &[(0, 3)]).is_ok());
+        assert!(c.run_with_fresh(&[3], &[(0, 2)]).is_err());
+        assert!(c.run_with_fresh(&[2], &[(0, 2)]).is_err());
+        assert!(c.run_with_fresh(&[3], &[]).is_err());
+    }
+    let ys = vec![array(&[Literal(4)]); 2];
+    let c = sig.bind(&[], &ys, &[], &caller).unwrap();
+    assert!(c.run_with_fresh(&[], &[(0, 4)]).is_err());
+}
+
+#[test]
+fn product_limits_are_checked_also_in_true_premises_at_the_root() {
+    let mut scope = open(1);
+    let term = Scale(2, Box::new(Length(0)));
+    let premise = Constraint::Equal(term.clone(), term);
+    scope.constraints.push(Constraint::Conditioned {
+        left: Length(0),
+        right: Length(0),
+        premises: vec![premise],
+    });
+    let root = Boundary {
+        scope,
+        parameters: vec![array(&[Length(0)])],
+        ..Default::default()
+    };
+    let entry = root.entry_checks().unwrap();
+    assert!(!entry.can_stop());
+    assert_eq!(entry.run(&[i64::MAX]), Err(Stop::Limit));
+    let proof = root.scope.compose(&Length(0), &Length(0), 1000).unwrap();
+    assert_eq!(proof.run(&[i64::MAX]), Err(Stop::Limit));
+}
