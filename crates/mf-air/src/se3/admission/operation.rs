@@ -282,10 +282,19 @@ impl Row<'_> {
             }
         } else {
             stops.always |= table::expand(self, args, results)?;
-            if tag(rule) == 2 {
-                stops.always |= elementwise(&[args, results].concat())?.can_stop();
-            }
             let body = self.body.ok_or_else(unsupported)?;
+            if tag(rule) == 2 {
+                let aligned = elementwise(&[args, results].concat())?;
+                stops.always |= aligned.can_stop();
+                body.producers.check_use(&body.boundary, results, |_, _| {
+                    aligned.bindings.first().cloned()
+                })?;
+            } else if tag(rule) == 1 {
+                body.producers
+                    .check_use(&body.boundary, results, |i, path| {
+                        args.get(i)?.axis(path).ok().cloned()
+                    })?;
+            }
             let types = variables(&body.boundary, args, results);
             if !self.promised(&types) {
                 stops.inherit(&body.stops, &types);

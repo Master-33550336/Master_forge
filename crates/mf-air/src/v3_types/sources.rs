@@ -4,7 +4,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct RowSources<'a> {
-    scope: &'a Scope,
+    pub(super) scope: &'a Scope,
     next: u64,
     constants: super::control::Constants,
     supplied: BTreeSet<u64>,
@@ -112,6 +112,9 @@ impl RowSources<'_> {
         for (i, producer) in order.into_iter().enumerate() {
             self.producers.order.insert((row, producer), (row, i));
         }
+        self.producers
+            .ranges
+            .extend(checks.producer_ranges().cloned());
         self.constants.merge(checks.constants);
         self.producers.sites.extend(places);
         self.supplied.extend(new.into_keys());
@@ -133,6 +136,9 @@ impl RowSources<'_> {
             require(a, b);
         }
         for (&k, &producer) in new {
+            if !checks.local.contains(&producer) {
+                return Err(UNBOUND.at(k, &[]));
+            }
             let Some(Length::Fresh(range)) = self.scope.lengths.get(index(k)?) else {
                 return Err(UNBOUND.at(k, &[]));
             };
@@ -194,6 +200,7 @@ impl RowSources<'_> {
 /// boundary so uses of a definition can resolve a body row without replay.
 #[derive(Default, Clone)]
 pub(crate) struct Producers {
+    pub(super) ranges: Vec<Range>,
     sites: BTreeMap<(u64, u64, Vec<u64>), (u64, u64)>,
     pub(super) order: BTreeMap<(u64, u64), (u64, usize)>,
 }
