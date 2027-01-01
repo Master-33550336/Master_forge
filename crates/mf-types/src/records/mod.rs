@@ -8,6 +8,12 @@ pub use recipe::RecipeError;
 mod recipe_tests;
 #[cfg(test)]
 mod recipe_vectors;
+mod shards;
+pub use shards::{ComponentPopulation, EncodedComponent, ShardError};
+#[cfg(test)]
+mod shard_vectors;
+#[cfg(test)]
+mod shards_tests;
 use crate::Reason;
 use codec::{Fields, Value, Writer, descend, encode, tag};
 pub use codec::{NonEmpty, Set};
