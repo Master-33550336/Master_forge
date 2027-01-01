@@ -299,10 +299,10 @@ fn changed_view(c: &Case, m: &[u8]) {
             .operands
             .last()
             .unwrap()
-            .items()
+            .items(&Cursor::default())
             .unwrap()
             .iter()
-            .map(|x| x.fixed().unwrap())
+            .map(|x| x.fixed(&Cursor::default()).unwrap())
             .collect::<Vec<_>>();
         let expected = array(c["opened_shape"])
             .iter()

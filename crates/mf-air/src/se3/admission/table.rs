@@ -5,17 +5,28 @@ mod meter;
 use crate::v3_types::Comparison::{False, True, Unknown};
 use meter::Meter;
 use std::rc::Rc;
+#[cfg(test)]
 fn invalid() -> Error {
     error("DefinitionInvalid", "rule")
 }
-fn large() -> Error {
-    error("ProductTooLarge", "i64")
+
+// Section 5.7. Only an undecided value can be used to build a symbolic
+// expression. A failed calculation under a condition has no identity.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum State<T> {
+    Known(T),
+    Undecided,
+    NoValue,
 }
+use State::{Known, Undecided};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Item {
     Number(Dim),
-    Bool(Comparison),
+    Bool(bool),
     List(Vec<Item>),
+    // A reached part had no value, but the entries still exist for
+    // iteration, product admission and logical storage (§13.4).
+    PartialList(Vec<Item>),
     Digit(Box<Item>, Box<Item>),
     // Section 5.7: compare open operations by their evaluated children.
     Term(std::mem::Discriminant<Expr>, Rc<[Item]>),
@@ -26,22 +37,22 @@ enum Item {
     // an open term this value has no identity, even with itself (§5.7).
     NoValue,
 }
-use Item::{Bool, Digit, Entry, Factors, List, NoValue, Number, Open, Term};
+use Item::{Bool, Digit, Entry, Factors, List, NoValue, Number, Open, PartialList, Term};
 fn term(e: &Expr, args: impl Into<Rc<[Item]>>) -> Item {
     Term(std::mem::discriminant(e), args.into())
 }
-fn identical(a: &[Item], b: &[Item]) -> Result<bool> {
+fn identical(a: &[Item], b: &[Item], cursor: &Cursor) -> Checked<bool> {
     if a.len() != b.len() {
         return Ok(false);
     }
     for (x, y) in a.iter().zip(b) {
-        if x.compare(y)? != True {
+        if x.compare(y, cursor)? != Known(true) {
             return Ok(false);
         }
     }
     Ok(true)
 }
-fn same_factors(a: &[Item], b: &[Item]) -> Result<bool> {
+fn same_factors(a: &[Item], b: &[Item], cursor: &Cursor) -> Checked<bool> {
     if a.len() != b.len() {
         return Ok(false);
     }
@@ -49,7 +60,7 @@ fn same_factors(a: &[Item], b: &[Item]) -> Result<bool> {
     for x in a {
         let mut found = None;
         for (i, y) in right.iter().enumerate() {
-            if x.compare(y)? == True {
+            if x.compare(y, cursor)? == Known(true) {
                 found = Some(i);
                 break;
             }
@@ -65,105 +76,159 @@ fn same_factors(a: &[Item], b: &[Item]) -> Result<bool> {
 fn int(x: i64) -> Item {
     Number(Dim::Literal(x))
 }
-fn truth(x: bool) -> Item {
-    Bool(if x { True } else { False })
-}
 impl Item {
     fn has_value(&self) -> bool {
         match self {
-            NoValue => false,
-            List(entries) => entries.iter().all(Self::has_value),
-            _ => true,
+            NoValue | PartialList(_) => false,
+            Digit(n, s) => n.has_value() && s.has_value(),
+            Number(_) | Bool(_) | List(_) | Term(..) | Entry(_) | Factors(_) | Open => true,
         }
     }
-    fn compare(&self, rhs: &Self) -> Result<Comparison> {
-        if !self.has_value() || !rhs.has_value() {
-            return Ok(Unknown);
+    fn incomplete(self) -> Self {
+        match self {
+            List(xs) | PartialList(xs) => PartialList(xs),
+            Digit(n, s) if !n.has_value() || !s.has_value() => Digit(n, s),
+            Number(_) | Bool(_) | Term(..) | Entry(_) | Factors(_) | Open | NoValue | Digit(..) => {
+                NoValue
+            }
         }
-        Ok(match (self, rhs) {
-            (Number(a), Number(b)) => a.compare(b)?,
-            (List(a), List(b)) => {
-                if a.len() != b.len() {
-                    return Ok(False);
+    }
+    fn compare(&self, rhs: &Self, cursor: &Cursor) -> Checked<State<bool>> {
+        if !self.has_value() || !rhs.has_value() {
+            return Ok(State::NoValue);
+        }
+        let mismatch = || match rhs {
+            Term(..) | Entry(_) | Factors(_) | Open => Ok(Undecided),
+            Number(_) | List(_) | Digit(..) | Bool(_) => Err(cursor.invalid("comparison")),
+            NoValue | PartialList(_) => Ok(State::NoValue),
+        };
+        Ok(match self {
+            Number(a) => {
+                let Number(b) = rhs else { return mismatch() };
+                match cursor.checked("dimension comparison", a.compare(b))? {
+                    True => Known(true),
+                    False => Known(false),
+                    Unknown => Undecided,
                 }
-                let mut ans = True;
+            }
+            List(a) => {
+                let List(b) = rhs else { return mismatch() };
+                if a.len() != b.len() {
+                    return Ok(Known(false));
+                }
+                let mut ans = Known(true);
                 for (x, y) in a.iter().zip(b) {
-                    match x.compare(y)? {
-                        False => return Ok(False),
-                        Unknown => ans = Unknown,
-                        _ => (),
+                    match x.compare(y, cursor)? {
+                        Known(false) => return Ok(Known(false)),
+                        Known(true) => (),
+                        Undecided => ans = Undecided,
+                        State::NoValue => return Ok(State::NoValue),
                     }
                 }
                 ans
             }
-            (Term(x, a), Term(y, b)) if x == y && identical(a, b)? => True,
-            (Entry(i), Entry(j)) if i == j => True,
-            (Factors(a), Factors(b)) if same_factors(a, b)? => True,
-            (Term(..) | Entry(_) | Factors(_), _) | (_, Term(..) | Entry(_) | Factors(_)) => {
-                Unknown
-            }
-            (Open, _) | (_, Open) | (Bool(Unknown), _) | (_, Bool(Unknown)) => Unknown,
-            (Bool(a), Bool(b)) => {
-                if a == b {
-                    True
+            Term(x, a) => {
+                if let Term(y, b) = rhs
+                    && x == y
+                    && identical(a, b, cursor)?
+                {
+                    Known(true)
                 } else {
-                    False
+                    Undecided
                 }
             }
-            (Digit(a, b), Digit(c, d)) => match (a.compare(c)?, b.compare(d)?) {
-                (False, _) | (_, False) => False,
-                (True, True) => True,
-                _ => Unknown,
-            },
-            _ => return Err(invalid()),
+            Entry(i) => {
+                if let Entry(j) = rhs
+                    && i == j
+                {
+                    Known(true)
+                } else {
+                    Undecided
+                }
+            }
+            Factors(a) => {
+                if let Factors(b) = rhs
+                    && same_factors(a, b, cursor)?
+                {
+                    Known(true)
+                } else {
+                    Undecided
+                }
+            }
+            Open => Undecided,
+            NoValue | PartialList(_) => State::NoValue,
+            Bool(a) => {
+                let Bool(b) = rhs else { return mismatch() };
+                Known(a == b)
+            }
+            Digit(a, b) => {
+                let Digit(c, d) = rhs else { return mismatch() };
+                let x = a.compare(c, cursor)?;
+                let y = b.compare(d, cursor)?;
+                if x == State::NoValue || y == State::NoValue {
+                    State::NoValue
+                } else if x == Known(false) || y == Known(false) {
+                    Known(false)
+                } else if x == Known(true) && y == Known(true) {
+                    Known(true)
+                } else {
+                    Undecided
+                }
+            }
         })
     }
-    fn integer(&self) -> Result<Option<i64>> {
+    fn integer(&self, cursor: &Cursor) -> Checked<State<i64>> {
         match self {
-            Number(Dim::Literal(x)) => Ok(Some(*x)),
-            Number(d) => Ok(d.constant()?),
-            NoValue | Open | Term(..) | Entry(_) | Factors(_) => Ok(None),
-            _ => Err(invalid()),
+            Number(Dim::Literal(x)) => Ok(Known(*x)),
+            Number(d) => Ok(cursor
+                .checked("dimension value", d.constant())?
+                .map_or(Undecided, Known)),
+            NoValue => Ok(State::NoValue),
+            Open | Term(..) | Entry(_) | Factors(_) => Ok(Undecided),
+            List(_) | PartialList(_) | Bool(_) | Digit(..) => Err(cursor.invalid("integer")),
         }
     }
-    fn flag(&self) -> Result<Comparison> {
+    fn flag(&self, cursor: &Cursor) -> Checked<State<bool>> {
         match self {
-            Bool(x) => Ok(*x),
-            NoValue | Open | Term(..) | Entry(_) => Ok(Unknown),
-            _ => Err(invalid()),
+            Bool(x) => Ok(Known(*x)),
+            NoValue => Ok(State::NoValue),
+            Open | Term(..) | Entry(_) => Ok(Undecided),
+            List(_) | PartialList(_) | Number(_) | Digit(..) | Factors(_) => {
+                Err(cursor.invalid("condition"))
+            }
         }
     }
-    fn open_list(&self) -> bool {
-        matches!(self, NoValue | Open | Term(..) | Entry(_))
-    }
-    fn list(&self) -> Result<&[Item]> {
+    fn list(&self, cursor: &Cursor) -> Checked<State<&[Item]>> {
         match self {
-            List(l) => Ok(l),
-            _ => Err(invalid()),
+            List(l) | PartialList(l) => Ok(Known(l)),
+            NoValue => Ok(State::NoValue),
+            Open | Term(..) | Entry(_) => Ok(Undecided),
+            Bool(_) | Number(_) | Digit(..) | Factors(_) => Err(cursor.invalid("list value")),
         }
     }
 }
 impl Cursor {
-    fn product(&self, check: &'static str, values: &[Item]) -> Result<Item> {
+    fn product(&self, check: &'static str, values: &[Item]) -> Checked<Item> {
         let mut factors = vec![];
         let mut other = vec![];
         for item in values {
             let terms = match item {
                 Factors(f) => f.as_ref(),
-                _ => std::slice::from_ref(item),
+                NoValue | Open | Number(_) | List(_) | PartialList(_) | Bool(_) | Entry(_)
+                | Digit(..) | Term(..) => std::slice::from_ref(item),
             };
             for v in terms {
                 match v {
                     Number(x) => factors.push(x.clone()),
                     Term(..) | Entry(_) | Open | NoValue => other.push(v.clone()),
-                    _ => return Err(self.failure(check, invalid())),
+                    Factors(_) | List(_) | PartialList(_) | Bool(_) | Digit(..) => {
+                        return Err(self.invalid(check));
+                    }
                 }
             }
         }
-        if let Err(e) = Dim::check_product(&factors) {
-            return Err(self.failure(check, e.into()));
-        }
-        let value = dimension_product(factors)?;
+        self.checked(check, Dim::check_product(&factors))?;
+        let value = dimension_product(factors, self, check)?;
         if other.contains(&NoValue) {
             return Ok(NoValue);
         }
@@ -174,10 +239,11 @@ impl Cursor {
             return Ok(value);
         }
         // Section 5.7: only simplify after admitting the entire product.
-        match value.integer()? {
-            Some(0) => return Ok(int(0)),
-            Some(1) => (),
-            _ => other.push(value),
+        match value.integer(self)? {
+            Known(0) => return Ok(int(0)),
+            Known(1) => (),
+            Known(_) | Undecided => other.push(value),
+            State::NoValue => return Ok(NoValue),
         }
         if other.len() == 1 {
             return Ok(other.pop().unwrap());
@@ -185,12 +251,14 @@ impl Cursor {
         Ok(Factors(other.into()))
     }
 }
-fn dimension_product(factors: Vec<Dim>) -> Result<Item> {
+fn dimension_product(factors: Vec<Dim>, cursor: &Cursor, check: &'static str) -> Checked<Item> {
     let mut coefficient = 1i64;
     let mut other = vec![];
     for factor in factors {
         if let Dim::Literal(n) = factor {
-            coefficient = coefficient.checked_mul(n).ok_or_else(large)?
+            coefficient = coefficient
+                .checked_mul(n)
+                .ok_or_else(|| cursor.large(check))?
         } else {
             other.push(factor)
         }
@@ -217,12 +285,12 @@ fn dimension_product(factors: Vec<Dim>) -> Result<Item> {
         Dim::Scale(coefficient, Box::new(x))
     }))
 }
-fn shape(t: &Type) -> Result<Item> {
+fn shape(t: &Type, cursor: &Cursor) -> Checked<Item> {
     if matches!(t, Type::Key(..)) {
         return Ok(List(vec![]));
     }
     let Type::Tensor(_, axes) = t else {
-        return Err(error("ShapeMismatch", "shape"));
+        return Err(cursor.shape("port shape"));
     };
     Ok(List(axes.iter().map(|a| Number(a.dim.clone())).collect()))
 }
@@ -237,22 +305,22 @@ struct Eval<'a> {
     declared: Item,
 }
 impl Eval<'_> {
-    fn setting(&mut self, k: u64) -> Result<Item> {
+    fn setting(&mut self, k: u64) -> Checked<Item> {
         let read = |cursor: &Cursor, d, b: &[u8]| {
             settings::number(d, b)
                 .and_then(|x| i64::try_from(x).ok())
                 .map(int)
-                .ok_or_else(|| cursor.failure("number", invalid()))
+                .ok_or_else(|| cursor.invalid("number"))
         };
         let Some(value) = self
             .settings
             .get(k as usize)
-            .ok_or_else(|| self.meter.cursor.failure("setting", invalid()))?
+            .ok_or_else(|| self.meter.cursor.invalid("setting"))?
         else {
             return Ok(Open);
         };
         match value {
-            Setting::Number(DType::Bool, b) => Ok(truth(b == &[1])),
+            Setting::Number(DType::Bool, b) => Ok(Bool(b == &[1])),
             Setting::Number(d, b) => read(&self.meter.cursor, *d, b),
             Setting::Numbers(d, v) => {
                 let mut values = vec![];
@@ -266,33 +334,38 @@ impl Eval<'_> {
             }
             Setting::Axes(v) => Ok(List(v.iter().map(|&n| int(n.into())).collect())),
             Setting::Length(d) => Ok(Number(d.clone())),
-            _ => Err(invalid()),
+            _ => Err(self.meter.cursor.invalid("setting type")),
         }
     }
-    fn eval(&mut self, e: &Expr) -> Result<Item> {
+    fn eval(&mut self, e: &Expr) -> Checked<Item> {
         // Each frame sees only its own reached children. Keep constructed
         // lists intact so that product admission still sees all factors.
         let outer = std::mem::take(&mut self.missing_part);
         let value = self.measured(e);
-        let missing = std::mem::replace(&mut self.missing_part, outer);
-        match value {
-            Ok(_) if missing && !matches!(e, Expr::List(..)) => Ok(NoValue),
-            other => other,
-        }
+        self.missing_part = outer;
+        value
     }
-    fn measured(&mut self, e: &Expr) -> Result<Item> {
+    fn calculate(&mut self, e: &Expr, extra: &mut u64) -> Checked<Item> {
+        let value = self.compute(e, extra)?;
+        Ok(if self.missing_part {
+            value.incomplete()
+        } else {
+            value
+        })
+    }
+    fn measured(&mut self, e: &Expr) -> Checked<Item> {
         // Section 13.1 step 5 enforces generated-list lengths but the
         // three expansion counters start at step 11, after constraints.
         if self.meter.arity_only {
-            return self.compute(e, &mut 0);
+            return self.calculate(e, &mut 0);
         }
         let base = self.meter.live;
         self.meter.visit()?;
         self.meter.hold(8)?;
         let mut extra = 0;
-        let result = self.compute(e, &mut extra);
+        let result = self.calculate(e, &mut extra);
         if let Ok(value) = &result {
-            let bytes = value.bytes()?;
+            let bytes = value.bytes(&self.meter.cursor)?;
             if matches!(
                 e,
                 Expr::Local(_)
@@ -315,7 +388,7 @@ impl Eval<'_> {
 
     // A row points at a node in the exchange. Keep the operation inside
     // the invoked table as a separate path, even for identical subtrees.
-    fn child(&mut self, e: &Expr, index: usize) -> Result<Item> {
+    fn child(&mut self, e: &Expr, index: usize) -> Checked<Item> {
         self.meter.cursor.enter(RuleSite::Child(index));
         let value = self.eval(e);
         self.meter.cursor.leave();
@@ -326,7 +399,7 @@ impl Eval<'_> {
 
     // An undecided branch can contain a calculation with no value. Its
     // completed work still counts, and a limit is never a branch result.
-    fn arm(&mut self, expr: &Expr, index: usize) -> Result<Item> {
+    fn arm(&mut self, expr: &Expr, index: usize) -> Checked<Item> {
         match self.child(expr, index) {
             Err(e) if matches!(e.name, "DefinitionInvalid" | "ProductTooLarge") => {
                 self.missing_part = true;
@@ -336,64 +409,71 @@ impl Eval<'_> {
         }
     }
 
-    fn compute(&mut self, e: &Expr, extra: &mut u64) -> Result<Item> {
+    fn compute(&mut self, e: &Expr, extra: &mut u64) -> Checked<Item> {
         Ok(match e {
             Expr::Int(n) => int(*n),
             Expr::Local(i) => self
                 .locals
                 .get(*i as usize)
-                .ok_or_else(|| self.meter.cursor.failure("local", invalid()))?
+                .ok_or_else(|| self.meter.cursor.invalid("local"))?
                 .clone(),
             Expr::Setting(k) => self.setting(*k)?,
             Expr::Declared => self.declared.clone(),
             Expr::Shape(k) => self
                 .operands
                 .get(*k as usize)
-                .ok_or_else(|| self.meter.cursor.failure("shape", invalid()))?
+                .ok_or_else(|| self.meter.cursor.invalid("shape"))?
                 .clone(),
             Expr::List(_, v) if v.len() as u64 > wire::limit_named("rule_items") => {
-                return Err(self.meter.cursor.failure("list", limit()));
+                return Err(self.meter.cursor.limit("list"));
             }
             Expr::List(_, v) => List(
                 v.iter()
                     .enumerate()
                     .map(|(i, x)| self.child(x, i))
-                    .collect::<Result<_>>()?,
+                    .collect::<Checked<_>>()?,
             ),
             Expr::Range(x) => {
                 let end = self.child(x, 0)?;
-                let Some(n) = end.integer()? else {
-                    return Ok(term(e, [end]));
+                let n = match end.integer(&self.meter.cursor)? {
+                    Known(n) => n,
+                    Undecided => return Ok(term(e, [end])),
+                    State::NoValue => return Ok(NoValue),
                 };
                 if n < 0 {
-                    return Err(self.meter.cursor.failure("range end", invalid()));
+                    return Err(self.meter.cursor.invalid("range end"));
                 }
                 if n as u64 > wire::limit_named("rule_items") {
-                    return Err(self.meter.cursor.capture(limit().site(RuleSite::Range)));
+                    return Err(self.meter.cursor.range_limit());
                 }
                 List((0..n).map(int).collect())
             }
             Expr::Each(xs, body) | Expr::Keep(xs, body) => {
                 let values = self.child(xs, 0)?;
                 *extra = values.len();
-                if values.open_list() {
-                    if !self.meter.arity_only {
-                        self.meter.hold(8)?;
+                let entries = match values.list(&self.meter.cursor)? {
+                    Known(entries) => entries,
+                    State::NoValue => return Ok(NoValue),
+                    Undecided => {
+                        if !self.meter.arity_only {
+                            self.meter.hold(8)?;
+                        }
+                        self.locals.push(Entry(self.open_depth));
+                        self.open_depth += 1;
+                        let result = self.arm(body, 1);
+                        self.open_depth -= 1;
+                        self.locals.pop();
+                        if !self.meter.arity_only {
+                            self.meter.live -= 8;
+                        }
+                        return Ok(term(e, [values, result?]));
                     }
-                    self.locals.push(Entry(self.open_depth));
-                    self.open_depth += 1;
-                    let result = self.arm(body, 1);
-                    self.open_depth -= 1;
-                    self.locals.pop();
-                    if !self.meter.arity_only {
-                        self.meter.live -= 8;
-                    }
-                    return Ok(term(e, [values, result?]));
-                }
+                };
                 let mut unknown = false;
+                let mut missing = false;
                 let mut tests = vec![];
                 let mut out = vec![];
-                for (i, x) in values.list()?.iter().enumerate() {
+                for (i, x) in entries.iter().enumerate() {
                     if !self.meter.arity_only {
                         self.meter.hold(8)?;
                     }
@@ -409,16 +489,19 @@ impl Eval<'_> {
                     if matches!(e, Expr::Each(..)) {
                         out.push(entry)
                     } else {
-                        let flag = entry.flag()?;
+                        let flag = entry.flag(&self.meter.cursor)?;
                         tests.push(entry);
                         match flag {
-                            True => out.push(x.clone()),
-                            False => (),
-                            Unknown => unknown = true,
+                            Known(true) => out.push(x.clone()),
+                            Known(false) => (),
+                            Undecided => unknown = true,
+                            State::NoValue => missing = true,
                         }
                     }
                 }
-                if unknown {
+                if missing {
+                    NoValue
+                } else if unknown {
                     term(e, [values, List(tests)])
                 } else {
                     List(out)
@@ -430,28 +513,30 @@ impl Eval<'_> {
                     *extra = values.len();
                 }
                 let index = self.child(i, 1)?;
-                let Some(i) = index.integer()? else {
-                    return Ok(term(e, [values, index]));
+                let i = match index.integer(&self.meter.cursor)? {
+                    Known(i) => i,
+                    Undecided => return Ok(term(e, [values, index])),
+                    State::NoValue => return Ok(NoValue),
                 };
-                if values.open_list() {
-                    return Ok(term(e, [values, index]));
-                }
-                let l = values.list()?;
+                let l = match values.list(&self.meter.cursor)? {
+                    Known(entries) => entries,
+                    Undecided => return Ok(term(e, [values, index])),
+                    State::NoValue => return Ok(NoValue),
+                };
                 let index_error = || {
-                    self.meter.cursor.failure(
-                        if matches!(e, Expr::Stride(..)) {
-                            "stride index"
-                        } else {
-                            "at index"
-                        },
-                        invalid(),
-                    )
+                    self.meter.cursor.invalid(if matches!(e, Expr::Stride(..)) {
+                        "stride index"
+                    } else {
+                        "at index"
+                    })
                 };
                 let i = usize::try_from(i).map_err(|_| index_error())?;
                 let item = l.get(i).ok_or_else(index_error)?;
                 if matches!(e, Expr::Stride(..)) {
                     let tail = &l[i + 1..];
-                    *extra = extra.checked_add(tail.len() as u64).ok_or_else(limit)?;
+                    *extra = extra
+                        .checked_add(tail.len() as u64)
+                        .ok_or_else(|| self.meter.cursor.limit("stride operations"))?;
                     self.meter.cursor.product("stride", tail)?
                 } else {
                     item.clone()
@@ -459,10 +544,11 @@ impl Eval<'_> {
             }
             Expr::Count(xs) | Expr::Product(xs) | Expr::Permutation(xs) => {
                 let values = self.child(xs, 0)?;
-                if values.open_list() {
-                    return Ok(term(e, [values]));
-                }
-                let l = values.list()?;
+                let l = match values.list(&self.meter.cursor)? {
+                    Known(entries) => entries,
+                    Undecided => return Ok(term(e, [values])),
+                    State::NoValue => return Ok(NoValue),
+                };
                 if !matches!(e, Expr::Count(_)) {
                     *extra = values.len();
                 }
@@ -472,32 +558,37 @@ impl Eval<'_> {
                     _ => {
                         let mut seen = BTreeSet::new();
                         for x in l {
-                            let Some(i) = x.integer()? else {
-                                return Ok(term(e, [values]));
+                            let i = match x.integer(&self.meter.cursor)? {
+                                Known(i) => i,
+                                State::NoValue => return Ok(NoValue),
+                                Undecided => return Ok(term(e, [values])),
                             };
                             if i < 0 || i as usize >= l.len() || !seen.insert(i) {
-                                return Ok(Bool(False));
+                                return Ok(Bool(false));
                             }
                         }
-                        Bool(True)
+                        Bool(true)
                     }
                 }
             }
             Expr::Find(xs, value) => {
                 let l = self.child(xs, 0)?;
                 let v = self.child(value, 1)?;
-                if l.open_list() {
-                    return Ok(term(e, [l, v]));
-                }
-                for (i, x) in l.list()?.iter().enumerate() {
+                let entries = match l.list(&self.meter.cursor)? {
+                    Known(entries) => entries,
+                    Undecided => return Ok(term(e, [l, v])),
+                    State::NoValue => return Ok(NoValue),
+                };
+                for (i, x) in entries.iter().enumerate() {
                     *extra = i as u64 + 1;
-                    match x.compare(&v)? {
-                        True => return Ok(int(i as i64)),
-                        Unknown => return Ok(term(e, [l, v])),
-                        False => (),
+                    match x.compare(&v, &self.meter.cursor)? {
+                        Known(true) => return Ok(int(i as i64)),
+                        Known(false) => (),
+                        Undecided => return Ok(term(e, [l, v])),
+                        State::NoValue => return Ok(NoValue),
                     }
                 }
-                return Err(self.meter.cursor.failure("find", invalid()));
+                return Err(self.meter.cursor.invalid("find"));
             }
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -510,17 +601,20 @@ impl Eval<'_> {
                 if matches!(e, Expr::Mul(..)) {
                     return self.meter.cursor.product("mul", &[a, b]);
                 }
-                if let (Some(x), Some(y)) = (a.integer()?, b.integer()?) {
+                if let (Known(x), Known(y)) = (
+                    a.integer(&self.meter.cursor)?,
+                    b.integer(&self.meter.cursor)?,
+                ) {
                     let (value, check) = match e {
                         Expr::Add(..) => (x.checked_add(y), "add"),
                         Expr::Sub(..) => (x.checked_sub(y), "subtract"),
                         Expr::Mod(..) => ((y > 0).then(|| x.rem_euclid(y)), "mod divisor"),
                         Expr::Power(..) if y >= 0 => (super::power(x, y), "power result"),
                         Expr::Power(..) => (None, "power exponent"),
-                        Expr::Less(..) => return Ok(truth(x < y)),
+                        Expr::Less(..) => return Ok(Bool(x < y)),
                         _ => unreachable!(),
                     };
-                    int(value.ok_or_else(|| self.meter.cursor.failure(check, invalid()))?)
+                    int(value.ok_or_else(|| self.meter.cursor.invalid(check))?)
                 } else if let (Expr::Add(..), Number(x), Number(y)) = (e, &a, &b) {
                     Number(Dim::Add(Box::new(x.clone()), Box::new(y.clone())))
                 } else {
@@ -531,55 +625,63 @@ impl Eval<'_> {
                 let left = self.child(a, 0)?;
                 let right = self.child(b, 1)?;
                 *extra = left.pairs(&right);
-                match left.compare(&right)? {
-                    Unknown => term(e, [left, right]),
-                    result => Bool(result),
+                match left.compare(&right, &self.meter.cursor)? {
+                    Undecided => term(e, [left, right]),
+                    State::NoValue => NoValue,
+                    Known(result) => Bool(result),
                 }
             }
             Expr::And(a, b) | Expr::Or(a, b) => {
-                let stop = if matches!(e, Expr::And(..)) {
-                    False
-                } else {
-                    True
-                };
+                let stop = matches!(e, Expr::Or(..));
                 let x = self.child(a, 0)?;
-                if x.flag()? == stop {
-                    return Ok(Bool(stop));
-                }
-                let y = if x.flag()? == Unknown {
-                    self.arm(b, 1)?
-                } else {
-                    self.child(b, 1)?
-                };
-                if y.flag()? == stop {
-                    Bool(stop)
-                } else if x.flag()? == Unknown || y.flag()? == Unknown {
-                    term(e, [x, y])
-                } else {
-                    y
+                match x.flag(&self.meter.cursor)? {
+                    Known(v) if v == stop => Bool(stop),
+                    Known(_) => {
+                        let y = self.child(b, 1)?;
+                        match y.flag(&self.meter.cursor)? {
+                            Known(v) => Bool(v),
+                            Undecided => term(e, [x, y]),
+                            State::NoValue => NoValue,
+                        }
+                    }
+                    State::NoValue => {
+                        self.child(b, 1)?;
+                        NoValue
+                    }
+                    Undecided => {
+                        let y = self.arm(b, 1)?;
+                        match y.flag(&self.meter.cursor)? {
+                            Known(v) if v == stop => Bool(stop),
+                            Known(_) | Undecided => term(e, [x, y]),
+                            State::NoValue => NoValue,
+                        }
+                    }
                 }
             }
             Expr::Not(x) => {
                 let v = self.child(x, 0)?;
-                match v.flag()? {
-                    True => Bool(False),
-                    False => Bool(True),
-                    Unknown => term(e, [v]),
+                match v.flag(&self.meter.cursor)? {
+                    Known(b) => Bool(!b),
+                    Undecided => term(e, [v]),
+                    State::NoValue => NoValue,
                 }
             }
             Expr::Choose(c, a, b) => {
                 let test = self.child(c, 0)?;
-                match test.flag()? {
-                    True => self.child(a, 1)?,
-                    False => self.child(b, 2)?,
-                    Unknown => term(e, [test, self.arm(a, 1)?, self.arm(b, 2)?]),
+                match test.flag(&self.meter.cursor)? {
+                    Known(true) => self.child(a, 1)?,
+                    Known(false) => self.child(b, 2)?,
+                    Undecided => term(e, [test, self.arm(a, 1)?, self.arm(b, 2)?]),
+                    State::NoValue => NoValue,
                 }
             }
             Expr::Bits(x, i, n) => {
                 let args = [self.child(x, 0)?, self.child(i, 1)?, self.child(n, 2)?];
-                let (Some(x), Some(i), Some(n)) =
-                    (args[0].integer()?, args[1].integer()?, args[2].integer()?)
-                else {
+                let (Known(x), Known(i), Known(n)) = (
+                    args[0].integer(&self.meter.cursor)?,
+                    args[1].integer(&self.meter.cursor)?,
+                    args[2].integer(&self.meter.cursor)?,
+                ) else {
                     return Ok(term(e, args));
                 };
                 for (bad, check) in [
@@ -590,7 +692,7 @@ impl Eval<'_> {
                     (n > 64i64.saturating_sub(i), "bits count"),
                 ] {
                     if bad {
-                        return Err(self.meter.cursor.failure(check, invalid()));
+                        return Err(self.meter.cursor.invalid(check));
                     }
                 }
                 int(((x as u64 >> i) & (u64::MAX.checked_shr((64 - n) as u32).unwrap_or(0))) as i64)
@@ -599,8 +701,10 @@ impl Eval<'_> {
                 let x = self.child(a, 0)?;
                 let y = self.child(b, 1)?;
                 for (item, check) in [(&x, "digit extent"), (&y, "digit step")] {
-                    if item.integer()?.is_some_and(|v| v < 0) {
-                        return Err(self.meter.cursor.failure(check, invalid()));
+                    if let Known(v) = item.integer(&self.meter.cursor)?
+                        && v < 0
+                    {
+                        return Err(self.meter.cursor.invalid(check));
                     }
                 }
                 Digit(Box::new(x), Box::new(y))
@@ -608,34 +712,42 @@ impl Eval<'_> {
         })
     }
 }
-pub(super) fn emit_count(table: &[u8]) -> Result<Option<Expr>> {
-    let emit = items(field(table, 1)).last().ok_or_else(invalid)?;
+pub(super) fn emit_count(table: &[u8]) -> Checked<Option<Expr>> {
+    let mut cursor = Cursor::default();
+    cursor.start(RuleSite::EmitCount);
+    let emit = items(field(table, 1))
+        .last()
+        .ok_or_else(|| cursor.invalid("missing emit"))?;
     if tag(emit) != 4 {
-        return Err(invalid());
+        return Err(cursor.invalid("expected emit"));
     }
     Ok(some(arg(emit, 0)).map(decode::expr))
 }
 impl Cursor {
-    fn check_count(&self, count: i64) -> Result<usize> {
+    fn check_count(&self, count: i64) -> Checked<usize> {
         if count < 1 || count as u64 > wire::limit_named("results") {
-            return Err(self.failure("count range", super::count()));
+            return Err(self.count("count range"));
         }
         Ok(count as usize)
     }
 }
 pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
-    arity_at(e, settings, None)
+    arity_at(e, settings, None).map_err(Into::into)
 }
 pub(super) fn arity_at(
     e: &Expr,
     settings: &[Option<Setting>],
     required: Option<(RuleSite, usize)>,
-) -> Result<usize> {
+) -> Checked<usize> {
+    let mut cursor = Cursor::default();
+    if let Some((site, _)) = required {
+        cursor.start(site);
+    }
     let mut eval = Eval {
         body: None,
         meter: Meter {
             arity_only: true,
-            cursor: Cursor(required.map(|(site, _)| site).into_iter().collect()),
+            cursor,
             ..Meter::default()
         },
         settings,
@@ -645,84 +757,132 @@ pub(super) fn arity_at(
         operands: vec![],
         declared: Open,
     };
-    let count = eval.eval(e)?.integer()?.ok_or_else(|| {
-        eval.meter
-            .cursor
-            .failure("open count", error("PortMismatch", "open count"))
-    })?;
+    let count = match eval.eval(e)?.integer(&eval.meter.cursor)? {
+        Known(n) => n,
+        Undecided => return Err(eval.meter.cursor.open_count()),
+        State::NoValue => return Err(eval.meter.cursor.count("no value")),
+    };
     let count = eval.meter.cursor.check_count(count)?;
     if required.is_some_and(|(_, expected)| count != expected) {
-        return Err(eval.meter.cursor.failure("required arity", super::count()));
+        return Err(eval.meter.cursor.count("required arity"));
     }
     Ok(count)
 }
 
 impl Cursor {
-    fn view(&mut self, groups: &Item, shape: &Item) -> Result<Vec<Item>> {
-        // Section 6.6.1: all three products precede the emptiness test.
-        let groups = groups.list()?;
+    fn view(&mut self, groups: &Item, shape: &Item) -> Checked<Vec<Item>> {
+        // Sections 6.6.1 and 13.4. Inspect all represented products before
+        // emptiness or span. A symbolic group or digit has no closed span.
+        let Known(groups) = groups.list(self)? else {
+            return Ok(vec![]);
+        };
         let mut axes = vec![];
+        let mut known = true;
         for (i, group) in groups.iter().enumerate() {
             self.enter(RuleSite::Member(i));
-            let mut extents = vec![];
-            for d in group.list()? {
-                let Digit(n, _) = d else {
-                    return Err(self.failure("view digit", invalid()));
-                };
-                extents.push(n.as_ref().clone());
-            }
-            axes.push(self.product("view group", &extents)?);
+            let axis = match group.list(self)? {
+                Undecided => {
+                    known = false;
+                    Open
+                }
+                State::NoValue => {
+                    known = false;
+                    NoValue
+                }
+                Known(digits) => {
+                    let mut extents = vec![];
+                    for (j, d) in digits.iter().enumerate() {
+                        self.enter(RuleSite::Member(j));
+                        extents.push(match d {
+                            Digit(n, _) => n.as_ref().clone(),
+                            Open | Term(..) | Entry(_) | NoValue => {
+                                known = false;
+                                d.clone()
+                            }
+                            List(_) | PartialList(_) | Bool(_) | Number(_) | Factors(_) => {
+                                return Err(self.invalid("view digit"));
+                            }
+                        });
+                        self.leave();
+                    }
+                    self.product("view group", &extents)?
+                }
+            };
+            axes.push(axis);
             self.leave();
         }
         self.product("view shape", &axes)?;
-        let size = self.product("view source", shape.list()?)?.integer()?;
+        let Known(source) = shape.list(self)? else {
+            return Ok(axes);
+        };
+        let size = self.product("view source", source)?.integer(self)?;
         let mut span = 0i128;
-        let mut known = true;
-        for group in groups {
-            for d in group.list()? {
-                let Digit(n, step) = d else { unreachable!() };
-                match (n.integer()?, step.integer()?) {
-                    (Some(0), _) => return Ok(axes),
-                    (Some(n), Some(step)) => {
-                        span = span.saturating_add(i128::from(n - 1) * i128::from(step))
+        let mut empty = false;
+        for (i, group) in groups.iter().enumerate() {
+            self.enter(RuleSite::Member(i));
+            if let Known(digits) = group.list(self)? {
+                for (j, d) in digits.iter().enumerate() {
+                    if let Digit(n, step) = d {
+                        self.enter(RuleSite::Member(j));
+                        let extent = n.integer(self)?;
+                        let stride = step.integer(self)?;
+                        self.leave();
+                        empty |= extent == Known(0);
+                        if let (Known(n), Known(step)) = (extent, stride) {
+                            span = span.saturating_add((i128::from(n) - 1) * i128::from(step));
+                        } else {
+                            known = false
+                        }
                     }
-                    _ => known = false,
                 }
             }
+            self.leave();
         }
-        if known && size.is_some_and(|n| span >= i128::from(n)) {
-            return Err(self.failure("view span", invalid()));
+        if known
+            && !empty
+            && let Known(n) = size
+            && span >= i128::from(n)
+        {
+            return Err(self.invalid("view span"));
         }
         Ok(axes)
     }
 }
 #[cfg(test)]
 fn view(groups: &Item, shape: &Item) -> Result<Vec<Item>> {
-    Cursor::default().view(groups, shape)
+    Cursor::default().view(groups, shape).map_err(Into::into)
 }
 fn frame<'a>(
     inputs: &[Type],
     outputs: &[Type],
     settings: &'a [Option<Setting>],
-) -> Result<Eval<'a>> {
+) -> Checked<Eval<'a>> {
+    let mut meter = Meter::initial(inputs, outputs, settings)?;
+    let mut operands = vec![];
+    for (i, input) in inputs.iter().enumerate() {
+        meter.cursor.start(RuleSite::Member(i));
+        operands.push(if matches!(input, Type::Key(..)) {
+            Open
+        } else {
+            shape(input, &meter.cursor)?
+        });
+    }
+    meter.cursor.start(RuleSite::Check("declared"));
+    let declared = outputs
+        .first()
+        .map(|t| shape(t, &meter.cursor))
+        .transpose()?
+        .unwrap_or(Open);
+    meter.cursor.clear();
     Ok(Eval {
         body: None,
-        meter: Meter::initial(inputs, outputs, settings)?,
+        meter,
         locals: vec![],
         open_depth: 0,
         missing_part: false,
         settings,
-        operands: inputs
-            .iter()
-            .map(|x| {
-                if matches!(x, Type::Key(..)) {
-                    Ok(Open)
-                } else {
-                    shape(x)
-                }
-            })
-            .collect::<Result<_>>()?,
-        declared: outputs.first().map(shape).transpose()?.unwrap_or(Open),
+        operands,
+        declared,
     })
 }
 
@@ -734,6 +894,14 @@ pub(super) fn expand(
     outputs: &[Type],
     checks: &mut Checks,
 ) -> Result<bool> {
+    expand_checked(row, inputs, outputs, checks).map_err(Into::into)
+}
+fn expand_checked(
+    row: &operation::Row<'_>,
+    inputs: &[Type],
+    outputs: &[Type],
+    checks: &mut Checks,
+) -> Checked<bool> {
     let mut state = frame(inputs, outputs, row.settings)?;
     state.body = row
         .body
@@ -749,24 +917,23 @@ pub(super) fn expand(
 }
 
 impl Eval<'_> {
-    fn repeat(&mut self, expr: &Expr, expected: usize) -> Result<()> {
+    fn repeat(&mut self, expr: &Expr, expected: usize) -> Checked<()> {
         let base = self.meter.live;
         self.count(expr, expected)?;
         self.meter.live = base;
         Ok(())
     }
-    fn count(&mut self, expr: &Expr, expected: usize) -> Result<()> {
-        let n = self
-            .eval(expr)?
-            .integer()?
-            .ok_or_else(|| self.meter.cursor.failure("multiplicity", invalid()))?;
+    fn count(&mut self, expr: &Expr, expected: usize) -> Checked<()> {
+        let Known(n) = self.eval(expr)?.integer(&self.meter.cursor)? else {
+            return Err(self.meter.cursor.invalid("multiplicity"));
+        };
         if self.meter.cursor.check_count(n)? != expected {
-            return Err(self.meter.cursor.failure("declared count", super::count()));
+            return Err(self.meter.cursor.count("declared count"));
         }
         Ok(())
     }
     // Zero terms are valid, unlike zero results from a repeat or emit.
-    fn reduction(&mut self, rule: &[u8]) -> Result<Option<Dim>> {
+    fn reduction(&mut self, rule: &[u8]) -> Checked<Option<Dim>> {
         if tag(rule) != 1 {
             return Ok(None);
         }
@@ -777,10 +944,11 @@ impl Eval<'_> {
         self.meter.live = base;
         match value {
             Number(terms) => Ok(Some(terms)),
-            _ => Err(self.meter.cursor.failure("terms", invalid())),
+            Bool(_) | List(_) | PartialList(_) | Digit(..) | Term(..) | Entry(_) | Factors(_)
+            | Open | NoValue => Err(self.meter.cursor.invalid("terms")),
         }
     }
-    fn invoke(&mut self, rule: &[u8], outputs: &[Type]) -> Result<bool> {
+    fn invoke(&mut self, rule: &[u8], outputs: &[Type]) -> Checked<bool> {
         self.meter.cursor.start(RuleSite::Check("invocation"));
         match tag(rule) {
             1 => {
@@ -794,18 +962,26 @@ impl Eval<'_> {
                     .operands
                     .iter()
                     .cloned()
-                    .chain(outputs.iter().map(shape).collect::<Result<Vec<_>>>()?)
+                    .chain(
+                        outputs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                self.meter.cursor.enter(RuleSite::Member(i));
+                                let v = shape(t, &self.meter.cursor);
+                                self.meter.cursor.leave();
+                                v
+                            })
+                            .collect::<Checked<Vec<_>>>()?,
+                    )
                     .collect::<Vec<_>>();
                 for (i, x) in shapes.iter().enumerate() {
                     self.meter.cursor.enter(RuleSite::Member(i));
                     for (j, y) in shapes.iter().enumerate().skip(i + 1) {
                         self.meter.cursor.enter(RuleSite::Member(j));
                         self.meter.extra(x.pairs(y))?;
-                        if x.compare(y)? == False {
-                            return Err(self
-                                .meter
-                                .cursor
-                                .failure("elementwise shape", error("ShapeMismatch", "shape")));
+                        if x.compare(y, &self.meter.cursor)? == Known(false) {
+                            return Err(self.meter.cursor.shape("elementwise shape"));
                         }
                         self.meter.cursor.leave();
                     }
@@ -818,10 +994,10 @@ impl Eval<'_> {
                 Ok(false)
             }
             3 => self.instructions(arg(rule, 0), outputs),
-            _ => Err(self.meter.cursor.capture(unsupported())),
+            _ => Err(self.meter.cursor.error("Unsupported", "operation")),
         }
     }
-    fn instructions(&mut self, t: &[u8], outputs: &[Type]) -> Result<bool> {
+    fn instructions(&mut self, t: &[u8], outputs: &[Type]) -> Checked<bool> {
         let base = self.meter.live;
         let original = self.operands.len();
         let rows = field(t, 1);
@@ -838,7 +1014,7 @@ impl Eval<'_> {
         self.locals.clear();
         answer
     }
-    fn run(&mut self, rows: &[u8], outputs: &[Type], count: Option<usize>) -> Result<bool> {
+    fn run(&mut self, rows: &[u8], outputs: &[Type], count: Option<usize>) -> Checked<bool> {
         let mut stop = false;
         let mut empty_axis = false;
         for (index, inst) in items(rows).enumerate() {
@@ -852,10 +1028,10 @@ impl Eval<'_> {
                 }
                 1 => {
                     let base = self.meter.live;
-                    let answer = self.eval(&decode::expr(first))?.flag()?;
+                    let answer = self.eval(&decode::expr(first))?.flag(&self.meter.cursor)?;
                     self.meter.live = base;
                     let fault = decode::fault(arg(inst, 1));
-                    if answer == False {
+                    if answer == Known(false) {
                         return match fault {
                             Fault::ShapeMismatch => {
                                 Err(self.meter.cursor.error("ShapeMismatch", "shape"))
@@ -878,28 +1054,25 @@ impl Eval<'_> {
                                 empty_axis = true;
                                 continue;
                             }
-                            _ => Err(invalid()),
+                            _ => Err(self.meter.cursor.invalid("need")),
                         };
                     }
-                    stop |= answer != True;
+                    stop |= answer != Known(true);
                 }
                 2 => {
                     let base = self.meter.live;
                     let expected = self.eval(&decode::expr(first))?;
                     for (i, output) in outputs.iter().enumerate() {
                         self.meter.cursor.enter(RuleSite::Member(i));
-                        let actual = shape(output)?;
+                        let actual = shape(output, &self.meter.cursor)?;
                         self.meter.visit()?;
                         self.meter.extra(expected.pairs(&actual))?;
-                        match expected.compare(&actual)? {
-                            True => (),
-                            False => {
-                                return Err(self
-                                    .meter
-                                    .cursor
-                                    .failure("given shape", error("ShapeMismatch", "shape")));
+                        match expected.compare(&actual, &self.meter.cursor)? {
+                            Known(true) => (),
+                            Known(false) => {
+                                return Err(self.meter.cursor.shape("given shape"));
                             }
-                            Unknown => stop = true,
+                            Undecided | State::NoValue => stop = true,
                         }
                         self.meter.cursor.leave();
                     }
@@ -933,11 +1106,11 @@ impl Eval<'_> {
                             self.meter.visit()?;
                             let value = self.eval(expr)?;
                             if *kind == 0 {
-                                let source =
-                                    self.operands.get(unsigned(data) as usize).ok_or_else(
-                                        || self.meter.cursor.failure("view input", invalid()),
-                                    )?;
-                                if let List(groups) = &value {
+                                let source = self
+                                    .operands
+                                    .get(unsigned(data) as usize)
+                                    .ok_or_else(|| self.meter.cursor.invalid("view input"))?;
+                                if let Known(groups) = value.list(&self.meter.cursor)? {
                                     self.meter.extra(source.len())?;
                                     self.meter.extra(value.len())?;
                                     for group in groups {
@@ -949,14 +1122,14 @@ impl Eval<'_> {
                                     }
                                 }
                             } else {
-                                stop |= match value.integer()? {
-                                    None => true,
-                                    Some(n) => match decode::dtype(data) {
+                                stop |= match value.integer(&self.meter.cursor)? {
+                                    Undecided | State::NoValue => true,
+                                    Known(n) => match decode::dtype(data) {
                                         DType::I32 => i32::try_from(n).is_err(),
                                         DType::I64 => false,
                                         DType::U32 => u32::try_from(n).is_err(),
                                         DType::U64 => n < 0,
-                                        _ => return Err(invalid()),
+                                        _ => return Err(self.meter.cursor.invalid("scalar type")),
                                     },
                                 };
                             }
@@ -969,20 +1142,24 @@ impl Eval<'_> {
                             } else {
                                 outputs
                             };
-                            if let Err(err) = body.producers.check_use(
-                                checks,
-                                Some(&body.boundary),
-                                ys,
-                                |i, path| {
-                                    let [axis] = path else { return None };
-                                    match views.get(&i)?.get(*axis as usize)? {
-                                        Number(d) => Some(d.clone()),
-                                        _ => None,
-                                    }
-                                },
-                            ) {
-                                return Err(self.meter.cursor.capture(err.into()));
-                            }
+                            self.meter.cursor.checked(
+                                "body binding",
+                                body.producers.check_use(
+                                    checks,
+                                    Some(&body.boundary),
+                                    ys,
+                                    |i, path| {
+                                        let [axis] = path else { return None };
+                                        match views.get(&i)?.get(*axis as usize)? {
+                                            Number(d) => Some(d.clone()),
+                                            List(_) | PartialList(_) | Digit(..) | Bool(_)
+                                            | Open | NoValue | Factors(_) | Term(..) | Entry(_) => {
+                                                None
+                                            }
+                                        }
+                                    },
+                                ),
+                            )?;
                         }
                         self.meter.visit()?;
                         self.meter.cursor.leave();
@@ -993,7 +1170,7 @@ impl Eval<'_> {
                         }
                     }
                 }
-                _ => return Err(invalid()),
+                _ => return Err(self.meter.cursor.invalid("instruction")),
             }
         }
         Ok(stop)
@@ -1006,7 +1183,9 @@ fn check(
     outputs: &[Type],
     settings: &[Option<Setting>],
 ) -> Result<bool> {
-    frame(inputs, outputs, settings)?.instructions(t, outputs)
+    frame(inputs, outputs, settings)?
+        .instructions(t, outputs)
+        .map_err(Into::into)
 }
 #[cfg(test)]
 fn reduction(
@@ -1015,7 +1194,9 @@ fn reduction(
     outputs: &[Type],
     settings: &[Option<Setting>],
 ) -> Result<Option<Dim>> {
-    frame(inputs, outputs, settings)?.reduction(rule)
+    frame(inputs, outputs, settings)?
+        .reduction(rule)
+        .map_err(Into::into)
 }
 #[cfg(test)]
 pub(super) fn test_visits(n: u64) -> Result<()> {
@@ -1023,19 +1204,19 @@ pub(super) fn test_visits(n: u64) -> Result<()> {
         visits: n - 1,
         ..Meter::default()
     };
-    m.visit()
+    m.visit().map_err(Into::into)
 }
 #[cfg(test)]
 pub(super) fn test_limits() -> [Error; 3] {
     [
         test_visits(wire::limit_named("rule_visits") + 1).unwrap_err(),
-        Meter::default().extra(u64::MAX).unwrap_err(),
-        Meter::default().hold(u64::MAX).unwrap_err(),
+        Meter::default().extra(u64::MAX).unwrap_err().into(),
+        Meter::default().hold(u64::MAX).unwrap_err().into(),
     ]
 }
 #[cfg(test)]
 pub(super) fn test_expression(e: &Expr) -> Result<()> {
-    frame(&[], &[], &[])?.eval(e).map(drop)
+    frame(&[], &[], &[])?.eval(e).map(drop).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -1149,11 +1330,11 @@ mod tests {
             (And(no(), bad_flag()), false),
             (Or(yes(), bad_flag()), true),
         ] {
-            assert_eq!(env.eval(&cond), Ok(truth(expected)));
+            assert_eq!(env.eval(&cond).map_err(Error::from), Ok(Bool(expected)));
         }
         for cond in [And(yes(), bad_flag()), Or(no(), bad_flag())] {
             assert_eq!(
-                env.eval(&cond),
+                env.eval(&cond).map_err(Error::from),
                 Err(invalid()
                     .site(RuleSite::Check("mod divisor"))
                     .site(RuleSite::Child(1))
@@ -1220,7 +1401,7 @@ mod tests {
                         settings: &values,
                         ..closed()
                     };
-                    let answer = state.eval(&condition);
+                    let answer = state.eval(&condition).map_err(Error::from);
                     if x == 2 {
                         answer.unwrap();
                     } else {
@@ -1284,7 +1465,7 @@ mod tests {
         );
         assert_eq!(env.locals, vec![int(1)]);
         assert_eq!(
-            env.eval(&Local(1)),
+            env.eval(&Local(1)).map_err(Error::from),
             Err(invalid().site(RuleSite::Check("local")))
         );
     }

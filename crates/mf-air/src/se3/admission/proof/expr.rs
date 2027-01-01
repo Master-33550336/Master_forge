@@ -4,7 +4,7 @@ impl Run<'_> {
     fn read_setting(&mut self, i: usize) -> Step<Value> {
         let v = self.settings[i].clone();
         if self.wide.contains(&i) {
-            for (i, x) in v.items()?.iter().enumerate() {
+            for (i, x) in v.items(&self.cursor)?.iter().enumerate() {
                 self.charge()?;
                 self.cursor.enter(RuleSite::Member(i));
                 x.within(AXIS, self.cursor.error("RuleItemOverflow", "setting item"))?;
@@ -22,7 +22,7 @@ impl Run<'_> {
         self.charge()?;
         if v.len() >= wire::limit_named("rule_items") as usize {
             self.cursor.enter(RuleSite::Member(v.len()));
-            return Err(Stop::Check(d, self.cursor.failure("append", limit())));
+            return Err(Stop::Check(d, self.cursor.limit("append")));
         }
         v.push(item);
         Ok(())
@@ -55,10 +55,10 @@ impl Run<'_> {
                 v.within(AXIS, self.cursor.error("NegativeRangeEnd", "range end"))?;
                 v.within(
                     Span(0, i128::from(wire::limit_named("rule_items"))),
-                    self.cursor.capture(limit().site(RuleSite::Range)),
+                    self.cursor.range_limit(),
                 )?;
                 let mut values = vec![];
-                for i in 0..v.fixed()? {
+                for i in 0..v.fixed(&self.cursor)? {
                     let item = self.int(i);
                     self.append(&mut values, item, v.dep)?;
                 }
@@ -67,7 +67,7 @@ impl Run<'_> {
             Each(l, b) | Keep(l, b) => self.iterate(l, b, matches!(e, Keep(..)))?,
             Choose(c, x, y) => {
                 let test = self.child(c, 0)?;
-                let mut value = if test.decide()? {
+                let mut value = if test.decide(&self.cursor)? {
                     self.child(x, 1)?
                 } else {
                     self.child(y, 2)?
@@ -77,7 +77,7 @@ impl Run<'_> {
             }
             And(x, y) | Or(x, y) => {
                 let a = self.child(x, 0)?;
-                if a.decide()? == matches!(e, And(..)) {
+                if a.decide(&self.cursor)? == matches!(e, And(..)) {
                     let b = self.child(y, 1)?;
                     self.value(Kind::Truth(b.truth()), a.dep.or(b.dep))
                 } else {
@@ -93,7 +93,7 @@ impl Run<'_> {
                 let a = self.child(l, 0)?;
                 match e {
                     Count(_) => self.num(a.len(), a.dep),
-                    Product(_) => self.product(a.items()?, a.dep)?,
+                    Product(_) => self.product(a.items(&self.cursor)?, a.dep)?,
                     _ => self.permutation(&a)?,
                 }
             }
@@ -118,7 +118,7 @@ impl Run<'_> {
         let list = self.child(source, 0)?;
         let mut dep = list.dep;
         let mut out = vec![];
-        for (i, item) in list.items()?.iter().enumerate() {
+        for (i, item) in list.items(&self.cursor)?.iter().enumerate() {
             self.charge()?;
             self.locals.push(item.clone());
             self.cursor.enter(RuleSite::Iteration(i));
@@ -127,7 +127,7 @@ impl Run<'_> {
             dep = dep.or(v.dep);
             if !keep {
                 self.append(&mut out, v, dep)?
-            } else if v.decide()? {
+            } else if v.decide(&self.cursor)? {
                 self.append(&mut out, item.clone(), dep)?
             }
             self.cursor.leave();
@@ -135,11 +135,11 @@ impl Run<'_> {
         Ok(self.list(out, dep))
     }
     fn permutation(&mut self, a: &Value) -> Step<Value> {
-        let items = a.items()?;
+        let items = a.items(&self.cursor)?;
         let mut seen = BTreeSet::new();
         for item in items {
             self.charge()?;
-            let v = item.fixed()?;
+            let v = item.fixed(&self.cursor)?;
             if v < 0 || v >= items.len() as i128 || !seen.insert(v) {
                 return Ok(self.value(Kind::Truth(Some(false)), a.dep));
             }
@@ -150,7 +150,11 @@ impl Run<'_> {
         let field = self.child(x, 0)?;
         let at = self.child(i, 1)?;
         let width = self.child(n, 2)?;
-        let (x, i, n) = (field.fixed()?, at.fixed()?, width.fixed()?);
+        let (x, i, n) = (
+            field.fixed(&self.cursor)?,
+            at.fixed(&self.cursor)?,
+            width.fixed(&self.cursor)?,
+        );
         field
             .dep
             .check(x >= 0, self.cursor.error("NegativeBitField", "bits field"))?;
@@ -173,8 +177,8 @@ impl Run<'_> {
         let d = a.dep.or(b.dep);
         Ok(match e {
             At(..) | Stride(..) => {
-                let items = a.items()?;
-                let i = b.fixed()?;
+                let items = a.items(&self.cursor)?;
+                let i = b.fixed(&self.cursor)?;
                 let stride = matches!(e, Stride(..));
                 d.check(
                     i >= 0 && i < items.len() as i128,
@@ -191,11 +195,16 @@ impl Run<'_> {
                 }
             }
             Find(..) => {
-                for (i, v) in a.items()?.iter().enumerate() {
+                for (i, v) in a.items(&self.cursor)?.iter().enumerate() {
                     match self.equal(v, &b)? {
                         Some(true) => return Ok(self.num(Span::point(i as i128), d)),
                         Some(false) => (),
-                        None => return Err(Stop::Check(v.dep.or(b.dep), invalid())),
+                        None => {
+                            return Err(Stop::Check(
+                                v.dep.or(b.dep),
+                                self.cursor.invalid("find comparison"),
+                            ));
+                        }
                     }
                 }
                 return Err(Stop::Check(
@@ -245,7 +254,7 @@ impl Run<'_> {
             }
             Mul(..) => self.product([&a, &b], d)?,
             Mod(..) => {
-                let (x, y) = (a.fixed()?, b.fixed()?);
+                let (x, y) = (a.fixed(&self.cursor)?, b.fixed(&self.cursor)?);
                 b.dep.check(
                     y > 0,
                     self.cursor.error("RuleDivisorInvalid", "mod divisor"),
@@ -253,7 +262,7 @@ impl Run<'_> {
                 self.num(Span::point(x.rem_euclid(y)), d)
             }
             Power(..) => {
-                let (x, y) = (a.fixed()? as i64, b.fixed()?);
+                let (x, y) = (a.fixed(&self.cursor)? as i64, b.fixed(&self.cursor)?);
                 b.dep.check(
                     y >= 0,
                     self.cursor.error("NegativeExponent", "power exponent"),

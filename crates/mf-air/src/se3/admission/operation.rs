@@ -203,27 +203,23 @@ fn control(op: &str, settings: &[Option<Setting>]) -> Option<Control> {
     })
 }
 
-pub(super) fn child_count(sig: &Signature, n: usize) -> Result<()> {
+pub(super) fn child_count(sig: &Signature, n: usize) -> Checked<()> {
     match sig.children {
         ChildRule::Exactly(k) if k == n as u64 => Ok(()),
         ChildRule::AtLeast(k) if k <= n as u64 => Ok(()),
-        _ => Err(Cursor::default().failure("children", count())),
+        _ => Err(Cursor::default().count("children")),
     }
 }
 impl Row<'_> {
-    fn arity(&self, e: &Expr, expected: usize, site: RuleSite) -> Result<()> {
-        match table::arity_at(e, self.settings, Some((site, expected))) {
-            Ok(_) => Ok(()),
-            Err(mut e) => {
-                if e.name == "DefinitionInvalid" {
-                    e.name = "PortMismatch";
-                    e.reason = "count";
-                }
-                Err(e)
-            }
-        }
+    fn arity(&self, e: &Expr, expected: usize, site: RuleSite) -> Checked<()> {
+        table::arity_at(e, self.settings, Some((site, expected)))
+            .map(drop)
+            .map_err(Located::for_count)
     }
     pub fn counts(&self, args: usize, results: usize) -> Result<()> {
+        self.checked_counts(args, results).map_err(Into::into)
+    }
+    fn checked_counts(&self, args: usize, results: usize) -> Checked<()> {
         let sig = self.sig;
         child_count(sig, self.children.len())?;
         if !match sig.operands.last() {
@@ -232,7 +228,7 @@ impl Row<'_> {
                 .is_some_and(|x| x as u64 >= *k),
             _ => args == sig.operands.len(),
         } {
-            return Err(Cursor::default().failure("operands", count()));
+            return Err(Cursor::default().count("operands"));
         }
         if !match sig.results.last() {
             Some(ResultRule::Group(k)) => results
@@ -244,7 +240,7 @@ impl Row<'_> {
             }
             _ => results == sig.results.len(),
         } {
-            return Err(Cursor::default().failure("results", count()));
+            return Err(Cursor::default().count("results"));
         }
         let rule = field(self.m, 6);
         if tag(rule) == 3

@@ -52,7 +52,7 @@ fn test(p: &Plan, cap: u64) -> (Result<()>, u64) {
     let mut meter = Meter { used: 0, cap };
     let answer = match p.prove(&mut meter) {
         Ok(()) => Ok(()),
-        Err(Stop::Check(_, e)) => Err(e),
+        Err(Stop::Check(_, e)) => Err(e.into()),
         Err(Stop::Exhausted(_)) => Err(exhausted()),
         Err(Stop::Excluded) => panic!(),
     };
@@ -320,7 +320,7 @@ fn setting_conversions_are_at_the_read() {
                 if matches!(setting, SettingType::Numbers(_)) {
                     expected = expected.site(RuleSite::Member(1));
                 }
-                assert!(matches!(r.eval(&Slot(0)),Err(Stop::Check(_,e)) if e==expected))
+                assert!(matches!(r.eval(&Slot(0)),Err(Stop::Check(_,e)) if *e==expected))
             }
         }
         assert_eq!(prove(&p), Ok(()));
@@ -470,7 +470,7 @@ fn item_coordinates_determine_the_first_refusal() {
                     .site(RuleSite::Iteration(1))
                     .site(RuleSite::Child(0))
             } else {
-                count()
+                count().site(RuleSite::Check("proof count range"))
             }
             .site(RuleSite::Repeat))
         );
@@ -564,11 +564,11 @@ fn range_split_uses_the_lower_comparison_alone() {
     let span = Span(0, 3);
     let (result, k) = run(span, span, 10000);
     assert!(
-        matches!(result,Err(Stop::Check(_,e)) if e==view_failure().site(RuleSite::Instruction(1)))
+        matches!(result,Err(Stop::Check(_,e)) if *e==view_failure().site(RuleSite::Instruction(1)))
     );
     assert!(matches!(run(span, span, k - 1).0, Err(Stop::Exhausted(_))));
     assert!(
-        matches!(run(Span::point(1),Span::point(2),10000).0,Err(Stop::Check(_,e)) if e==limit().site(RuleSite::Range).site(RuleSite::Child(0)).site(RuleSite::Child(1)).site(RuleSite::Instruction(0)))
+        matches!(run(Span::point(1),Span::point(2),10000).0,Err(Stop::Check(_,e)) if *e==limit().site(RuleSite::Range).site(RuleSite::Child(0)).site(RuleSite::Child(1)).site(RuleSite::Instruction(0)))
     );
 }
 #[test]
@@ -587,7 +587,9 @@ fn count_agreement_and_replay_are_charged_once() {
         if events == 3 {
             result.unwrap()
         } else {
-            assert!(matches!(result,Err(Stop::Check(_,e)) if e==count().site(RuleSite::Repeat)))
+            assert!(
+                matches!(result,Err(Stop::Check(_,e)) if *e==count().site(RuleSite::Check("proof count range")).site(RuleSite::Repeat))
+            )
         }
         assert_eq!(meter.used, events);
         meter.used = 0;
@@ -655,7 +657,13 @@ fn sixty_four_boolean_inputs_do_not_need_a_truth_table() {
     p.instructions.clear();
     p.body = Some(1);
     for (condition, result, want) in [
-        (all.clone(), Int(0), Err(count().site(RuleSite::EmitCount))),
+        (
+            all.clone(),
+            Int(0),
+            Err(count()
+                .site(RuleSite::Check("proof count range"))
+                .site(RuleSite::EmitCount)),
+        ),
         (
             all.clone(),
             Int(2),
@@ -918,7 +926,7 @@ fn every_setting_in_a_small_domain_agrees_with_concrete_replay() {
                 match Run::new(&mut meter, &bounds, true).rule(&p) {
                     Ok(()) | Err(Stop::Excluded) => (),
                     Err(Stop::Check(_, e)) => {
-                        concrete = Err(e);
+                        concrete = Err(e.into());
                         break;
                     }
                     Err(Stop::Exhausted(_)) => panic!(),

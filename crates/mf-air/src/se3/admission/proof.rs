@@ -11,7 +11,7 @@ type Step<T> = std::result::Result<T, Stop>;
 #[derive(Debug)]
 enum Stop {
     Excluded,
-    Check(Dependency, Error),
+    Check(Dependency, Located),
     Exhausted(Option<Bound>),
 }
 #[derive(Debug)]
@@ -28,9 +28,11 @@ impl Stop {
     }
 }
 
+#[cfg(test)]
 fn invalid() -> Error {
     error("DefinitionInvalid", "rule")
 }
+#[cfg(test)]
 fn exhausted() -> Error {
     error("LimitExceeded", "definition proof")
 }
@@ -70,7 +72,7 @@ impl Dependency {
     fn or(self, other: Self) -> Self {
         if self.0 <= other.0 { self } else { other }
     }
-    fn check(self, ok: bool, e: Error) -> Step<()> {
+    fn check(self, ok: bool, e: Located) -> Step<()> {
         if ok {
             Ok(())
         } else {
@@ -99,9 +101,10 @@ impl Value {
             _ => unreachable!(),
         }
     }
-    fn fixed(&self) -> Step<i128> {
+    fn fixed(&self, cursor: &Cursor) -> Step<i128> {
         let n = self.span();
-        self.dep.check(n.single(), invalid())?;
+        self.dep
+            .check(n.single(), cursor.invalid("fixed integer"))?;
         Ok(n.0)
     }
     fn truth(&self) -> Option<bool> {
@@ -110,8 +113,9 @@ impl Value {
             _ => unreachable!(),
         }
     }
-    fn decide(&self) -> Step<bool> {
-        self.truth().ok_or(Stop::Check(self.dep, invalid()))
+    fn decide(&self, cursor: &Cursor) -> Step<bool> {
+        self.truth()
+            .ok_or(Stop::Check(self.dep, cursor.invalid("decision")))
     }
     fn len(&self) -> Span {
         match self.kind {
@@ -119,8 +123,9 @@ impl Value {
             _ => unreachable!(),
         }
     }
-    fn items(&self) -> Step<&[Value]> {
-        self.dep.check(self.len().single(), invalid())?;
+    fn items(&self, cursor: &Cursor) -> Step<&[Value]> {
+        self.dep
+            .check(self.len().single(), cursor.invalid("fixed list"))?;
         match &self.kind {
             Kind::List(_, v, _) => Ok(v),
             _ => unreachable!(),
@@ -132,7 +137,7 @@ impl Value {
             _ => unreachable!(),
         }
     }
-    fn within(&self, range: Span, e: Error) -> Step<()> {
+    fn within(&self, range: Span, e: Located) -> Step<()> {
         let v = self.span();
         self.dep.check(v.0 >= range.0 && v.1 <= range.1, e)
     }
@@ -262,7 +267,7 @@ impl<'a> Run<'a> {
             if bound.0 > MAX {
                 return Err(Stop::Excluded);
             }
-            d.check(bound.1 <= MAX, invalid())?;
+            d.check(bound.1 <= MAX, self.cursor.invalid("product bound"))?;
             value = value.mul(x.span());
         }
         Ok(self.num(value, d))
@@ -351,7 +356,7 @@ struct Plan<'a> {
     reduction: Option<Expr>,
 }
 impl<'a> Plan<'a> {
-    fn new(m: &'a [u8], sig: &'a Signature, body: Option<usize>, split: bool) -> Result<Self> {
+    fn new(m: &'a [u8], sig: &'a Signature, body: Option<usize>, split: bool) -> Checked<Self> {
         let r = field(m, 6);
         let form = tag(r);
         let numeric = field(m, 10);
@@ -389,10 +394,7 @@ impl<'a> Plan<'a> {
             tree(meter, false, |r| r.counts(self))?;
         } else if let Some(body) = self.body {
             meter.charge()?;
-            NONE.check(
-                self.data == body,
-                Cursor::default().failure("fixed yields", count()),
-            )?;
+            NONE.check(self.data == body, Cursor::default().count("fixed yields"))?;
         }
         Ok(())
     }
@@ -457,7 +459,7 @@ pub(super) fn body_results(sig: &Signature, n: usize, emit: Option<&Expr>) -> Re
         used: 0,
     }) {
         Ok(()) => Ok(()),
-        Err(Stop::Check(_, e)) => Err(e),
+        Err(Stop::Check(_, e)) => Err(e.into()),
         Err(Stop::Exhausted(_)) => Err(exhausted()),
         Err(Stop::Excluded) => unreachable!(),
     }

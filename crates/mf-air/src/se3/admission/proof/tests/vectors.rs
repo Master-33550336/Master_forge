@@ -92,7 +92,7 @@ pub(in crate::se3::admission::proof) fn answer<T>(r: Result<T>) -> String {
 pub(in crate::se3::admission::proof) fn stopped<T>(r: Step<T>) -> String {
     match r {
         Ok(_) | Err(Stop::Excluded) => "accept".into(),
-        Err(Stop::Check(_, e)) => answer::<()>(Err(e)),
+        Err(Stop::Check(_, e)) => answer::<()>(Err(e.into())),
         Err(Stop::Exhausted(_)) => answer::<()>(Err(exhausted())),
     }
 }

@@ -74,7 +74,7 @@ fn offset(stop: Stop, meaning: Option<&[u8]>) -> Stop {
             _ => (),
         }
     }
-    err = err.at(Some(m), part);
+    err = err.at(m, part);
     Stop::Check(d, err)
 }
 
@@ -92,18 +92,18 @@ impl Run<'_> {
         let v = self.eval(e)?;
         v.within(
             Span(1, wire::limit_named("results").into()),
-            self.cursor.capture(count()),
+            self.cursor.count("proof count range"),
         )?;
         if fixed {
-            v.fixed()?;
+            v.fixed(&self.cursor)?;
         }
         Ok(Some(v))
     }
-    fn agree(&mut self, x: &Value, y: &Value) -> Step<()> {
+    fn agree(&mut self, x: &Value, y: &Value, check: &'static str) -> Step<()> {
         let equal = self.equal(x, y)?;
         x.dep
             .or(y.dep)
-            .check(equal == Some(true), self.cursor.capture(count()))
+            .check(equal == Some(true), self.cursor.count(check))
     }
     pub(super) fn counts(&mut self, p: &Plan) -> Step<()> {
         self.compare_counts(p)
@@ -118,22 +118,22 @@ impl Run<'_> {
             _ => self.int(p.data as i128),
         };
         let yields = if let Some(r) = rounds {
-            self.cursor.start(RuleSite::Check("signature and emit"));
-            self.agree(&n, &r)?;
+            self.cursor.clear();
+            self.agree(&n, &r, "signature and emit")?;
             self.int(1)
         } else {
             n
         };
         if let Some(body) = p.body {
             let actual = self.int(body as i128);
-            self.cursor.start(RuleSite::Check("body yields"));
-            self.agree(&yields, &actual)?;
+            self.cursor.clear();
+            self.agree(&yields, &actual, "body yields")?;
         }
         Ok(())
     }
     fn gives(&mut self, v: &Value) -> Step<()> {
         if !matches!(v.kind, Kind::List(_, _, true)) {
-            for (i, x) in v.items()?.iter().enumerate() {
+            for (i, x) in v.items(&self.cursor)?.iter().enumerate() {
                 self.charge()?;
                 self.cursor.enter(RuleSite::Member(i));
                 x.within(AXIS, self.cursor.error("NegativeGivenAxis", "gives axis"))?;
@@ -149,19 +149,19 @@ impl Run<'_> {
         Ok(())
     }
     fn view(&mut self, source: &Value, groups: &Value) -> Step<()> {
-        let list = groups.items()?;
+        let list = groups.items(&self.cursor)?;
         let mut shape = vec![];
         for group in list {
-            let extents = group.items()?.iter().map(|v| &v.digit()[0]);
+            let extents = group.items(&self.cursor)?.iter().map(|v| &v.digit()[0]);
             shape.push(self.product(extents, group.dep)?);
         }
         self.product(&shape, groups.dep)?;
-        let size = self.product(source.items()?, source.dep)?;
+        let size = self.product(source.items(&self.cursor)?, source.dep)?;
         let d = source.dep.or(groups.dep);
         let mut empty = false;
         let mut uncertain = false;
         for group in list {
-            for v in group.items()? {
+            for v in group.items(&self.cursor)? {
                 self.charge()?;
                 let n = v.digit()[0].span();
                 empty |= n.1 == 0;
@@ -171,19 +171,16 @@ impl Run<'_> {
         if empty {
             return Ok(());
         }
-        d.check(!uncertain, invalid())?;
+        d.check(!uncertain, self.cursor.invalid("view emptiness"))?;
         let mut upper = 0i128;
         for group in list {
-            for v in group.items()? {
+            for v in group.items(&self.cursor)? {
                 self.charge()?;
                 let [extent, step] = v.digit();
                 upper = upper.saturating_add((extent.span().1 - 1) * step.span().1);
             }
         }
-        d.check(
-            upper < size.span().0,
-            self.cursor.failure("view bound", invalid()),
-        )
+        d.check(upper < size.span().0, self.cursor.invalid("view bound"))
     }
     pub(super) fn emit(&mut self, args: &[Argument], rounds: Option<&Value>) -> Step<()> {
         for round in 0..rounds.map_or(1, |v| v.span().0) {
@@ -231,12 +228,17 @@ impl Run<'_> {
                     match self.equal(x, y)? {
                         Some(true) => (),
                         Some(false) => return Err(Stop::Excluded),
-                        None => return Err(Stop::Check(x.dep.or(y.dep), invalid())),
+                        None => {
+                            return Err(Stop::Check(
+                                x.dep.or(y.dep),
+                                self.cursor.invalid("elementwise comparison"),
+                            ));
+                        }
                     }
                 }
             }
             for shape in all {
-                self.product(shape.items()?, shape.dep)?;
+                self.product(shape.items(&self.cursor)?, shape.dep)?;
             }
         }
         self.charge()
@@ -260,7 +262,7 @@ impl Run<'_> {
                     self.locals.push(v);
                 }
                 Instruction::Need(e) => {
-                    if !self.eval(e)?.decide()? {
+                    if !self.eval(e)?.decide(&self.cursor)? {
                         return Err(Stop::Excluded);
                     }
                 }

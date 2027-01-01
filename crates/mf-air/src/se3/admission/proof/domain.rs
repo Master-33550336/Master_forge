@@ -156,9 +156,9 @@ impl Run<'_> {
                     let list = self.sequence(key, false, Span(0, 255))?;
                     if list.dep.0 == NONE.0 {
                         let mut seen = BTreeSet::new();
-                        for item in list.items()? {
+                        for item in list.items(&self.cursor)? {
                             self.charge()?;
-                            if !seen.insert(item.fixed()?) {
+                            if !seen.insert(item.fixed(&self.cursor)?) {
                                 return Err(Stop::Excluded);
                             }
                         }
@@ -193,7 +193,7 @@ impl Run<'_> {
             }
             Quotient(x, k) | Remainder(x, k) => {
                 let v = self.dimension(x)?;
-                let n = v.fixed()?;
+                let n = v.fixed(&self.cursor)?;
                 let k = i128::from(*k);
                 let n = if matches!(dim, Quotient(..)) {
                     n.div_euclid(k)
@@ -211,7 +211,7 @@ impl Run<'_> {
         if s.1 < allowed.0 || s.0 > allowed.1 {
             return Err(Stop::Excluded);
         }
-        v.within(allowed, invalid())
+        v.within(allowed, self.cursor.invalid("fit"))
     }
     fn shape(&mut self, ty: &Type, key: &mut u64, seen: &mut [usize]) -> Step<Value> {
         match ty {
@@ -219,7 +219,7 @@ impl Run<'_> {
                 let shape = self.sequence(*key, true, AXIS)?;
                 *key += 512;
                 if self.replay {
-                    self.product(shape.items()?, shape.dep)?;
+                    self.product(shape.items(&self.cursor)?, shape.dep)?;
                 }
                 Ok(shape)
             }
@@ -241,7 +241,7 @@ impl Run<'_> {
                 if let Kind::List(_, _, input) = &mut shape.kind {
                     *input = true;
                 }
-                self.product(shape.items()?, shape.dep)?;
+                self.product(shape.items(&self.cursor)?, shape.dep)?;
                 Ok(shape)
             }
             Type::State(t) | Type::Set(t) | Type::Distribution(t) => self.shape(t, key, seen),
@@ -291,7 +291,7 @@ impl Run<'_> {
             ),
             min.into(),
         )?;
-        for _ in 0..n.fixed()? {
+        for _ in 0..n.fixed(&self.cursor)? {
             self.charge()?;
         }
         Ok(())
@@ -325,14 +325,14 @@ impl Run<'_> {
                 let bounds = self.range(range)?;
                 self.charge()?;
                 self.empty(&bounds)?;
-                self.member(&v, &bounds)?.require()?;
+                self.member(&v, &bounds)?.require(&self.cursor)?;
             }
         }
         self.ports(sig, n)?;
         for c in &sig.constraints {
             let pred = self.predicate(c)?;
             self.second(c, &pred)?;
-            self.truth_test(&pred)?.require()?;
+            self.truth_test(&pred)?.require(&self.cursor)?;
         }
         Ok(rounds)
     }
@@ -352,11 +352,11 @@ enum Answer {
 }
 use Answer::*;
 impl Answer {
-    fn require(self) -> Step<()> {
+    fn require(self, cursor: &Cursor) -> Step<()> {
         match self {
             True => Ok(()),
             False => Err(Stop::Excluded),
-            Unknown(d) => Err(Stop::Check(d, invalid())),
+            Unknown(d) => Err(Stop::Check(d, cursor.invalid("predicate"))),
         }
     }
 }
@@ -380,7 +380,7 @@ impl Run<'_> {
     }
     fn empty(&mut self, r: &RangeValues) -> Step<()> {
         if let Some(high) = &r.1 {
-            self.le(&r.0, high)?.require()?
+            self.le(&r.0, high)?.require(&self.cursor)?
         }
         Ok(())
     }

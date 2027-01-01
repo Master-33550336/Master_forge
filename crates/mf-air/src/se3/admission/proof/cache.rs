@@ -127,7 +127,7 @@ impl ProofReader {
             };
             let answer = match p.prove(&mut meter) {
                 Ok(()) => Some(Ok(())),
-                Err(Stop::Check(_, e)) => Some(Err(e)),
+                Err(Stop::Check(_, e)) => Some(Err(e.into())),
                 Err(Stop::Exhausted(_)) => None,
                 Err(Stop::Excluded) => unreachable!(),
             };
@@ -155,7 +155,7 @@ impl ProofReader {
         } else {
             self.undecided = local < official;
         }
-        Err(exhausted())
+        Err(Cursor::exhausted().into())
     }
     fn read<T>(
         &mut self,
@@ -232,7 +232,7 @@ pub(super) fn vector(
         let mut meter = Meter { used: 0, cap };
         let answer = match p.arity(&mut meter) {
             Ok(()) => Ok(()),
-            Err(Stop::Check(_, e)) => Err(e),
+            Err(Stop::Check(_, e)) => Err(e.into()),
             Err(Stop::Exhausted(_)) => return None,
             Err(Stop::Excluded) => panic!(),
         };

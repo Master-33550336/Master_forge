@@ -25,11 +25,11 @@ fn one_more_than_each_limit_stops_before_expansion() {
     let mut m = Meter::default();
     m.extra(4194304).unwrap();
     assert_eq!(
-        m.extra(1),
+        m.extra(1).map_err(Error::from),
         Err(limit().site(RuleSite::Check("rule_operations")))
     );
     assert_eq!(
-        m.extra(u64::MAX),
+        m.extra(u64::MAX).map_err(Error::from),
         Err(limit().site(RuleSite::Check("rule_operations")))
     );
     let mut m = Meter {
@@ -37,15 +37,18 @@ fn one_more_than_each_limit_stops_before_expansion() {
         ..Meter::default()
     };
     m.visit().unwrap();
-    assert_eq!(m.visit(), Err(limit().site(RuleSite::Check("rule_visits"))));
+    assert_eq!(
+        m.visit().map_err(Error::from),
+        Err(limit().site(RuleSite::Check("rule_visits")))
+    );
     let mut m = Meter::default();
     m.hold(1048576).unwrap();
     assert_eq!(
-        m.hold(1),
+        m.hold(1).map_err(Error::from),
         Err(limit().site(RuleSite::Check("rule_live_bytes")))
     );
     assert_eq!(
-        m.hold(u64::MAX),
+        m.hold(u64::MAX).map_err(Error::from),
         Err(limit().site(RuleSite::Check("rule_live_bytes")))
     );
     assert_eq!(m.peak, 1048576);
@@ -64,7 +67,7 @@ fn initial_shapes_and_settings_last_through_invocation() {
         Some(Setting::Common(Common::One)),
     ] {
         assert_eq!(
-            frame(&inputs, &outputs, &[setting]).err(),
+            frame(&inputs, &outputs, &[setting]).err().map(Error::from),
             Some(
                 limit()
                     .site(RuleSite::Check("rule_live_bytes"))
@@ -108,7 +111,10 @@ fn a_symbolic_loop_visits_the_body_once() {
     let values = term(&range, [remainder]);
     let e = Each(Box::new(range), Box::new(Local(0)));
     let mut state = frame(&[], &[], &settings).unwrap();
-    assert_eq!(state.eval(&e), Ok(term(&e, [values, Entry(0)])));
+    assert_eq!(
+        state.eval(&e).map_err(Error::from),
+        Ok(term(&e, [values, Entry(0)]))
+    );
     assert_eq!(totals(&state.meter), (6, 6, 56));
 }
 
@@ -131,7 +137,7 @@ fn an_undecided_choice_charges_both_arms_even_after_arithmetic_failure() {
     let mut state = frame(&[], &[], &settings).unwrap();
     state.meter.operations = 4194304 - 9;
     assert_eq!(
-        state.eval(&e),
+        state.eval(&e).map_err(Error::from),
         Err(limit()
             .site(RuleSite::Check("rule_operations"))
             .site(RuleSite::Child(2)))
@@ -222,7 +228,7 @@ fn generated_lists_stop_only_on_reached_paths() {
     let open = [Some(Setting::Length(Dim::Length(0)))];
     let mut state = frame(&[], &[], &open).unwrap();
     assert_eq!(
-        state.eval(&pick(3)),
+        state.eval(&pick(3)).map_err(Error::from),
         Err(limit()
             .site(RuleSite::Range)
             .site(RuleSite::Child(0))
@@ -248,7 +254,7 @@ fn only_reached_lists_must_fit_over_the_declared_setting_domain() {
     for k in 1..=2 {
         let values = [Some(Setting::Number(DType::U8, vec![k]))];
         let mut state = frame(&[], &[], &values).unwrap();
-        assert_eq!(state.eval(&condition), Ok(truth(true)));
+        assert_eq!(state.eval(&condition).map_err(Error::from), Ok(Bool(true)));
         assert_eq!(
             arity(&count, &values),
             if k == 1 {
@@ -261,7 +267,7 @@ fn only_reached_lists_must_fit_over_the_declared_setting_domain() {
     let values = [Some(Setting::Length(Dim::Length(0)))];
     let mut state = frame(&[], &[], &values).unwrap();
     assert_eq!(
-        state.eval(&condition),
+        state.eval(&condition).map_err(Error::from),
         Err(limit()
             .site(RuleSite::Range)
             .site(RuleSite::Child(0))
@@ -287,7 +293,7 @@ fn view_parts() {
             registry::test_instruction("emit", &format!("none [view(0,list(list(digit),[{g}]))]"));
         state.run(&tuple(&[&emit]), &[tensor(1)], None)
     });
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert!(results.iter().all(Checked::is_ok), "{results:?}");
 }
 
 #[test]
@@ -332,7 +338,7 @@ fn place_at_which_group() {
             registry::test_instruction("emit", &format!("none [view(0,list(list(digit),[{g}]))]"));
         state.run(&tuple(&[&emit]), &[tensor(1)], None)
     });
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert!(results.iter().all(Checked::is_ok), "{results:?}");
 }
 
 #[test]
@@ -348,7 +354,7 @@ fn place_at_which_digit() {
         );
         state.run(&tuple(&[&emit]), &[tensor(1)], None)
     });
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert!(results.iter().all(Checked::is_ok), "{results:?}");
 }
 
 #[test]
@@ -360,7 +366,11 @@ fn live_after_list_choice() {
     let v = state
         .eval(&decode::expr(&registry::test_expression(e)))
         .unwrap();
-    assert_eq!(state.meter.live - before, v.bytes().unwrap(), "{v:?}");
+    assert_eq!(
+        state.meter.live - before,
+        v.bytes(&state.meter.cursor).unwrap(),
+        "{v:?}"
+    );
 }
 #[test]
 fn step11_product_after_each() {

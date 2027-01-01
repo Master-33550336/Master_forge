@@ -213,7 +213,7 @@ fn every_rule_and_table_refusal_has_its_own_place() {
         let Err(Stop::Check(_, e)) = r.rule(&p) else {
             panic!()
         };
-        sites.push(e);
+        sites.push(e.into());
     }
     let mut p = plan(&sig);
     p.instructions
@@ -330,7 +330,9 @@ fn every_rule_and_table_refusal_has_its_own_place() {
         Setting::Numbers(DType::U64, vec![u64::MAX.to_le_bytes().to_vec()]),
     ] {
         sites.push(
-            table::arity_at(&Slot(0), &[Some(slot)], Some((RuleSite::Repeat, 1))).unwrap_err(),
+            table::arity_at(&Slot(0), &[Some(slot)], Some((RuleSite::Repeat, 1)))
+                .unwrap_err()
+                .into(),
         );
     }
     for e in [Int(0), Int(2), Slot(0)] {
@@ -345,7 +347,7 @@ fn every_rule_and_table_refusal_has_its_own_place() {
         };
         sites.push(row.counts(0, 1).unwrap_err());
     }
-    sites.push(operation::child_count(&sig, 1).unwrap_err());
+    sites.push(operation::child_count(&sig, 1).unwrap_err().into());
     sites.push(row.counts(1, 0).unwrap_err());
     sites.push(row.counts(0, 1).unwrap_err());
     for (source, expected) in [("int(2)", "declared count"), ("setting(0)", "multiplicity")] {

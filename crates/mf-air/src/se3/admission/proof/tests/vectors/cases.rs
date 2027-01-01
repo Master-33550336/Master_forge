@@ -207,8 +207,8 @@ fn run_part(c: &Case, all: &Cases, m: &mut Meter) -> Step<()> {
         {
             let actual = match err.place.as_slice() {
                 [RuleSite::Range, ..] => "range".to_owned(),
-                [RuleSite::Repeat] => "repeat".to_owned(),
-                [RuleSite::EmitCount] => "emit".to_owned(),
+                [RuleSite::Check("proof count range"), RuleSite::Repeat] => "repeat".to_owned(),
+                [RuleSite::Check("proof count range"), RuleSite::EmitCount] => "emit".to_owned(),
                 [
                     RuleSite::Check("view bound"),
                     RuleSite::View(0),
@@ -276,7 +276,10 @@ pub(super) fn run(c: &Case, all: &Cases) -> String {
                 }
             }
             let value = r.eval(&expr(c["expr"])).unwrap();
-            assert_eq!(value.fixed().unwrap(), c["value"].parse::<i128>().unwrap());
+            assert_eq!(
+                value.fixed(&Cursor::default()).unwrap(),
+                c["value"].parse::<i128>().unwrap()
+            );
             return "accept".into();
         }
         _ => (),
