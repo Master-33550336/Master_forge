@@ -295,7 +295,12 @@ fn local_proof_stops_keep_the_entry_offset_and_prior_checks() {
     let mut reader = ProofReader::default();
     let (error, _) = refusal(&m, false, false);
     let offset = bytes.windows(m.len()).position(|w| w == m).unwrap();
-    assert_eq!(error.offset, offset);
+    let emit = field(field(arg(field(&m, 6), 0), 1), 1);
+    let view = field(arg(emit, 1), 0);
+    assert_eq!(
+        error.offset,
+        offset + (view.as_ptr() as usize - m.as_ptr() as usize)
+    );
     reader.set_budget(Some(0));
     assert_eq!(
         reader.read_regions(&bytes, &[pin], &rights),

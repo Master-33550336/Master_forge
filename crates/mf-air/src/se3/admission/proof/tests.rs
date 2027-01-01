@@ -839,5 +839,6 @@ fn depth_and_event_boundaries_are_inclusive() {
     assert_eq!(meter.used, cap);
 }
 
+mod places;
 mod regressions;
 pub(super) mod vectors;
