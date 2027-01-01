@@ -989,7 +989,10 @@ mod tests {
         settings[0] = Some(Setting::Number(DType::Bool, vec![1]));
         assert_eq!(arity(&choice, &settings), Ok(1));
         settings[0] = Some(Setting::Number(DType::Bool, vec![0]));
-        assert_eq!(arity(&choice, &settings), Err(invalid()));
+        assert_eq!(
+            arity(&choice, &settings),
+            Err(error("PortMismatch", "open count"))
+        );
     }
 
     #[test]

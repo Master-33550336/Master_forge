@@ -662,7 +662,12 @@ fn a_published_proof_does_not_waive_product_admission() {
             if fits {
                 result.unwrap_or_else(|e| panic!("{op} {e}"));
             } else {
-                assert_eq!(result, Err(error("ProductTooLarge", "i64")), "{op}")
+                let failure = result.unwrap_err();
+                assert_eq!(
+                    (failure.name, failure.reason),
+                    ("ProductTooLarge", "i64"),
+                    "{op}"
+                );
             }
         }
     }
@@ -684,10 +689,8 @@ fn failed_product_stops_before_later_errors_even_beside_zero() {
             p.instructions = vec![Instruction::Let(product.clone()), error_expr()];
             assert_eq!(prove(&p), if k == 4 { Ok(()) } else { expected });
             if k == 4 {
-                assert_eq!(
-                    table::arity(&product, &[]),
-                    Err(error("ProductTooLarge", "i64"))
-                )
+                let failure = table::arity(&product, &[]).unwrap_err();
+                assert_eq!((failure.name, failure.reason), ("ProductTooLarge", "i64"));
             }
         }
     }

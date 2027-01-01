@@ -286,7 +286,11 @@ fn local_proof_stops_keep_the_entry_offset_and_prior_checks() {
         reader.read_regions(&bytes, &[pin], &rights),
         Err(ProofError::UndecidedWithinBudget { offset })
     );
-    let (surplus, _) = exchange_for(&m, false, true);
+    let (missing, _) = exchange_for(&m, false, true);
+    assert!(
+        matches!(reader.read_regions(&missing,&[pin],&rights),Err(ProofError::Format{error,..}) if (error.name,error.reason)==("Dangling","digest"))
+    );
+    let (surplus, _) = exchange_for(&changed_builtin(), false, true);
     assert!(
         matches!(reader.read_regions(&surplus,&[pin],&rights),Err(ProofError::Format{error,..}) if error.name=="Surplus")
     );
