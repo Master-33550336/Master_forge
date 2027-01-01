@@ -48,7 +48,7 @@ fn exact_purpose_pairs_and_normalization_only() {
     *raw.last_mut().unwrap() = b'Y';
     assert_eq!(
         Normalization::decode(&raw, 128, 8),
-        Err(Reason::UnknownEnum)
+        Err(Reason::UnknownNormalization)
     );
     let bad = Normalization {
         transform: "NFC".into(),
@@ -114,7 +114,10 @@ fn decoded_kind_controls_all_pairings() {
         frames[2].check_pairing(&[], &empty),
         Err(RecipeError::EmptyFields)
     );
-    assert!(OrderedSchema { kind: empty }.encode(256, 16).is_err());
+    assert_eq!(
+        OrderedSchema { kind: empty }.encode(256, 16),
+        Err(Reason::EmptyFields)
+    );
     let bad_header = FrameKind::TextLines(Some(NonEmpty(vec![])));
     assert!(Framing { kind: bad_header }.encode(256, 16).is_err());
 }
@@ -317,4 +320,18 @@ fn reasons_are_closed_per_disposition() {
         assert_eq!(Disposition::Rejected.allows_reason(reason), rejected);
         assert_eq!(Disposition::Quarantined.allows_reason(reason), quarantined);
     }
+}
+
+#[test]
+fn rejected_reason_counts_must_not_wrap_to_zero() {
+    let rejected = |reason: &str, count| ReasonCount {
+        disposition: Disposition::Rejected,
+        reason: reason.into(),
+        count,
+    };
+    let reasons = Set(vec![rejected("dtype", u64::MAX), rejected("shape", 1)]);
+    // Both distinct reasons are in canonical order. Only the sum is invalid.
+    let bytes = encode(&reasons, 512, 16).unwrap();
+    assert_eq!(Set::<ReasonCount>::read(&bytes, 16), Ok(reasons.clone()));
+    assert_eq!(reasons.check_counts(0, 0, 0, 0), Err(Reason::Malformed));
 }

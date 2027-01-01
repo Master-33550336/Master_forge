@@ -66,15 +66,30 @@ fn every_record_round_trips_with_independent_identities() {
     );
 }
 
-fn matches_reason(reason: &str, actual: Reason) -> bool {
+fn matches_reason(reason: &str, path: &str, actual: Reason) -> bool {
     match reason {
         "version" => actual == Reason::Version,
-        "unknown tag"
-        | "unknown purpose text"
-        | "unknown purpose id"
-        | "purpose mismatch"
-        | "unknown normalization"
-        | "reason pair" => actual == Reason::UnknownEnum,
+        "unknown purpose text" => {
+            actual == Reason::UnknownPurposeText
+                && actual.to_string().contains("Unknown purpose text")
+        }
+        "unknown purpose id" => {
+            actual == Reason::UnknownPurposeId && actual.to_string().contains("Unknown purpose ID")
+        }
+        "purpose mismatch" => {
+            actual == Reason::PurposeMismatch
+                && actual
+                    .to_string()
+                    .contains("Purpose ID differs from its text")
+        }
+        "unknown normalization" => {
+            actual == Reason::UnknownNormalization
+                && actual.to_string().contains("Unknown normalization")
+        }
+        "empty required list" if path == "OrderedSchema.kind.Fields" => {
+            actual == Reason::EmptyFields && actual.to_string().contains("Empty field list")
+        }
+        "unknown tag" | "reason pair" => actual == Reason::UnknownEnum,
         "excessive count" | "field count" | "empty required list" => actual == Reason::Count,
         // An option checks arity up front. A sum consumes its named fields,
         // so an arity mismatch gives a missing field or one left over.
@@ -116,7 +131,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
         let reason = row["reason"].as_str().unwrap();
         let bytes = unhex(row["hex"].as_str().unwrap());
         match Record::decode(&bytes, bytes.len(), DEPTH) {
-            Err(e) if matches_reason(reason, e) => (),
+            Err(e) if matches_reason(reason, row["path"].as_str().unwrap(), e) => (),
             Err(e) => failures.push(format!("{id}: expected {reason}, got {e:?}")),
             Ok(record) => failures.push(format!(
                 "{id}: expected {reason}, accepted {}",
