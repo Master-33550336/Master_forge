@@ -132,7 +132,17 @@ fn source_error(k: usize, sites: &[Source], reason: &'static str) -> Error {
     }
     .into()
 }
-fn check_sources(sig: &Signature, _registered: Option<&[u8]>) -> Result<()> {
+fn check_sources(sig: &Signature, registered: Option<&[u8]>) -> Result<()> {
+    // Decode the stored signature only if this use needs a computation.
+    // A caller cannot register a producer by supplying its own declaration.
+    let registered_lengths = registered
+        .filter(|_| {
+            sig.lengths
+                .iter()
+                .flatten()
+                .any(|s| matches!(s, Source::Fresh(_)))
+        })
+        .map(|m| decode::signature(field(m, 4)).lengths);
     for (k, sources) in sig.lengths.iter().enumerate() {
         if sources.is_empty() {
             return Err(source_error(k, sources, "unbound length"));
@@ -148,8 +158,10 @@ fn check_sources(sig: &Signature, _registered: Option<&[u8]>) -> Result<()> {
                 Source::Setting(i) => {
                     sig.settings.get(*i as usize) == Some(&SettingType::Length(k as u64))
                 }
-                // Version 1 has no registered fresh producer (§5.5).
-                Source::Fresh(_) => false,
+                Source::Fresh(_) => registered_lengths
+                    .as_ref()
+                    .and_then(|lengths| lengths.get(k))
+                    .is_some_and(|sites| sites.as_slice() == std::slice::from_ref(source)),
             };
             if !found {
                 return Err(source_error(k, sources, "unbound length"));
