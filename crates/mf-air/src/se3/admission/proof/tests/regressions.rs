@@ -138,3 +138,25 @@ fn unreadable_required_float_still_needs_one_value() {
     let e = refusal(&m, false, false).0;
     assert_eq!((e.name, e.reason), ("EmptyRuleDomain", "no assignment"));
 }
+
+#[test]
+fn bounded_float_requires_a_representable_value() {
+    for (d, n) in [
+        (DType::F16, 65505),
+        (DType::BF16, 257),
+        (DType::F32, 16777217),
+        (DType::F64, 9007199254740993),
+    ] {
+        for v in [n, -n] {
+            let mut sig = empty();
+            sig.settings.push(SettingType::Number(d, Some(v), Some(v)));
+            assert_eq!(
+                prove(&plan(&sig)),
+                Err(error("EmptyRuleDomain", "no assignment"))
+            );
+            sig.settings[0] =
+                SettingType::Number(d, Some(v.min(v - v.signum())), Some(v.max(v - v.signum())));
+            assert_eq!(prove(&plan(&sig)), Ok(()));
+        }
+    }
+}

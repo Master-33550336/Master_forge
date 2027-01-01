@@ -17,6 +17,39 @@ pub(super) fn limits(d: DType) -> Span {
         _ => Span(0, (1i128 << d.bits()) - 1),
     }
 }
+// Bounds are integral. For a finite interval on one side of zero,
+// round its smaller magnitude up to the dtype's next representable integer.
+fn has_number(dtype: DType, low: Option<i64>, high: Option<i64>) -> bool {
+    if !dtype.floating() {
+        let Span(a, b) = limits(dtype);
+        return a.max(low.unwrap_or(i64::MIN).into()) <= high.map_or(b, |n| b.min(n.into()));
+    }
+    let (Some(lo), Some(hi)) = (low, high) else {
+        // With one bound there is always an infinity on the allowed side.
+        return true;
+    };
+    if lo > hi {
+        return false;
+    }
+    if lo <= 0 && hi >= 0 {
+        return true;
+    }
+    let (a, b) = if lo > 0 {
+        (lo as u64, hi as u64)
+    } else {
+        (hi.unsigned_abs(), lo.unsigned_abs())
+    };
+    let precision = match dtype {
+        DType::F16 if a > 65504 => return false,
+        DType::F16 => 11,
+        DType::BF16 => 8,
+        DType::F32 => 24,
+        DType::F64 => 53,
+        _ => unreachable!(),
+    };
+    let shift = (64 - a.leading_zeros()).saturating_sub(precision);
+    a.next_multiple_of(1 << shift) <= b
+}
 impl Run<'_> {
     fn coordinate(&mut self, key: u64, initial: Span, pick: i128) -> Step<Value> {
         self.charge()?;
@@ -51,7 +84,20 @@ impl Run<'_> {
             self.charge()?;
             let mut key = SETTINGS + ((i as u64) << 16);
             if p.optional.contains(&i) {
-                self.coordinate(key, Span(0, 1), 0)?;
+                let present = match *s {
+                    SettingType::Number(d, lo, hi) => has_number(d, lo, hi),
+                    _ => true,
+                };
+                let presence = self.coordinate(key, Span(0, i128::from(present)), 0)?;
+                // Optional slots cannot occur in expressions. Only a length
+                // supplying the signature can be required by another check.
+                if !matches!(s, SettingType::Length(_)) || presence.span().1 == 0 {
+                    if matches!(s, SettingType::Length(_)) {
+                        self.absent.insert(i);
+                    }
+                    self.settings.push(presence);
+                    continue;
+                }
                 key += 1;
             }
             let value = match *s {
@@ -87,6 +133,9 @@ impl Run<'_> {
                     } else {
                         n
                     }
+                }
+                SettingType::Number(d, lo, hi) if !has_number(d, lo, hi) => {
+                    return Err(Stop::Excluded);
                 }
                 SettingType::Numbers(d) if !d.floating() => {
                     if d == DType::U64 {
@@ -249,6 +298,11 @@ impl Run<'_> {
         for (i, sources) in sig.lengths.iter().enumerate() {
             self.charge()?;
             let source = &sources[0];
+            if let Source::Setting(k) = source
+                && self.absent.contains(&(*k as usize))
+            {
+                return Err(Stop::Excluded);
+            }
             let v = if let Some(v) = self.length_settings.get(&(i as u64)) {
                 v.clone()
             } else {
