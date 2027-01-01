@@ -210,7 +210,9 @@ fn source(i: &Json, e: &Json) -> &'static str {
                 offset = first.len();
             }
             for line in lines {
-                let decoded = if let Some(names) = header {
+                let decoded = if body(line).contains(&b'\r') {
+                    Err("lone_cr")
+                } else if let Some(names) = header {
                     csv(line, names.0.len())
                 } else {
                     std::str::from_utf8(body(line))

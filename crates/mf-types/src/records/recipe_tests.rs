@@ -308,6 +308,7 @@ fn reasons_are_closed_per_disposition() {
         ("field_count", true, true),
         ("invalid_layout", false, true),
         ("invalid_utf8", false, true),
+        ("lone_cr", false, true),
         ("invalid_decimal", false, true),
         ("non_finite", false, true),
         ("", false, false),

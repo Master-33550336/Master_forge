@@ -172,6 +172,7 @@ impl Disposition {
             Self::Quarantined => matches!(
                 reason,
                 "invalid_utf8"
+                    | "lone_cr"
                     | "field_count"
                     | "invalid_layout"
                     | "invalid_decimal"
