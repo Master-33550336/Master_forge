@@ -161,6 +161,11 @@ impl Eval<'_> {
         }
     }
     fn eval(&mut self, e: &Expr) -> Result<Item> {
+        // Section 13.1 step 5 enforces generated-list lengths but the
+        // three expansion counters start at step 11, after constraints.
+        if self.meter.arity_only {
+            return self.compute(e, &mut 0);
+        }
         let base = self.meter.live;
         self.meter.visit()?;
         self.meter.hold(8)?;
@@ -224,22 +229,30 @@ impl Eval<'_> {
                 let values = self.eval(xs)?;
                 *extra = values.len();
                 if values == Open {
-                    self.meter.hold(8)?;
+                    if !self.meter.arity_only {
+                        self.meter.hold(8)?;
+                    }
                     self.locals.push(Open);
                     let result = self.arm(body);
                     self.locals.pop();
-                    self.meter.live -= 8;
+                    if !self.meter.arity_only {
+                        self.meter.live -= 8;
+                    }
                     result?;
                     return Ok(Open);
                 }
                 let mut unknown = false;
                 let mut out = vec![];
                 for x in values.list()? {
-                    self.meter.hold(8)?;
+                    if !self.meter.arity_only {
+                        self.meter.hold(8)?;
+                    }
                     self.locals.push(x.clone());
                     let entry = self.eval(body);
                     self.locals.pop();
-                    self.meter.live -= 8;
+                    if !self.meter.arity_only {
+                        self.meter.live -= 8;
+                    }
                     let entry = entry?;
                     if matches!(e, Expr::Each(..)) {
                         out.push(entry)
@@ -433,7 +446,10 @@ fn check_count(count: i64) -> Result<usize> {
 pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
     let mut eval = Eval {
         body: None,
-        meter: Meter::default(),
+        meter: Meter {
+            arity_only: true,
+            ..Meter::default()
+        },
         settings,
         locals: vec![],
         operands: vec![],

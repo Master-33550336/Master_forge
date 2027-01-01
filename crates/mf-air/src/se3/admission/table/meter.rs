@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Meter {
+    pub(super) arity_only: bool,
     pub(super) operations: u64,
     pub(super) visits: u64,
     pub(super) live: u64,

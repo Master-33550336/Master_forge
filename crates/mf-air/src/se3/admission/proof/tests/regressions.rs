@@ -45,6 +45,7 @@ fn count_is_checked_before_expansion_caps() {
     let outer = Expr::Each(range(), boxed(inner));
     let e = Expr::Count(boxed(outer));
     assert_eq!(table::arity(&e, &[]), Ok(256));
+    assert_eq!(table::test_expression(&e), Err(limit()));
 }
 #[test]
 fn large_power_is_closed_at_step_five() {
