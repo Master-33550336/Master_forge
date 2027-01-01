@@ -128,6 +128,68 @@ class WorkerChecks(unittest.TestCase):
         path.write_text(cases.replace("value = 2", "value = 1"))
         self.unsupported(path)
 
+    def test_uncollected_runtime_class_methods(self):
+        path = self.root / "workers/import/test_numbers.py"
+        path.parent.mkdir(parents=True)
+        path.with_name("support.py").write_text(
+            "class SharedChecks:\n    def test_answer(self): assert False\n"
+            "class TestNumbers:\n    def test_answer(self): assert False\n"
+        )
+        passing = "import unittest\nclass Basic(unittest.TestCase):\n    def test_ok(self): pass\n"
+        for source in [
+            "from support import SharedChecks\nclass TestNumbers(SharedChecks): pass\n",
+            "from support import TestNumbers\n",
+            "def register(cls):\n"
+            "    def verify(self): assert False\n"
+            "    cls.test_answer = verify\n"
+            "    return cls\n"
+            "@register\nclass TestNumbers: pass\n",
+        ]:
+            with self.subTest(source=source):
+                path.write_text(passing + source)
+                self.unsupported(path, "TestNumbers.test_answer")
+
+    def test_comprehension_targets_are_local(self):
+        path = self.root / "workers/data/test_numbers.py"
+        path.parent.mkdir(parents=True)
+        for expression in [
+            "[test_value for test_value in range(3)]",
+            "{test_value for test_value in range(3)}",
+            "{test_value: 0 for test_value in range(3)}",
+            "tuple(test_value for test_value in range(3))",
+        ]:
+            for owner in ("module", "class"):
+                with self.subTest(expression=expression, owner=owner):
+                    assignment = f"values = {expression}\n"
+                    case = "class Numbers(unittest.TestCase):\n"
+                    if owner == "module":
+                        source = assignment + case
+                        values = "values"
+                    else:
+                        source = case + "    " + assignment
+                        values = "self.values"
+                    path.write_text(
+                        "import unittest\n" + source +
+                        "    def test_items(self):\n"
+                        f"        self.assertEqual(set({values}), {{0, 1, 2}})\n"
+                        "        self.assertNotIn('test_value', globals())\n"
+                        "        self.assertFalse(hasattr(self, 'test_value'))\n"
+                    )
+                    self.check("workers", "Ran 1 test", True)
+
+    def test_comprehension_outer_bindings_are_refused(self):
+        path = self.root / "workers/data/test_numbers.py"
+        path.parent.mkdir(parents=True)
+        for source in [
+            "test_outer = [test_value for test_value in range(3)]",
+            "values = [(test_outer := v) for v in range(3)]",
+            "values = [v for v in range(3) if (test_outer := v)]",
+            "class Numbers: pass\nvalues = [0 for Numbers.test_outer in range(3)]",
+        ]:
+            with self.subTest(source=source):
+                path.write_text(source + "\ndef test_ok(): pass\n")
+                self.unsupported(path, "test_outer")
+
     def test_factory_binding_beside_a_passing_case(self):
         path = self.root / "workers/import/test_cases.py"
         path.parent.mkdir(parents=True)

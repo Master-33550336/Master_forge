@@ -66,7 +66,13 @@ def declarations(path):
     # Only a direct read may use a namespace mapping. A saved reference
     # could replace declarations before the loader ever sees them.
     reads = set()
+    local_targets = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.comprehension):
+            # Only iteration names are local. Attribute writes and assignment
+            # expressions in the body or conditions still bind outside.
+            local_targets.update(target for target in ast.walk(node.target)
+                                 if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store))
         if isinstance(node, ast.Attribute) and node.attr in {"get", "keys", "values", "items"}:
             reads.add(node.value)
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
@@ -132,7 +138,7 @@ def declarations(path):
             if isinstance(node.ctx, ast.Load):
                 if node.id in namespace:
                     refuse(node, f"Move {node.id} into a function. Define tests directly.")
-            else:
+            elif node not in local_targets:
                 binding(node, node.id)
 
         def visit_Attribute(self, node):
@@ -216,7 +222,7 @@ def suite():
                 unsupported(path, 1, "Remove custom load_tests.")
 
             tests = super().loadTestsFromModule(module, pattern=pattern)
-            collected = set()
+            collected = {}
             for cases in tests:
                 for case in cases:
                     cls = type(case)
@@ -234,11 +240,17 @@ def suite():
                     run = tracked(method, unittest.TestCase.id(case), path, pending,
                                   isinstance(case, unittest.IsolatedAsyncioTestCase))
                     setattr(case, name, run)
-                    collected.add(key)
+                    collected[key] = cls
 
             for name, obj in vars(module).items():
                 if name.startswith("test") and callable(obj) and (None, name) not in declared:
                     unsupported(path, 1, f"Define {name} directly in the module.")
+                if isinstance(obj, type) and (obj.__module__ == module.__name__ or name.startswith("Test")):
+                    # Imports, inheritance and decorators can add methods absent from the source.
+                    for method in self.getTestCaseNames(obj):
+                        if collected.get((obj.__qualname__, method)) is not obj:
+                            unsupported(path, 1, f"{name}.{method} was not collected. "
+                                                 "Define it directly in a top-level TestCase.")
             for (owner, name), node in declared.items():
                 if owner is None:
                     function = vars(module).get(name)
