@@ -1094,8 +1094,11 @@ fn record_replay_needs_no_new_room() {
     let head = publish_candidate(&mut seeded(&root), Head::EMPTY, 71, "fixture", &a).unwrap();
     let mut s = open(&root);
     let before = s.files.measure().unwrap();
+    // Reusing the request is the sole conflict. The next revision has
+    // the current head and would fit with a fresh request.
+    let b = candidate(1, Some(recorded_parent(&a.1)));
     assert_eq!(
-        publish_candidate(&mut s, Head::EMPTY, 71, "other", &a)
+        publish_candidate(&mut s, head, 71, "fixture", &b)
             .unwrap_err()
             .code
             .get(),
