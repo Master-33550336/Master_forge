@@ -1,7 +1,7 @@
 //! Exercise the actual admission paths.
 use super::onnx::{bound, finish_onnx};
 use super::*;
-use mf_platform::supervisor::{Origin, PlacementRequest, Tier, place};
+use mf_platform::supervisor::{self, Origin, PlacementRequest, Tier};
 
 #[test]
 fn foreign_code_is_refused_before_requesting_inputs() {
@@ -11,7 +11,7 @@ fn foreign_code_is_refused_before_requesting_inputs() {
             origin: Origin::Foreign,
             needs: vec![],
         };
-        let expected = place(request.clone()).unwrap_err();
+        let expected = supervisor::place(request.clone()).unwrap_err();
         assert_eq!(expected.reason, "Foreign code is unavailable");
         let result = run_import(request, 12, || {
             panic!("A refused import must never build a job or stage the artifact")
