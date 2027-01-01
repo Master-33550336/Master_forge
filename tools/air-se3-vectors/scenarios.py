@@ -162,12 +162,21 @@ def scenarios(files,objects):
         ('one body called with repeat lengths 1 and 2','refuse'),
         ('old profile opened by new reader',R.profile),
         ('optional unknown metadata','retain bytes or original read-only'),
-        ('file scale 0 or nonfinite','refuse'),('nonfinite decoded weight','refuse'),
+        ('file group scale 0 or nonfinite','refuse'),('nonfinite decoded weight','refuse'),
         ('codebook index outside K','IndexOutside'),('group difference inexact in F','NotExact'),
         ('digits with twos and base 3',R.setting),
         ('unused object in store','accept'),('unused object in proof list','refuse'),
         ('learning write','off')]:
         case('rules',test,expected)
+    case('rules','finite zero and negative codebook row scales','accept',
+         table=[3],indices=[0,0],row_scales=[0,-1],decoded=[0,-3])
+    case('rules','finite zero and negative codebook table words','accept',
+         table=[0,-1],indices=[0,1],row_scales=[1,1],decoded=[0,-1])
+    for value in ['NaN','+inf','-inf']:
+        case('rules','nonfinite codebook table word','refuse',
+             table=[value],indices=[0],row_scales=[1])
+        case('rules','nonfinite codebook row scale','refuse',
+             table=[3],indices=[0],row_scales=[value])
     for t in ['digits.base','group_dequantize.group']:
         for k in [2**63-1,2**63]:
             case('weight-setting',t,'within setting bounds' if k<2**63 else R.setting,

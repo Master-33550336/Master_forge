@@ -255,9 +255,9 @@ fn strict_before_port_link() {
 
     // The two single faults and their pair from the storage refusal vectors.
     // Key 11, port 1 names the last strict result even with an i32 label.
-    let strict = id("addcbefee4301a575c450486d6403a6a5d5d824f566e7324fdf7193e59e1ccfd");
-    let port = id("b1bf94da9a53441143fce1fef590c87750fd9f0525604834e124606286226bfb");
-    let both = id("391ceb825c53bfa5c333ae43cc4e33a68e30a4170e7a6800f801873c9427427a");
+    let strict = id("282efe8dc430553ef44af941d84359d412538ba0347e722eb38fd6c2e0e0e09f");
+    let port = id("8c85320400de37b133a892cf7ddcd98eeca03883382ac6b2904369e7b169de8e");
+    let both = id("9ec0f3268effc90603af400d710c61c6b851dbf1bb88b6034aa958d35151b64e");
     assert_eq!(read(&a, strict), STRICT);
     assert_eq!(read(&a, port), LINK);
     assert_eq!(read(&a, both), STRICT);

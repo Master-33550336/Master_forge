@@ -7,7 +7,7 @@ from verify import pack
 
 class Bytes(unittest.TestCase):
     def test_freeze(self):
-        self.assertEqual(freeze(AIR).hex(), '1286d52538ca0cd5fcbd8ab2936e32115e2f26edf6b5a405ef4b746a941a875f')
+        self.assertEqual(freeze(AIR).hex(), '01c8312cb632dc6fa9135dec5f03086ef6bf3ad4c1c3b0fbc22e89e05377276f')
         self.assertEqual(freeze(STORE).hex(), 'e7e9615cc339f0fb2b9b5b5cc27498fddd6e4e30234b5f1b1e11ca221760989b')
         self.assertEqual(digest(b'').hex(), 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262')
 
@@ -35,12 +35,12 @@ class Records(unittest.TestCase):
     def test_worked(self):
         from records import worked, exchange
         for first, ordered, view, plain in [
-            (True, '8420c3678509145e900c0177513fa57f84ce54d4db141972a1951f45c119cf28',
-             '7545e687b12228f58cdd163aef4b5d6663e18c896d04aa74049f18fda615b6cf',
-             '7b80e44b99b46162d5a955e2f90eb89d6ccb1d09702a7696841c0a451bf32864'),
-            (False, '799f6c4cb2ef1e4ffed1d7f5dd573c7d931b1d3da5940c8b9ebb8f9145382464',
-             '42f15a06a233415736e530cd1da0f11be082d58a8b972849dfe3d0c9a2698e72',
-             '69f87284419844b8d9932ee9aa9ff576e9b87838997fcbf1e1691c01d948af66')]:
+            (True, '304fabe369741e76dcde78294c0002e692102364fb2f975958b2304a0e29389e',
+             'fb9f2dd06ac40037046f6692a3e2b6d916e518d9173ce650397934c662f6785e',
+             '839d21a0d51842cd3132bbeae291d89c92911a695dd5c043bcbbbcef790e0f34'),
+            (False, '7dedb855fbaa2786824b62701418858013dd28885b4c4566bc962a4c9e663a57',
+             '02fa052538a29320ee15e64db258d858f3baeba569e162a3965fb520cb39c593',
+             'dff57c0f402832b959b1db9c9b14129e7d11d4eeff5b20315c0b3b1daaa9cc40')]:
             region = worked(first)
             self.assertEqual(region.root, '0x' + ordered)
             self.assertEqual(region.view, '0x' + view)
@@ -54,9 +54,9 @@ class Storage(unittest.TestCase):
         from storage import Store, chain
         from records import worked
         for graph, expected in [
-            (worked(True), 'e0122f8d620a13379e076d82266a2f82c3dd20283dc327234591b540b7b847a1'),
-            (worked(False), '4885163e71760a331282364a81f3bc78b08d3dffe7a301d53115f7b59d6e86a5'),
-            (chain(300, 7), 'ce1efdc21f86d0d375a95e44f1583955da932519e948d45f614fe8ff9d9b0f01')]:
+            (worked(True), 'a9ffcf100971503d82bc8b81f813c215129dca184be1512b80a09d1ef48eb3bb'),
+            (worked(False), '8d24ddb65942aa5a2f4963fbcb7c3e388b140ef43e5f134f9c47770f5341d601'),
+            (chain(300, 7), '580b63e2bfe949da6b1e05c7396628dabc9980594b6cd14a5ff0eb22ca55d9d6')]:
             self.assertEqual(Store().region(graph).hex(), expected)
 
     def test_cuts(self):
@@ -358,7 +358,7 @@ class Corpus(unittest.TestCase):
         # Storage §8 includes the operation ID in the row window.
         # These neighbouring chains straddle the shared-row threshold.
         graphs = {g['id']:g for g in self.files['graphs']}
-        for fan,ends in [(6,[256,300]),(7,[22,278,300]),(8,[25,281,300])]:
+        for fan,ends in [(6,[19,275,300]),(7,[23,279,300]),(8,[26,282,300])]:
             self.assertEqual(graphs[f'chain-300-{fan}']['ends']['air-rows'],ends)
 
     def test_leaf_ends(self):
