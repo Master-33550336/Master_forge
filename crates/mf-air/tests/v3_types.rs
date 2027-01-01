@@ -2108,3 +2108,56 @@ fn duplicate_producers_report_both_sites() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn fresh_signature_conflicts_distinguish_both_producers() {
+    let caller = fresh_child(vec![]).scope;
+    let ys = [array(&[Length(0)]), array(&[Length(0)])];
+    let mut sig = producing_signature();
+    let mut second = sig.lengths[0][0].clone();
+    let Source::Fresh(Fresh::Builtin { site, .. }) = &mut second else {
+        unreachable!()
+    };
+    *site = 1;
+    sig.lengths.push(vec![second]);
+    sig.results.push(ResultRule::One(port(array(&[Length(1)]))));
+    let e = sig.bind(&[], &ys, &[], &caller).unwrap_err();
+    assert_eq!((e.reason, e.binder), ("multiple length sources", Some(0)));
+    assert_eq!(e.sites, sig.lengths.concat());
+    let open = sig.bind(&[], &ys, &[], &open(1)).unwrap();
+    assert!(open.fresh.is_empty());
+    assert_eq!(open.run_with_fresh(&[2], &[(0, 2), (1, 2)]), Ok(()));
+    assert_eq!(
+        open.run_with_fresh(&[2], &[(0, 2), (1, 3)]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+}
+
+#[test]
+fn missing_or_later_fresh_dependencies_cannot_be_used_on_entry() {
+    let mut sig = producing_signature();
+    sig.operands
+        .push(OperandRule::One(port(array(&[Length(0)]))));
+    unbound(sig.bind(
+        &[array(&[Literal(3)])],
+        &[array(&[Length(0)])],
+        &[],
+        &fresh_child(vec![]).scope,
+    ));
+    let mut caller = two_names();
+    caller.lengths[0] = Declaration::Fresh(Range {
+        low: Literal(0),
+        high: Some(Length(1)),
+    });
+    let mut rows = caller.rows().unwrap();
+    let ys = [array(&[Length(0)])];
+    let c = producing_signature().bind(&[], &ys, &[], &caller).unwrap();
+    unbound(rows.admit(&[], &ys, &[], &c));
+    let later = [array(&[Length(1)])];
+    let source = producing_signature()
+        .bind(&[], &later, &[], &caller)
+        .unwrap();
+    rows.admit(&[], &later, &[], &source).unwrap();
+    rows.admit(&[], &ys, &[], &c).unwrap();
+    rows.finish().unwrap();
+}
