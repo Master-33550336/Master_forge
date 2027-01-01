@@ -2,10 +2,10 @@ use super::*;
 
 // Reserve independent address ranges so that shrinking an earlier list or
 // group never moves a later coordinate to a different box.
-const SETTINGS: u64 = 1 << 48;
+pub(super) const SETTINGS: u64 = 1 << 48;
 const LENGTHS: u64 = 2 << 48;
-const INPUTS: u64 = 3 << 48;
-const OUTPUTS: u64 = 4 << 48;
+pub(super) const INPUTS: u64 = 3 << 48;
+pub(super) const OUTPUTS: u64 = 4 << 48;
 
 pub(super) fn limits(d: DType) -> Span {
     match d {

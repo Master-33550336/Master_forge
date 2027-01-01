@@ -53,7 +53,7 @@ pub(in crate::se3::admission::proof) fn condition(s: &str) -> Constraint {
 fn inputs(c: &Case) -> (Signature, Bounds) {
     let mut sig = empty();
     let mut b = Bounds::new();
-    let key = |i: usize| (1 << 48) + ((i as u64) << 16);
+    let key = |i: usize| domain::SETTINGS + ((i as u64) << 16);
     for item in array(get(c, "settings")) {
         let a = array(item);
         sig.settings.push(match a.as_slice() {

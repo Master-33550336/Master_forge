@@ -230,6 +230,60 @@ fn limited(c: &Case) -> Result<()> {
     table::expand(&row, &inputs, &outputs, &mut checks).map(drop)
 }
 
+// Check the concrete witness as well as the definition traversal. Stop
+// immediately before the changed view, then run that argument in isolation.
+fn changed_view(c: &Case, m: &[u8]) {
+    let sig = decode::signature(field(m, 4));
+    let split = c.contains_key("children");
+    let mut plan = Plan::new(m, &sig, Some(1), split).unwrap();
+    let Some(Instruction::Emit(args)) = plan.instructions.pop() else {
+        panic!()
+    };
+    assert!(matches!(args[0], Argument::View(..)));
+    let mut bounds = Bounds::new();
+    if split {
+        bounds.insert(
+            domain::SETTINGS,
+            Span::point(c["children"].parse().unwrap()),
+        );
+    } else {
+        for (key, name) in [(domain::INPUTS, "source"), (domain::OUTPUTS, "declared")] {
+            let dims = array(c[name]);
+            bounds.insert(key, Span::point(dims.len() as i128));
+            for (i, x) in dims.iter().enumerate() {
+                bounds.insert(key + 1 + i as u64, Span::point(x.parse().unwrap()));
+            }
+        }
+    }
+    let mut meter = Meter {
+        used: 0,
+        cap: wire::limit_named("proof_steps"),
+    };
+    let mut run = Run::new(&mut meter, &bounds, true);
+    run.rule(&plan).unwrap();
+    plan.instructions
+        .push(Instruction::Emit(args.into_iter().take(1).collect()));
+    let mut run = Run::new(&mut meter, &bounds, true);
+    assert!(matches!(run.rule(&plan), Err(Stop::Check(_,e)) if e==invalid()));
+    if split {
+        let actual = run
+            .operands
+            .last()
+            .unwrap()
+            .items()
+            .unwrap()
+            .iter()
+            .map(|x| x.fixed().unwrap())
+            .collect::<Vec<_>>();
+        let expected = array(c["opened_shape"])
+            .iter()
+            .map(|x| x.parse::<i128>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(c["place"], "view");
+}
+
 fn published(c: &Case) -> Result<()> {
     let m = change(meaning(c["base"]).unwrap().bytes(), 1, b"example");
     if c["reuse"] == "true" {
@@ -253,6 +307,9 @@ fn published(c: &Case) -> Result<()> {
     let emit = sum(4, &[arg(emit, 0), &change(arguments, 0, &changed)]);
     let t = change(t, 1, &change(instructions, last, &emit));
     let mut m = change(&m, 6, &sum(3, &[&t]));
+    if c.contains_key("place") {
+        changed_view(c, &m);
+    }
     if c.contains_key("bad") {
         m = change(&m, 16, &tuple(&[]));
         m = change(&m, 8, &change(field(&m, 8), 1, &[1]));
