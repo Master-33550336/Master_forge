@@ -28,6 +28,9 @@ impl RetainedSites {
                 if slot.action != action || slot.use_position != position as u64 {
                     return Err(Reason::Malformed);
                 }
+                if slot.applicability.trim().is_empty() {
+                    return Err(Reason::Missing);
+                }
                 required.push(slot);
             }
         }
@@ -85,7 +88,7 @@ fn compare<T>(
     supplied: &[T],
     slot: fn(&T) -> &Slot,
 ) -> Result<Vec<SlotStatus>, Reason> {
-    use SlotStatus::*;
+    use SlotStatus::{Duplicate, Match, Missing, Surplus, WrongField};
     let mut statuses = Vec::with_capacity(required.len().max(supplied.len()));
     // Reserve exact matches first. A second copy cannot consume the
     // occurrence that already matches in its own position.

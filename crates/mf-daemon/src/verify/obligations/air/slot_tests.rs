@@ -145,8 +145,23 @@ fn no_silent_skip_or_rebinding_of_retained_use() {
 }
 
 #[test]
+fn blank_applicability_is_a_missing_required_reason() {
+    let (sites, _) = segment();
+    for blank in ["", " \t\n", "\u{2003}"] {
+        let request = sites.required_uses(Action::Compile, |row, link, source| {
+            let mut slots = declarations(row, link, source)?;
+            if link == LinkPosition::Operand(1) {
+                slots[1].applicability = blank.into();
+            }
+            Ok(slots)
+        });
+        assert_eq!(request, Err(Refusal::Missing), "reason {blank:?}");
+    }
+}
+
+#[test]
 fn missing_duplicate_surplus_and_reordered_uses_on_both_sides() {
-    use SlotStatus::*;
+    use SlotStatus::{Duplicate, Match, Missing, Surplus, WrongField};
     let expected = required();
     for (index, status) in [(5, Missing), (2, Duplicate), (6, Surplus), (0, WrongField)] {
         let mut generated = expected.clone();
