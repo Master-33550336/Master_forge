@@ -35,6 +35,9 @@ def defects(t, v, path):
             yield 'count', 'excessive count', b'\xff' * 8 + raw[8:]
             yield 'length', 'impossible length', raw[:8] + b'\xff' * 8 + raw[16:]
             yield 'trailing', 'trailing byte', raw + b'\x00'
+    elif t == 'DataSource':
+        parts = [encode(kind, v[key]) for key, kind in FIELDS[t] if key != 'split']
+        yield 'split.missing', 'field count', frame(parts)
     elif t == 'Quarantine':
         shard = encode('digest', v['shard'])
         yield 'extra', 'field count', frame([shard, bytes(32)])
@@ -101,7 +104,9 @@ def refusals(t, positives):
     for row in sorted(positives, key=lambda r: len(r['hex'])):
         value = row['value']
         for kind, item, path, site in walk(t, value):
-            target = '.'.join(site) if kind[0] in '?%+' else kind
+            # Keep the split case separate from the existing text mutation.
+            by_field = kind[0] in '?%+' or site == ('DataSource', 'split')
+            target = '.'.join(site) if by_field else kind
             for case, reason, bad in defects(kind, item, path):
                 label = target + '.' + case
                 if label not in seen:

@@ -145,7 +145,8 @@ def audit(positive, negative, encode):
 
 def check_refusals(negative):
     labels = {row['id'] for row in negative}
-    required = {'DataManifest.Quarantine.extra', 'DataManifest.Quarantine.short'}
+    required = {'DataManifest.Quarantine.extra', 'DataManifest.Quarantine.short',
+                'DataManifest.DataSource.split.utf8', 'DataManifest.DataSource.split.missing'}
     targets = set()
     for t, kind in KINDS.items():
         if kind == 'record':
