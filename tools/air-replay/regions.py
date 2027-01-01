@@ -41,7 +41,7 @@ def retries():
             assert answer == r['fresh'] == request['fresh']
             key = f'retry-{i}-{j}'
             if request['mode'] == 'direct':
-                print('direct', key, answer, data)
+                print('direct', key, answer, data, sep='\t')
             else:
                 emit(dict(r, id=key), data, answer, 'program')
 
@@ -65,7 +65,7 @@ def range_retries(pool):
             head = store.region(g).hex()
             for key, obj in store.objects.items():
                 if key not in pool:
-                    print('object', key, *obj)
+                    print('object', key, *obj, sep='\t')
                     pool[key] = obj
                 assert pool[key] == obj
             r = dict(root=g.root, stored=head, objects=sorted(store.objects))
@@ -98,13 +98,13 @@ def switch_context(name, data):
 
 
 def emit(r, data, answer, check, context="-"):
-    print('check', r['id'], answer, check, r['stored'], r['root'], data, context, *r['objects'])
+    print('check', r['id'], answer, check, r['stored'], r['root'], data, context, *r['objects'], sep='\t')
 
 
 def regions():
     pool = {}
     for obj in rows('objects'):
-        print('object', obj['id'], obj['kind'], obj['hex'])
+        print('object', obj['id'], obj['kind'], obj['hex'], sep='\t')
         pool[obj['id']] = [obj['kind'], obj['hex']]
     for r in rows('graphs'):
         if 'stored' not in r:

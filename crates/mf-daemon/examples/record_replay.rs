@@ -223,7 +223,7 @@ fn main() {
     let mut failures = 0;
     for line in io::stdin().lines() {
         let line = line.unwrap();
-        let f = line.split_ascii_whitespace().collect::<Vec<_>>();
+        let f = line.split('\t').collect::<Vec<_>>();
         match f.as_slice() {
             ["reset"] => uses = Uses::default(),
             ["direct", name, expected, data] => {
