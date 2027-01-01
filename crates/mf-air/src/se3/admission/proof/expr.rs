@@ -19,6 +19,37 @@ impl Run<'_> {
         v.push(item);
         Ok(())
     }
+    // Save indices only while unwinding a failed concrete evaluation.
+    // Following the path distinguishes repeated, byte-identical operands.
+    fn child(&mut self, e: &Expr, index: usize) -> Step<Value> {
+        self.eval(e).inspect_err(|_| {
+            if self.replay {
+                self.failed_path.push(index);
+            }
+        })
+    }
+    pub(super) fn at_expression(
+        &self,
+        stop: Stop,
+        meaning: Option<&[u8]>,
+        root: impl FnOnce(&[u8]) -> &[u8],
+    ) -> Stop {
+        if self.replay
+            && let Some(m) = meaning
+            && let Stop::Check(d, err) = stop
+        {
+            let mut part = root(m);
+            for &i in self.failed_path.iter().rev() {
+                part = if tag(part) == 5 {
+                    field(arg(part, 1), i)
+                } else {
+                    arg(part, i)
+                };
+            }
+            return Stop::Check(d, err.at(Some(m), part));
+        }
+        stop
+    }
     pub(super) fn eval(&mut self, e: &Expr) -> Step<Value> {
         use Expr::*;
         self.charge()?;
@@ -30,14 +61,14 @@ impl Run<'_> {
             Local(i) => self.locals[*i as usize].clone(),
             List(_, xs) => {
                 let mut values = vec![];
-                for x in xs {
-                    let item = self.eval(x)?;
+                for (i, x) in xs.iter().enumerate() {
+                    let item = self.child(x, i)?;
                     self.append(&mut values, item, NONE)?;
                 }
                 self.list(values, NONE)
             }
             Range(x) => {
-                let v = self.eval(x)?;
+                let v = self.child(x, 0)?;
                 v.within(AXIS, error("NegativeRangeEnd", "range end"))?;
                 v.within(
                     Span(0, i128::from(wire::limit_named("rule_items"))),
@@ -52,27 +83,31 @@ impl Run<'_> {
             }
             Each(l, b) | Keep(l, b) => self.iterate(l, b, matches!(e, Keep(..)))?,
             Choose(c, x, y) => {
-                let test = self.eval(c)?;
-                let mut value = self.eval(if test.decide()? { x } else { y })?;
+                let test = self.child(c, 0)?;
+                let mut value = if test.decide()? {
+                    self.child(x, 1)?
+                } else {
+                    self.child(y, 2)?
+                };
                 value.dep = test.dep.or(value.dep);
                 value
             }
             And(x, y) | Or(x, y) => {
-                let a = self.eval(x)?;
+                let a = self.child(x, 0)?;
                 if a.decide()? == matches!(e, And(..)) {
-                    let b = self.eval(y)?;
+                    let b = self.child(y, 1)?;
                     self.value(Kind::Truth(b.truth()), a.dep.or(b.dep))
                 } else {
                     self.value(Kind::Truth(a.truth()), a.dep)
                 }
             }
             Not(x) => {
-                let a = self.eval(x)?;
+                let a = self.child(x, 0)?;
                 self.value(Kind::Truth(a.truth().map(|b| !b)), a.dep)
             }
             Bits(x, i, n) => self.bits(x, i, n)?,
             Count(l) | Product(l) | Permutation(l) => {
-                let a = self.eval(l)?;
+                let a = self.child(l, 0)?;
                 match e {
                     Count(_) => self.num(a.len(), a.dep),
                     Product(_) => self.product(a.items()?, a.dep)?,
@@ -90,20 +125,20 @@ impl Run<'_> {
             | Mod(x, y)
             | Power(x, y)
             | Digit(x, y) => {
-                let a = self.eval(x)?;
-                let b = self.eval(y)?;
+                let a = self.child(x, 0)?;
+                let b = self.child(y, 1)?;
                 self.binary(e, a, b)?
             }
         })
     }
     fn iterate(&mut self, source: &Expr, body: &Expr, keep: bool) -> Step<Value> {
-        let list = self.eval(source)?;
+        let list = self.child(source, 0)?;
         let mut dep = list.dep;
         let mut out = vec![];
         for item in list.items()? {
             self.charge()?;
             self.locals.push(item.clone());
-            let v = self.eval(body)?;
+            let v = self.child(body, 1)?;
             self.locals.pop();
             dep = dep.or(v.dep);
             if !keep {
@@ -127,9 +162,9 @@ impl Run<'_> {
         Ok(self.value(Kind::Truth(Some(true)), a.dep))
     }
     fn bits(&mut self, x: &Expr, i: &Expr, n: &Expr) -> Step<Value> {
-        let field = self.eval(x)?;
-        let at = self.eval(i)?;
-        let width = self.eval(n)?;
+        let field = self.child(x, 0)?;
+        let at = self.child(i, 1)?;
+        let width = self.child(n, 2)?;
         let (x, i, n) = (field.fixed()?, at.fixed()?, width.fixed()?);
         field
             .dep

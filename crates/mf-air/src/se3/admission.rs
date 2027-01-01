@@ -230,7 +230,15 @@ fn check_regions(
                     .and_then(|s| s.binder)
                     .and_then(|n| items(field(field(m, 4), 4)).nth(n as usize))
                     .unwrap_or(m);
-                e.at(exchange.bytes, at)
+                // Proof offsets are relative to M, even on a cache hit.
+                if e.offset != 0 {
+                    let mut e = e;
+                    let part = &m[e.offset..];
+                    e.offset = 0;
+                    e.at(exchange.bytes,part)
+                } else {
+                    e.at(exchange.bytes, at)
+                }
             })?,
         );
     }

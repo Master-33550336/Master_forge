@@ -52,6 +52,7 @@ impl Outcome {
             &self.events.to_le_bytes(),
             name.as_bytes(),
             reason.as_bytes(),
+            &(self.answer.as_ref().err().map_or(0, |e| e.offset) as u64).to_le_bytes(),
         ])
     }
 }
@@ -103,7 +104,7 @@ impl ProofReader {
     pub(super) fn prove(&mut self, m: &[u8], p: &Plan) -> Result<()> {
         let official = wire::limit_named("proof_steps");
         let local = self.budget.unwrap_or(official);
-        let key = cache_key(m, schema(), env!("CARGO_PKG_VERSION"), "cases/1");
+        let key = cache_key(m, schema(), env!("CARGO_PKG_VERSION"), "cases/2");
         let path = self
             .folder
             .as_ref()

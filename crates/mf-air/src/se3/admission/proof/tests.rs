@@ -35,6 +35,7 @@ pub(super) fn empty() -> Signature {
 }
 pub(super) fn plan(sig: &Signature) -> Plan<'_> {
     Plan {
+        meaning: None,
         sig,
         optional: BTreeSet::new(),
         form: 3,
@@ -838,5 +839,5 @@ fn depth_and_event_boundaries_are_inclusive() {
     assert_eq!(meter.used, cap);
 }
 
-pub(super) mod vectors;
 mod regressions;
+pub(super) mod vectors;

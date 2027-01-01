@@ -183,3 +183,34 @@ fn distinct_or_undefined_open_counts_do_not_compare_equal() {
         Ok(1)
     );
 }
+
+#[test]
+fn cached_nested_error_uses_the_selected_occurrence() {
+    use claims::{field_changed as change, registration::exchange_for};
+    let base = meaning("core.tensor/reshape@1").unwrap().bytes();
+    let t = arg(field(base, 6), 0);
+    let expr = registry::test_expression(
+        "choose(equal(int(1),int(2)),mod(int(7),int(0)),add(int(1),mod(int(7),int(0))))",
+    );
+    let bad = arg(arg(&expr, 2), 1);
+    let first = boundary::sum(0, &[&expr]);
+    let mut inst = vec![first.as_slice()];
+    inst.extend(items(field(t, 1)));
+    let m = change(base, 6, &boundary::sum(3, &[&change(t, 1, &tuple(&inst))]));
+    let folder = std::env::temp_dir().join(format!("mf-nested-proof-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let mut reader = ProofReader::default();
+    reader.set_cache(Some(&folder));
+    let pin = Pin::new(PROFILE, Some(*schema()), Codec::Se3).unwrap();
+    for earlier in [false, true] {
+        let (bytes, _) = exchange_for(&m, earlier, false);
+        let pos = bytes.windows(bad.len()).rposition(|b| b == bad).unwrap();
+        let Err(ProofError::Format { error, .. }) =
+            reader.read_regions(&bytes, &[pin], &Approvals::default())
+        else {
+            panic!()
+        };
+        assert_eq!((error.name, error.offset), ("RuleDivisorInvalid", pos));
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}

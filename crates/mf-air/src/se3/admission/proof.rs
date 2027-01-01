@@ -144,6 +144,7 @@ struct Run<'a> {
     bounds: &'a Bounds,
     replay: bool,
     first: Dependency,
+    failed_path: Vec<usize>,
     next: u64,
     settings: Vec<Value>,
     length_settings: BTreeMap<u64, Value>,
@@ -161,6 +162,7 @@ impl<'a> Run<'a> {
             bounds,
             replay,
             first: NONE,
+            failed_path: vec![],
             next: 0,
             settings: vec![],
             length_settings: BTreeMap::new(),
@@ -320,6 +322,7 @@ fn from_box(
 }
 
 struct Plan<'a> {
+    meaning: Option<&'a [u8]>,
     sig: &'a Signature,
     optional: BTreeSet<usize>,
     split: bool,
@@ -332,7 +335,7 @@ struct Plan<'a> {
     reduction: Option<Expr>,
 }
 impl<'a> Plan<'a> {
-    fn new(m: &[u8], sig: &'a Signature, body: Option<usize>, split: bool) -> Result<Self> {
+    fn new(m: &'a [u8], sig: &'a Signature, body: Option<usize>, split: bool) -> Result<Self> {
         let r = field(m, 6);
         let form = tag(r);
         let numeric = field(m, 10);
@@ -352,6 +355,7 @@ impl<'a> Plan<'a> {
         };
         let reduction = (tag(numeric) == 1).then(|| decode::expr(arg(numeric, 0)));
         Ok(Self {
+            meaning: Some(m),
             sig,
             optional,
             split,
@@ -417,6 +421,7 @@ fn counts(sig: &Signature) -> (Option<&Expr>, usize) {
 pub(super) fn body_results(sig: &Signature, n: usize, emit: Option<&Expr>) -> Result<()> {
     let (repeat, data) = counts(sig);
     let p = Plan {
+        meaning: None,
         sig,
         optional: BTreeSet::new(),
         split: false,

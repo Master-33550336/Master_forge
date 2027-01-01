@@ -227,7 +227,7 @@ pub(super) fn run(c: &Case, all: &Cases) -> String {
                 else {
                     unreachable!()
                 };
-                r.emit(&args, None)
+                r.emit(&args, None, None)
             }));
         }
         "reduce-loop" => {

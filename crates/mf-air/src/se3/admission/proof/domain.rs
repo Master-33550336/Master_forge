@@ -294,10 +294,10 @@ impl Run<'_> {
         }
         self.settings(p)?;
         let n = self
-            .multiplicity(p.repeat, true)?
+            .repeat_count(p, true)?
             .map(|x| x.span().0 as usize)
             .unwrap_or(1);
-        let rounds = self.multiplicity(p.emit.as_ref(), true)?;
+        let rounds = self.emit_count(p, true)?;
         for (i, sources) in sig.lengths.iter().enumerate() {
             self.charge()?;
             let source = &sources[0];

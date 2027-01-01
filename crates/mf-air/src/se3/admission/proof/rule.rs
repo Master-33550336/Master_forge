@@ -35,7 +35,26 @@ impl Instruction {
         }
     }
 }
+fn location(f: impl FnOnce(&[u8]) -> &[u8]) -> impl FnOnce(&[u8]) -> &[u8] {
+    f
+}
+fn instructions(m: &[u8]) -> &[u8] {
+    field(arg(field(m, 6), 0), 1)
+}
+
 impl Run<'_> {
+    pub(super) fn repeat_count(&mut self, p: &Plan, fixed: bool) -> Step<Option<Value>> {
+        self.multiplicity(p.repeat, fixed).map_err(|stop| {
+            self.at_expression(stop, p.meaning, |m| arg(field(field(field(m, 4), 2), 0), 1))
+        })
+    }
+    pub(super) fn emit_count(&mut self, p: &Plan, fixed: bool) -> Step<Option<Value>> {
+        self.multiplicity(p.emit.as_ref(), fixed).map_err(|stop| {
+            self.at_expression(stop, p.meaning, |m| {
+                arg(arg(items(instructions(m)).last().unwrap(), 0), 0)
+            })
+        })
+    }
     pub(super) fn multiplicity(&mut self, e: Option<&Expr>, fixed: bool) -> Step<Option<Value>> {
         let Some(e) = e else { return Ok(None) };
         let v = self.eval(e)?;
@@ -51,8 +70,8 @@ impl Run<'_> {
     }
     pub(super) fn counts(&mut self, p: &Plan) -> Step<()> {
         self.settings(p)?;
-        let repeat = self.multiplicity(p.repeat, false)?;
-        let rounds = self.multiplicity(p.emit.as_ref(), false)?;
+        let repeat = self.repeat_count(p, false)?;
+        let rounds = self.emit_count(p, false)?;
         let n = match repeat {
             Some(v) if p.data != 0 => v,
             _ => self.int(p.data as i128),
@@ -118,22 +137,35 @@ impl Run<'_> {
         }
         d.check(upper < size.span().0, invalid())
     }
-    pub(super) fn emit(&mut self, args: &[Argument], rounds: Option<&Value>) -> Step<()> {
+    pub(super) fn emit(
+        &mut self,
+        args: &[Argument],
+        rounds: Option<&Value>,
+        meaning: Option<&[u8]>,
+    ) -> Step<()> {
         for index in 0..rounds.map_or(1, |v| v.span().0) {
             if let Some(r) = rounds {
                 self.charge()?;
                 let i = self.num(Span::point(index), r.dep);
                 self.locals.push(i);
             }
-            for arg in args {
+            for (index, argument) in args.iter().enumerate() {
+                let at = location(|m| {
+                    let emit = items(instructions(m)).last().unwrap();
+                    arg(field(arg(emit, 1), index), 1)
+                });
                 self.charge()?;
-                match arg {
+                match argument {
                     Argument::View(i, e) => {
-                        let groups = self.eval(e)?;
+                        let groups = self
+                            .eval(e)
+                            .map_err(|s| self.at_expression(s, meaning, at))?;
                         self.view(&self.operands[*i].clone(), &groups)?;
                     }
                     Argument::Scalar(dtype, e) => {
-                        let v = self.eval(e)?;
+                        let v = self
+                            .eval(e)
+                            .map_err(|s| self.at_expression(s, meaning, at))?;
                         self.fit(&v, domain::limits(*dtype))?;
                     }
                 }
@@ -175,20 +207,29 @@ impl Run<'_> {
         if matches!(p.form, 1 | 2) {
             self.direct(p.form == 2)?
         }
-        for inst in &p.instructions {
+        for (i, inst) in p.instructions.iter().enumerate() {
+            let at = location(|m| arg(field(instructions(m), i), 0));
             self.charge()?;
             match inst {
                 Instruction::Let(e) => {
-                    let v = self.eval(e)?;
+                    let v = self
+                        .eval(e)
+                        .map_err(|s| self.at_expression(s, p.meaning, at))?;
                     self.locals.push(v);
                 }
                 Instruction::Need(e) => {
-                    if !self.eval(e)?.decide()? {
+                    if !self
+                        .eval(e)
+                        .map_err(|s| self.at_expression(s, p.meaning, at))?
+                        .decide()?
+                    {
                         return Err(Stop::Excluded);
                     }
                 }
                 Instruction::Gives(e) => {
-                    let shape = self.eval(e)?;
+                    let shape = self
+                        .eval(e)
+                        .map_err(|s| self.at_expression(s, p.meaning, at))?;
                     self.gives(&shape)?;
                 }
                 Instruction::Open => {
@@ -196,15 +237,16 @@ impl Run<'_> {
                     let shape = self.list(vec![two], NONE);
                     self.operands.push(shape);
                 }
-                Instruction::Emit(args) => self.emit(args, rounds.as_ref())?,
+                Instruction::Emit(args) => self.emit(args, rounds.as_ref(), p.meaning)?,
             }
         }
         self.operands.truncate(original);
         self.locals.clear();
         if let Some(e) = &p.reduction {
             self.charge()?;
-            self.eval(e)?
-                .within(AXIS, error("NegativeReductionLength", "reduction length"))?;
+            self.eval(e)
+                .and_then(|v| v.within(AXIS, error("NegativeReductionLength", "reduction length")))
+                .map_err(|s| self.at_expression(s, p.meaning, |m| arg(field(m, 10), 0)))?;
         }
         Ok(())
     }
