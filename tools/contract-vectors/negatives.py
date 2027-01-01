@@ -3,7 +3,7 @@ from copy import deepcopy
 import struct
 
 from examples import encode
-from schema import FIELDS, KINDS, LITERALS, cases, frame
+from schema import FIELDS, KINDS, LITERALS, PIN_REQUESTS, cases, frame
 
 
 def walk(t, v, path='', site=None):
@@ -115,8 +115,8 @@ def refusals(t, positives):
     for row in sorted(positives, key=lambda r: len(r['hex'])):
         value = row['value']
         for kind, item, path, site in walk(t, value):
-            by_field = kind[0] in '?%+' or site in (('DataSource', 'split'),
-                                                   ('ComparisonWorkload', 'population'))
+            by_field = kind[0] in '?%+' or (t in PIN_REQUESTS and site is not None) or site in (
+                ('DataSource', 'split'), ('ComparisonWorkload', 'population'))
             target = '.'.join(site) if by_field else kind
             for case, reason, bad in defects(kind, item, path):
                 label = target + '.' + case

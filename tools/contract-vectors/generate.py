@@ -13,7 +13,7 @@ from delivery import admission
 from examples import encode, identity, samples
 from negatives import refusals
 from policy import policies
-from schema import BASE, FIELDS, KINDS, blob_id, digest, fingerprints
+from schema import BASE, FIELDS, KINDS, PIN_REQUESTS, blob_id, digest, fingerprints
 
 
 def generate(hashes):
@@ -25,7 +25,7 @@ def generate(hashes):
         for i, obj in enumerate(samples(t, hashes, t)):
             raw = encode(t, obj)
             row = dict(id=f'{t}.{i}', record=t, value=obj, hex=raw.hex())
-            if t == 'ComparisonRequest':
+            if t == 'ComparisonRequest' or t in PIN_REQUESTS:
                 row['object_id'] = blob_id(raw)
             if t == 'Arithmetic':
                 row['schedule_id'] = identity(t, obj, hashes)
@@ -37,16 +37,24 @@ def generate(hashes):
     return positive, negative
 
 
-def check_requests(rows):
-    requests = [r for r in rows if r['record'] == 'ComparisonRequest']
-    names = [name for name, _ in FIELDS['ComparisonRequest']]
-    require(len(requests) == 1 + len(names), 'one change per request field')
+def check_request_fields(record, requests):
+    names = [name for name, _ in FIELDS[record]]
+    require(len(requests) == 1 + len(names), f'{record} needs one change per field')
     baseline = fields(bytes.fromhex(requests[0]['hex']))
     for index, row in enumerate(requests[1:], 1):
         parts = fields(bytes.fromhex(row['hex']))
         changes = [i for i, (a, b) in enumerate(zip(baseline, parts, strict=True)) if a != b]
         require(changes == [index], f"expected only {names[index - 1]} to change")
-    require(len({row['object_id'] for row in requests}) == len(requests), 'distinct request IDs')
+
+
+def check_requests(rows):
+    requests = [r for r in rows if r['record'] == 'ComparisonRequest']
+    check_request_fields('ComparisonRequest', requests)
+    pins = [r for r in rows if r['record'] in PIN_REQUESTS]
+    for record in PIN_REQUESTS:
+        check_request_fields(record, [r for r in pins if r['record'] == record])
+    objects = requests + pins
+    require(len({r['object_id'] for r in objects}) == len(objects), 'distinct request IDs')
 
     programs = {(r['value']['schedule_id'], '0x' + r['program_id'])
                 for r in rows if r['record'] == 'Program'}
