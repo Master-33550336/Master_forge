@@ -108,7 +108,8 @@ impl Item {
     fn integer(&self) -> Result<Option<i64>> {
         match self {
             Number(Dim::Literal(x)) => Ok(Some(*x)),
-            Number(_) | Open | Term(..) | Entry(_) | Factors(_) => Ok(None),
+            Number(d) => Ok(d.constant()?),
+            Open | Term(..) | Entry(_) | Factors(_) => Ok(None),
             _ => Err(invalid()),
         }
     }
@@ -147,11 +148,14 @@ fn product(values: &[Item]) -> Result<Item> {
         }
     }
     let value = dimension_product(factors)?;
-    if other.is_empty() || value == int(0) {
+    if other.is_empty() {
         return Ok(value);
     }
-    if value != int(1) {
-        other.push(value);
+    // Section 5.7: only simplify after admitting the entire product.
+    match value.integer()? {
+        Some(0) => return Ok(int(0)),
+        Some(1) => (),
+        _ => other.push(value),
     }
     if other.len() == 1 {
         return Ok(other.pop().unwrap());
@@ -205,6 +209,7 @@ struct Eval<'a> {
     meter: Meter,
     settings: &'a [Option<Setting>],
     locals: Vec<Item>,
+    open_depth: usize,
     operands: Vec<Item>,
     declared: Item,
 }
@@ -267,7 +272,7 @@ impl Eval<'_> {
     // completed work still counts, and a limit is never a branch result.
     fn arm(&mut self, expr: &Expr) -> Result<Item> {
         match self.eval(expr) {
-            Err(e) if e.name == "DefinitionInvalid" => Ok(Open),
+            Err(e) if matches!(e.name, "DefinitionInvalid" | "ProductTooLarge") => Ok(Open),
             other => other,
         }
     }
@@ -303,9 +308,10 @@ impl Eval<'_> {
                     if !self.meter.arity_only {
                         self.meter.hold(8)?;
                     }
-                    let depth = self.locals.iter().filter(|x| matches!(x, Entry(_))).count();
-                    self.locals.push(Entry(depth));
+                    self.locals.push(Entry(self.open_depth));
+                    self.open_depth += 1;
                     let result = self.arm(body);
+                    self.open_depth -= 1;
                     self.locals.pop();
                     if !self.meter.arity_only {
                         self.meter.live -= 8;
@@ -455,7 +461,11 @@ impl Eval<'_> {
                 if x.flag()? == stop {
                     return Ok(Bool(stop));
                 }
-                let y = self.eval(b)?;
+                let y = if x.flag()? == Unknown {
+                    self.arm(b)?
+                } else {
+                    self.eval(b)?
+                };
                 if y.flag()? == stop {
                     Bool(stop)
                 } else if x.flag()? == Unknown || y.flag()? == Unknown {
@@ -525,6 +535,7 @@ pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
         },
         settings,
         locals: vec![],
+        open_depth: 0,
         operands: vec![],
         declared: Open,
     };
@@ -577,6 +588,7 @@ fn frame<'a>(
         body: None,
         meter: Meter::initial(inputs, outputs, settings)?,
         locals: vec![],
+        open_depth: 0,
         settings,
         operands: inputs
             .iter()
@@ -984,6 +996,7 @@ mod tests {
             settings: &[],
             operands: vec![],
             locals: vec![],
+            open_depth: 0,
             declared: Open,
         }
     }

@@ -99,6 +99,13 @@ impl Dim {
             }
         })
     }
+    /// Evaluate a closed normal form without specialising any variable.
+    pub(crate) fn constant(&self) -> Result<Option<i64>> {
+        match self.value(1)? {
+            Value::Number(n) => Ok(Some(i64::try_from(n).map_err(|_| LARGE)?)),
+            _ => Ok(None),
+        }
+    }
     pub fn compare(&self, other: &Self) -> Result<Comparison> {
         Ok(self.value(1)?.compare(&other.value(1)?))
     }
