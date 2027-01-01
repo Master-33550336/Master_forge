@@ -69,13 +69,14 @@ pub(super) fn special(
             let Type::Tensor(p, axes) = &outputs[0] else {
                 return Err(shape());
             };
-            let (count, tail) = axes.split_first().ok_or_else(shape)?;
-            if inputs
-                .iter()
-                .any(|t| !matches!(t,Type::Tensor(q,_) if q == p))
-            {
-                return Err(shape());
+            for input in inputs {
+                match input {
+                    Type::Tensor(q, _) if q == p => (),
+                    Type::State(_) => return Err(state()),
+                    _ => return Err(shape()),
+                }
             }
+            let (count, tail) = axes.split_first().ok_or_else(shape)?;
             // All operands and the result tail share one shape (§5.7).
             let mut aligned = inputs.to_vec();
             aligned.push(Type::Tensor(p.clone(), tail.to_vec()));

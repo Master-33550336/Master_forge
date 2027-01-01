@@ -1693,3 +1693,153 @@ fn a_missing_length_source_precedes_the_next_submitted_row() {
         "unbound length",
     );
 }
+
+#[test]
+fn stack_rejects_state_in_either_operand() {
+    use mf_air::v3_types::*;
+    use se3::Input::{Parameter, Result};
+    let x = scalar(DType::I64);
+    let mut r = identity(x.clone());
+    let state = Port {
+        ty: Type::State(Box::new(x.ty)),
+        role: Role::State {
+            law: StateLaw::Recurrent,
+            delay: 1,
+        },
+        name: None,
+    };
+    r.parameters.push(state.clone());
+    r.states.push(StateLink {
+        parameter: 1,
+        yield_index: 1,
+    });
+    r.starts.push(Start::Given);
+    r.resets.push(Reset::Never);
+    r.interface.observations.push(Observation::Completion);
+    r.yields.push((state, Parameter(1)));
+    let mut program = se3::Program { regions: vec![r] };
+    checked(&program).unwrap();
+    let y = vector(DType::I64, &[Dim::Literal(2)]);
+    let r = &mut program.regions[0];
+    r.yields[0] = (y.clone(), Result(0, 0));
+    r.rows.push(se3::Node {
+        operation: "core.tensor/stack@1".into(),
+        results: vec![y],
+        ..Default::default()
+    });
+    for [a, b] in [[0, 1], [1, 0]] {
+        program.regions[0].rows[0].inputs = vec![Parameter(a), Parameter(b)];
+        refuse(&program, "StateMisused", "state");
+    }
+}
+
+#[test]
+fn reader_rejects_state_in_either_stack_operand() {
+    let precision = t(&[&s(0, &[&e(4)]), &e(0), &e(0)]);
+    let scalar = s(0, &[&precision, &n(0)]);
+    let x = t(&[&scalar, &e(0), &e(0)]);
+    let state = t(&[&s(3, &[&scalar]), &s(5, &[&e(0), &n(1)]), &e(0)]);
+    let axis = t(&[&s(1, &[&n(2)]), &e(1)]);
+    let y = t(&[&s(0, &[&precision, &t(&[&axis])]), &e(0), &e(0)]);
+    let m = se3::meaning("core.tensor/stack@1").unwrap();
+    let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+    let q = Record::encode(Tag::Parameter, &[&n(1), &state]).unwrap();
+    let a = t(&[&e(1), p.digest(), &n(0)]);
+    let b = t(&[&e(1), q.digest(), &n(0)]);
+    for inputs in [t(&[&a, &b]), t(&[&b, &a])] {
+        let node = Record::encode(
+            Tag::Node,
+            &[m.digest(), &t(&[&y]), &t(&[&n(0), &e(0)]), &n(0), &inputs],
+        )
+        .unwrap();
+        let output = t(&[&e(2), node.digest(), &n(0)]);
+        let root = Record::encode(
+            Tag::Region,
+            &[
+                &t(&[&x, &state]),
+                &t(&[&n(0), &n(0)]),
+                &t(&[&t(&[&n(1), &n(1)])]),
+                &t(&[&e(0)]),
+                &t(&[&e(3)]),
+                &t(&[&t(&[&e(0), &e(0)]), &n(0)]),
+                &t(&[&t(&[&y, &output]), &t(&[&state, &b])]),
+            ],
+        )
+        .unwrap();
+        let bytes = se3::assemble(
+            *root.digest(),
+            &[m.clone(), p.clone(), q.clone(), node, root],
+        )
+        .unwrap()
+        .encode();
+        let err = se3::read_program(&bytes, &[pin()]).unwrap_err();
+        assert_eq!((err.name, err.reason), ("StateMisused", "state"));
+    }
+}
+
+#[test]
+fn reader_names_the_length_in_entry_and_open_range_refusals() {
+    let x = port(&s(0, &[&e(1)]), &e(0));
+    let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+    let input = t(&[&e(1), p.digest(), &n(0)]);
+    let fresh = s(1, &[&t(&[&s(1, &[&n(0)]), &e(0)])]);
+    let length = |k| s(0, &[&n(k)]);
+    let check = |range: Vec<u8>, entry: Vec<u8>, name, reason, k| {
+        let open = s(0, &[&range]);
+        let r = Record::encode(
+            Tag::Region,
+            &[
+                &t(&[&x]),
+                &t(&[&t(&[&open, &fresh]), &n(0)]),
+                &n(0),
+                &n(0),
+                &n(0),
+                &t(&[&t(&[&e(0)]), &entry]),
+                &t(&[&t(&[&x, &input])]),
+            ],
+        )
+        .unwrap();
+        let bytes = exchange(
+            se3::PROFILE.as_bytes(),
+            se3::schema(),
+            r.digest(),
+            &[&p, &r],
+        );
+        let err = se3::read_program(&bytes, &[pin()]).unwrap_err();
+        assert_eq!((err.name, err.reason), (name, reason));
+        assert_eq!(err.source.unwrap().binder, Some(k));
+    };
+    let entry = |k| t(&[&s(1, &[&length(k), &n(3)])]);
+    let range = |hi: &[u8]| s(1, &[&t(&[&length(1), hi])]);
+    check(e(0), entry(1), "ShapeMismatch", "unbound length", 1);
+    check(range(&e(0)), t(&[]), "ShapeMismatch", "unbound length", 1);
+    check(e(0), entry(9), "Dangling", "port", 9);
+    // A dangling upper bound takes priority over the fresh lower bound.
+    check(range(&s(1, &[&length(9)])), t(&[]), "Dangling", "port", 9);
+}
+
+#[test]
+fn writer_names_the_first_fresh_bound_unless_a_length_is_dangling() {
+    use mf_air::v3_types::*;
+    let fresh = Length::Fresh(Range {
+        low: Dim::Literal(0),
+        high: None,
+    });
+    for (high, name, reason, k) in [
+        (1, "ShapeMismatch", "unbound length", 2),
+        (9, "Dangling", "port", 9),
+    ] {
+        let mut r = identity(scalar(DType::I64));
+        r.scope.lengths = vec![
+            Length::Open(Some(Range {
+                low: Dim::Length(2),
+                high: Some(Dim::Length(high)),
+            })),
+            fresh.clone(),
+            fresh.clone(),
+        ];
+        let err = checked(&se3::Program { regions: vec![r] }).unwrap_err();
+        assert_eq!((err.name, err.reason), (name, reason));
+        assert_eq!(err.source.unwrap().binder, Some(k));
+    }
+}
