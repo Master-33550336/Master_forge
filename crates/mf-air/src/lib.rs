@@ -186,6 +186,16 @@ pub mod inspection {
             })
             .collect()
     }
+    /// Legacy ordered digests keyed by reader occurrence. Unencodable sites
+    /// and sites depending on them are absent without renumbering siblings.
+    pub fn ordered_sites(
+        reader: &Reader,
+    ) -> Result<std::collections::BTreeMap<usize, SemDigest>, Error> {
+        let graph = reader.graph();
+        graph.check_graph()?;
+        graph.ordered_sites(&(0..reader.views().len()).collect::<Vec<_>>())
+    }
+
     pub fn digest(reader: &Reader) -> Result<SemDigest, Error> {
         let b = reader.graph();
         b.ordered(b.rows().len() - 1)
