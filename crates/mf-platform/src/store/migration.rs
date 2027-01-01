@@ -73,13 +73,24 @@ pub(super) fn rebuild(db: &Connection, statement: &str) -> Result<()> {
 // as they are, and the chain of the second version continues them.
 const WRITER: &[&str] = &[include_str!("writer.sql"), include_str!("chain.sql")];
 
-fn validate(db: &Connection, version: usize) -> Result<()> {
-    let mut schema = std::collections::BTreeMap::new();
-    for definition in STEPS
+pub(super) const LATEST: usize = 8;
+
+// Versions six and seven belong only to managed catalogs. Keep the
+// original numbers for both histories when they acquire the new kinds.
+fn steps(managed: bool) -> impl Iterator<Item = (usize, &'static str)> {
+    STEPS
         .iter()
         .chain(WRITER)
-        .take(version)
-        .flat_map(|script| definitions(script))
+        .copied()
+        .chain([include_str!("record/object.sql")])
+        .enumerate()
+        .filter(move |(i, _)| managed || *i < STEPS.len() || *i == LATEST - 1)
+}
+fn validate(db: &Connection, version: usize, managed: bool) -> Result<()> {
+    let mut schema = std::collections::BTreeMap::new();
+    for definition in steps(managed)
+        .take_while(|(i, _)| *i < version)
+        .flat_map(|(_, script)| definitions(script))
     {
         schema.insert(name(&definition)?.to_owned(), definition);
     }
@@ -137,17 +148,19 @@ pub(super) fn upgrade(
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql)?;
-    let latest = STEPS.len() + if managed { WRITER.len() } else { 0 };
+    let latest = LATEST;
     if !(0..=latest as i64).contains(&version) {
         return Err(incompatible());
     }
     let version = version as usize;
     // Only an empty database can become a new managed catalog. A plain
     // catalog has no authenticated prefix to authorize that transition.
-    if managed && (1..=STEPS.len()).contains(&version) {
+    if managed && (1..=STEPS.len()).contains(&version)
+        || !managed && (STEPS.len() + 1..LATEST).contains(&version)
+    {
         return Err(incompatible());
     }
-    validate(db, version)?;
+    validate(db, version, managed)?;
     if version >= 4 && conflict {
         return Err(error(
             42,
@@ -170,14 +183,12 @@ pub(super) fn upgrade(
     let tx = db.transaction().map_err(sql)?;
     cut("migration begin");
     let before = Pages::of(&tx).map_err(sql)?;
-    for (i, script) in STEPS
-        .iter()
-        .chain(WRITER)
-        .take(latest)
-        .enumerate()
-        .skip(version)
-    {
-        if i == 3 {
+    for (i, script) in steps(managed).filter(|(i, _)| *i >= version) {
+        if i == 7 {
+            for statement in definitions(script) {
+                rebuild(&tx, &statement)?;
+            }
+        } else if i == 3 {
             let needs = tx
                 .prepare("SELECT id FROM domain WHERE quota_bytes IS NULL ORDER BY id")
                 .map_err(sql)?
@@ -240,7 +251,7 @@ pub(super) fn upgrade(
         cut(&format!("after version {}", i + 1));
     }
     cut("before validation");
-    validate(&tx, latest)?;
+    validate(&tx, latest, managed)?;
     check_data(&tx)?;
     // A new catalog must fit its limit. The steps for one that exists may make it
     // grow past the limit, for a catalog that does not open can stop nothing. No

@@ -750,6 +750,11 @@ fn v4_decisions_survive_upgrade_and_collection() {
                 head = store.commit(PROJECT, Some(head), req).unwrap();
             }
         }
+        store.db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        let ddl = migration::definitions(migration::STEPS[0])
+            .find(|s| s.starts_with("CREATE TABLE object ("))
+            .unwrap();
+        migration::rebuild(&store.db, &ddl).unwrap();
         store
             .db
             .execute_batch("DROP TABLE IF EXISTS identity_decision; PRAGMA user_version=4;")

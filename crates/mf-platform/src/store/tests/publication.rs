@@ -63,6 +63,15 @@ pub(in crate::store) fn growth(path: &Path) -> u64 {
     })
 }
 
+pub(super) fn with_rename_growth<T>(folder: &Path, bytes: u64, operation: impl FnOnce() -> T) -> T {
+    reset_events();
+    GROWTH.set(vec![("after rename", folder.to_owned(), bytes)]);
+    let result = operation();
+    GROWTH.take();
+    assert_sync_count(Path::new("after rename"), 1);
+    result
+}
+
 #[test]
 fn folder_growth_beyond_the_quota_is_refused() {
     require_local_store!();

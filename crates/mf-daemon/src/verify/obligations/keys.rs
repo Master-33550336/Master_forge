@@ -4,6 +4,9 @@ use super::*;
 pub(super) fn path(parent: ObjectId, n: &Node, edge: usize) -> ObjectId {
     let mut r = Record::new("incoming-edge/1");
     r.field(parent.as_bytes());
+    if let Some(digest) = n.air {
+        r.field(digest.as_bytes());
+    }
     r.field(&n.id);
     r.field((edge as u64).to_le_bytes());
     kind(&mut r, n.kind);
@@ -58,6 +61,8 @@ pub(super) fn claim(
 
 fn kind(r: &mut Record, k: Kind) {
     let (tag, args): (&str, Vec<u32>) = match k {
+        Kind::Primitive => ("primitive", vec![]),
+        Kind::While => ("while", vec![]),
         Kind::Token => ("token", vec![]),
         Kind::Reverse => ("reverse", vec![]),
         Kind::Unknown => ("unknown", vec![]),
