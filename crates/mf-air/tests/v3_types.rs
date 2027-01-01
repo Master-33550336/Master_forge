@@ -1509,3 +1509,156 @@ fn product_limits_are_checked_also_in_true_premises_at_the_root() {
     let proof = root.scope.compose(&Length(0), &Length(0), 1000).unwrap();
     assert_eq!(proof.run(&[i64::MAX]), Err(Stop::Limit));
 }
+
+#[test]
+fn open_yield_source_must_exist_before_call_in_both_orders() {
+    for swap in [false, true] {
+        let mut b = fresh_child(vec![Length(0), Length(1)]);
+        b.scope.lengths = vec![
+            Declaration::Open(None),
+            Declaration::Fresh(Range {
+                low: Literal(0),
+                high: Some(Length(0)),
+            }),
+        ];
+        if swap {
+            b.yields.reverse();
+        }
+        let caller = fresh_child(vec![]).scope;
+        let mut rows = caller.rows().unwrap();
+        let ys = vec![array(&[Length(0)]); 2];
+        let c = Control::Call
+            .check_row(&[], &ys, std::slice::from_ref(&b), None, &caller)
+            .unwrap();
+        assert_eq!(
+            rows.admit(&[], &ys, &[], &c).unwrap_err().reason,
+            "unbound length"
+        );
+        let mut valid = [array(&[Literal(3)]), array(&[Length(0)])];
+        if swap {
+            valid.reverse();
+        }
+        let c = Control::Call
+            .check_row(&[], &valid, &[b], None, &caller)
+            .unwrap();
+        rows.admit(&[], &valid, &[], &c).unwrap();
+        rows.finish().unwrap();
+    }
+}
+
+fn two_names() -> Scope {
+    Scope {
+        lengths: vec![
+            Declaration::Fresh(fresh_range(4)),
+            Declaration::Fresh(fresh_range(2)),
+        ],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn one_call_source_binds_all_receiving_names_and_checks_their_ranges() {
+    let caller = two_names();
+    for order in [[0, 1], [1, 0]] {
+        let ys = order.map(|k| array(&[Length(k)]));
+        let c = Control::Call
+            .check_row(&[], &ys, &[fresh_child(vec![Length(0); 2])], None, &caller)
+            .unwrap();
+        let mut rows = caller.rows().unwrap();
+        rows.admit(&[], &ys, &[], &c).unwrap();
+        rows.finish().unwrap();
+        assert!(c.run_with_fresh(&[], &[(0, 2)]).is_ok());
+        assert!(c.run_with_fresh(&[], &[(0, 3)]).is_err());
+        assert!(c.run_with_fresh(&[2, 1], &[(0, 2)]).is_err());
+        assert_eq!(
+            rows.admit(&[], &ys, &[], &c).unwrap_err().reason,
+            "multiple length sources"
+        );
+    }
+}
+
+#[test]
+fn one_signature_source_can_supply_two_axes() {
+    let caller = two_names();
+    let mut sig = producing_signature();
+    sig.results = vec![ResultRule::One(port(array(&[Length(0), Length(0)])))];
+    for pair in [[Length(0), Length(1)], [Length(1), Length(0)]] {
+        let ys = [array(&pair)];
+        let c = sig.bind(&[], &ys, &[], &caller).unwrap();
+        let mut rows = caller.rows().unwrap();
+        rows.admit(&[], &ys, &[], &c).unwrap();
+        rows.finish().unwrap();
+        assert!(c.run_with_fresh(&[], &[(0, 2)]).is_ok());
+        assert!(c.run_with_fresh(&[], &[(0, 3)]).is_err());
+        assert!(c.run(&[2, 1]).is_err());
+    }
+}
+
+#[test]
+fn caller_does_not_have_to_predict_a_fresh_result() {
+    let b = fresh_child(vec![Length(0)]);
+    let caller = b.scope.clone();
+    let ys = b.yields.clone();
+    let c = Control::Call
+        .check_row(&[], &ys, &[b], None, &caller)
+        .unwrap();
+    let mut rows = caller.rows().unwrap();
+    rows.admit(&[], &ys, &[], &c).unwrap();
+    rows.finish().unwrap();
+    assert_eq!(c.children[0].run_entry(&[]), Ok(()));
+    assert_eq!(c.run_entry(&[]), Ok(()));
+    assert_eq!(c.run_with_fresh(&[], &[(0, 3)]), Ok(()));
+    assert!(c.run_with_fresh(&[], &[]).is_err());
+    assert!(c.run_with_fresh(&[2], &[(0, 3)]).is_err());
+}
+
+#[test]
+fn private_lengths_in_constraints_become_available_after_the_visit() {
+    let mut b = fresh_child(vec![]);
+    b.yields = vec![array(&[])];
+    b.scope.constraints = vec![Constraint::Equal(Length(0), Literal(2))];
+    let c = b.bind(&[], &b.yields).unwrap();
+    assert_eq!(c.run_entry(&[]), Ok(()));
+    assert_eq!(c.run_with_fresh(&[], &[(0, 2)]), Ok(()));
+    assert!(c.run_with_fresh(&[], &[(0, 3)]).is_err());
+    assert!(c.run_with_fresh(&[], &[]).is_err());
+}
+
+#[test]
+fn root_products_wait_only_for_their_fresh_factors() {
+    let mut b = fresh_child(vec![Length(0)]);
+    let d = Scale(2, Box::new(Length(0)));
+    b.scope.constraints = vec![Constraint::Equal(d.clone(), d)];
+    let c = b.entry_checks().unwrap();
+    assert_eq!(c.run_entry(&[]), Ok(()));
+    assert_eq!(c.run(&[3]), Ok(()));
+    assert_eq!(c.run(&[i64::MAX]), Err(Stop::Limit));
+    assert_eq!(c.run_with_fresh(&[], &[(0, i64::MAX)]), Err(Stop::Limit));
+}
+
+#[test]
+fn range_endpoint_products_are_checked_before_the_candidate_exists() {
+    let mut b = fresh_child(vec![Length(1)]);
+    b.scope.lengths = vec![
+        Declaration::Open(None),
+        Declaration::Fresh(Range {
+            low: Literal(0),
+            high: Some(Scale(2, Box::new(Length(0)))),
+        }),
+    ];
+    b.parameters = vec![array(&[Literal(0), Length(0)])];
+    let root = b.entry_checks().unwrap();
+    let child = b.bind(&b.parameters, &[array(&[Literal(3)])]).unwrap();
+    let d = b.scope.compose(&Length(0), &Length(0), 1000).unwrap();
+    for n in [i64::MAX / 2, i64::MAX / 2 + 1] {
+        let expected = if n > i64::MAX / 2 {
+            Err(Stop::Limit)
+        } else {
+            Ok(())
+        };
+        assert_eq!(root.run_entry(&[n]), expected);
+        assert_eq!(child.run_entry(&[n]), expected);
+        assert_eq!(d.run(&[n]), expected);
+        assert_eq!(child.run_with_fresh(&[n], &[(1, 3)]), expected);
+    }
+}

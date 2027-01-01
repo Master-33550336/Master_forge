@@ -611,3 +611,47 @@ fn shared_call_dimensions_follow_the_producer_in_both_orders() {
         assert_eq!(result.is_ok(), n == 2);
     }
 }
+
+#[test]
+fn a_fresh_output_does_not_mask_the_producers_first_fault() {
+    use mf_air::inspection::v3_types::{Length, Range};
+    let mut y = ty(&[3]);
+    if let Port::Tensor(_, axes) = &mut y {
+        axes[0].dim = Dim::Length(0);
+    }
+    let mut b = child(vec![], vec![y.clone()]);
+    b.scope.lengths.push(Length::Fresh(Range {
+        low: Dim::Literal(0),
+        high: Some(Dim::Literal(4)),
+    }));
+    let call = TypedControl {
+        op: Control::Call,
+        inputs: &[],
+        outputs: &[y],
+        children: &[b],
+    };
+    let expected = [Type::Array(Element::I32, vec![3])];
+    for lengths in [&[][..], &[3][..]] {
+        let mut visits = 0;
+        let r = call.run_with_fresh(&[], &expected, lengths, |_, _, _, _| {
+            visits += 1;
+            Err(Error::IntegerOverflow)
+        });
+        assert_eq!(r.unwrap_err(), Error::IntegerOverflow);
+        assert_eq!(visits, 1);
+        assert!(
+            call.run(&[], &expected, lengths, |_, _, _| Ok(vec![ints(
+                &[3],
+                &[1, 2, 3]
+            )]))
+            .is_ok()
+        );
+        assert!(
+            call.run_with_fresh(&[], &expected, lengths, |_, _, _, v| {
+                v.push((0, 2));
+                Ok(vec![ints(&[3], &[1, 2, 3])])
+            })
+            .is_err()
+        );
+    }
+}
