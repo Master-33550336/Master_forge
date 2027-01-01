@@ -1,6 +1,7 @@
 //! Row cuts of a large discrete output, and the record that proves them.
 use super::*;
 use j3::rows::{CutError, Kind, Whole};
+use mf_types::records::{CutManifest, PolicyBinding, RowRange};
 use std::ops::Range;
 
 /// Whole rows of one discrete output as its parts were captured. Name them
@@ -9,26 +10,6 @@ use std::ops::Range;
 pub struct Cuts {
     pub output: String,
     pub ranges: Vec<Range<usize>>,
-}
-
-/// Identity of a comparison policy as its run names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PolicyBinding {
-    pub id: String,
-    pub version: u64,
-    pub hash: [u8; 32],
-}
-
-/// The stored list of cuts of one entry. It stays outside the run key and
-/// outside every receipt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CutManifest {
-    pub policy: PolicyBinding,
-    pub run: [u8; 32],
-    pub attempt: u64,
-    pub output: String,
-    /// Half-open rows, in order.
-    pub ranges: Vec<Range<u64>>,
 }
 
 /// `OriginMissing(cut manifest)`. Receipts and their fold stay as they are.
@@ -45,40 +26,40 @@ impl std::fmt::Display for OriginMissing {
 }
 impl std::error::Error for OriginMissing {}
 
-impl CutManifest {
-    /// The record that this entry must have. Take the identity from the run
-    /// and the rows of every captured part, in original order.
-    pub fn of(
-        policy: PolicyBinding,
-        run: [u8; 32],
-        attempt: u64,
-        output: impl Into<String>,
-        rows: &[u64],
-    ) -> Option<Self> {
-        let mut from = 0u64;
-        let ranges = (rows.iter().filter(|_| rows != [0]))
-            .map(|&n| {
-                let start = from;
-                from = from.checked_add(n).filter(|_| n > 0)?;
-                Some(start..from)
-            })
-            .collect::<Option<_>>()?;
-        Some(Self {
-            policy,
-            run,
-            attempt,
-            output: output.into(),
-            ranges,
+/// The list of cuts that an entry must have. Take the identity from the run
+/// and the rows of every captured part, in original order. The list stays
+/// outside the run key and outside every receipt.
+pub fn cut_manifest(
+    policy: PolicyBinding,
+    run: [u8; 32],
+    attempt: u64,
+    output: impl Into<String>,
+    rows: &[u64],
+) -> Option<CutManifest> {
+    let mut start = 0u64;
+    let ranges = (rows.iter().filter(|_| rows != [0]))
+        .map(|&n| {
+            let end = start.checked_add(n).filter(|_| n > 0)?;
+            let range = RowRange { start, end };
+            start = end;
+            Some(range)
         })
-    }
+        .collect::<Option<_>>()?;
+    Some(CutManifest {
+        policy,
+        run,
+        attempt,
+        output: output.into(),
+        ranges,
+    })
+}
 
-    /// Compare all of a stored list with the one rebuilt from the capture.
-    pub fn verify(&self, rebuilt: &Self) -> Result<(), OriginMissing> {
-        if self == rebuilt {
-            Ok(())
-        } else {
-            Err(OriginMissing)
-        }
+/// Compare all of a stored list with the one rebuilt from the capture.
+pub fn verify_cuts(stored: &CutManifest, rebuilt: &CutManifest) -> Result<(), OriginMissing> {
+    if stored == rebuilt {
+        Ok(())
+    } else {
+        Err(OriginMissing)
     }
 }
 

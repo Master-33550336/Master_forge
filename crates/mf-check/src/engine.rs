@@ -380,7 +380,7 @@ mod scope;
 pub use api::*;
 use mf_types::Diagnostic;
 pub use revision::*;
-pub use rows::{CutManifest, Cuts, OriginMissing, PolicyBinding};
+pub use rows::{Cuts, OriginMissing, cut_manifest, verify_cuts};
 pub use scope::*;
 use std::collections::BTreeMap;
 

@@ -2,6 +2,7 @@
 //! One judge revision for a whole group, chosen before the run.
 
 use mf_check::*;
+use mf_types::records::{CutManifest, RowRange, policy_id};
 
 fn frame(tag: u8, bytes: &[u8]) -> Vec<u8> {
     [&[tag][..], &(bytes.len() as u64).to_be_bytes(), bytes].concat()
@@ -603,24 +604,25 @@ fn row_cuts_are_refused_unless_they_cover_the_output() {
 
 #[test]
 fn a_swapped_list_of_cuts_holds_both_entries() {
-    let binding = |id: &str| PolicyBinding {
-        id: id.into(),
-        version: 1,
-        hash: [id.len() as u8; 32],
+    let binding = |id: &str| {
+        let outputs = vec![discrete("best", "argmax", "int64", &[ROWS])];
+        Policy::new(id, 1, outputs).unwrap().binding()
     };
-    let list =
-        |id: &str, rows: &[u64]| CutManifest::of(binding(id), [7; 32], 1, "best", rows).unwrap();
-    let (a, b) = (list("strict", &[10, 11]), list("loose", &[11, 10]));
-    assert_eq!(a.verify(&list("strict", &[10, 11])), Ok(()));
-    assert_eq!(a.verify(&b), Err(OriginMissing));
-    assert_eq!(b.verify(&a), Err(OriginMissing));
+    let list = |id: &str, rows: &[u64]| cut_manifest(binding(id), [7; 32], 1, "best", rows);
+    let (a, b) = (
+        list("strict", &[10, 11]).unwrap(),
+        list("loose", &[11, 10]).unwrap(),
+    );
+    let again = list("strict", &[10, 11]).unwrap();
+    assert_eq!(verify_cuts(&a, &again), Ok(()));
+    assert_eq!(verify_cuts(&a, &b), Err(OriginMissing));
+    assert_eq!(verify_cuts(&b, &a), Err(OriginMissing));
     assert!(
         OriginMissing
             .to_string()
             .starts_with("OriginMissing(cut manifest)")
     );
     // Every field counts alone.
-    #[allow(clippy::single_range_in_vec_init)]
     let all: [fn(&mut CutManifest); 7] = [
         |m| m.policy.id.push('x'),
         |m| m.policy.version += 1,
@@ -628,17 +630,24 @@ fn a_swapped_list_of_cuts_holds_both_entries() {
         |m| m.run[0] ^= 1,
         |m| m.attempt += 1,
         |m| m.output.push('x'),
-        |m| m.ranges = vec![0..21],
+        |m| m.ranges = vec![RowRange { start: 0, end: 21 }],
     ];
     for change in all {
         let mut other = a.clone();
         change(&mut other);
-        assert_eq!(other.verify(&a), Err(OriginMissing));
+        assert_eq!(verify_cuts(&other, &a), Err(OriginMissing));
     }
     // An output without rows has an empty list. An empty part is none.
-    assert!(list("strict", &[0]).ranges.is_empty());
+    let none = list("strict", &[0]).unwrap();
+    assert!(none.ranges.is_empty());
     for rows in [&[0, 1][..], &[1, 0], &[u64::MAX, 1]] {
-        assert!(CutManifest::of(binding("a"), [7; 32], 1, "best", rows).is_none());
+        assert!(list("a", rows).is_none());
+    }
+    // The stored record gives back every list that is made here.
+    for m in [a, b, none] {
+        let stored = m.encode(4096, 8).unwrap();
+        let read = CutManifest::decode(&stored, 4096, 8).unwrap();
+        assert_eq!(verify_cuts(&read, &m), Ok(()));
     }
 }
 
@@ -833,4 +842,23 @@ fn a_policy_has_one_definition() {
     let outputs = list(&[number, ids("t"), ids("z")]);
     let version = frame(b'i', &[0, 200]);
     assert_eq!(all[0], list(&[text("p"), version, outputs]));
+}
+
+/// The checker and the contract agree on the identity of one real policy.
+/// Its version 200 has a byte that the text in the key spells as two.
+#[test]
+fn a_policy_is_bound_by_its_raw_definition() {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let policy = Policy::new("p", 200, vec![discrete("t", "tokens", "int8", &[3])]).unwrap();
+    let (raw, bound) = (policy.definition(), policy.binding());
+    assert_eq!((bound.id.as_str(), bound.version), ("p", 200));
+    assert_eq!(bound.hash, policy_id(&raw));
+    let text: String = raw.iter().copied().map(char::from).collect();
+    assert_ne!(bound.hash, policy_id(text.as_bytes()));
+
+    // The independent vectors were made from this definition.
+    let raw = &definitions()[0];
+    let vectors = include_str!("../../../schemas/contracts/vectors/policy-id.jsonl");
+    let row = vectors.lines().find(|l| l.contains(&hex(raw))).unwrap();
+    assert!(row.contains(&format!("\"policy_id\":\"{}\"", hex(&policy_id(raw)))));
 }

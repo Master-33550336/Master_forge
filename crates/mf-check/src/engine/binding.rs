@@ -1,4 +1,5 @@
 use super::*;
+use mf_types::records::{PolicyBinding, policy_id};
 
 fn text(s: &str) -> V {
     V::Text(s.into())
@@ -93,9 +94,18 @@ impl Policy {
     /// The bytes that stand for this policy in the key of every receipt,
     /// whatever judge decides. Take them from here and encode the policy
     /// nowhere else.
-    /// JOIN: opening identity hash. A policy binding hashes these bytes.
     pub fn definition(&self) -> Vec<u8> {
         definition(self).encode()
+    }
+
+    /// How a run, a prediction or a list of cuts names this policy. The hash
+    /// is over the definition itself, never over its text in the key.
+    pub fn binding(&self) -> PolicyBinding {
+        PolicyBinding {
+            id: self.id.clone(),
+            version: self.version,
+            hash: policy_id(&self.definition()),
+        }
     }
 }
 
