@@ -3,7 +3,7 @@
 use mf_air::{Error, se3, side::*};
 use mf_platform::store::record::{Manifest, profile};
 use mf_types::{ObjectType, ProjectId};
-use std::{fs, path::PathBuf, process::Command};
+use std::{collections::BTreeMap, fs, io, path::PathBuf, process::Command};
 
 #[derive(Debug, PartialEq)]
 struct Name;
@@ -11,7 +11,36 @@ impl Attachment for Name {
     const KIND: Kind = Kind::Names;
     const SCHEMA: [u8; 32] = [1; 32];
 }
+struct Checked {
+    record: String,
+    root: se3::Digest,
+    summaries: BTreeMap<se3::Digest, se3::RegionSummary>,
+}
+
+// Independently encoded chain exchanges, in first-parent then child order.
+fn read_chain(line: String, fanout: usize) -> Checked {
+    let [name, record, hex] = &*line.split_ascii_whitespace().collect::<Vec<_>>() else {
+        panic!("supply the two stored chain controls");
+    };
+    assert_eq!(*name, format!("chain-300-{fanout}"));
+    assert!(hex.len().is_multiple_of(2));
+    let data = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let pin = se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap();
+    let program = se3::read_program(&data, &[pin]).unwrap();
+    let summaries = se3::read_regions(&data, &[pin], &se3::Approvals::default()).unwrap();
+    Checked {
+        record: record.to_string(),
+        root: *program.root(),
+        summaries,
+    }
+}
+
 struct Fixture {
+    first: Checked,
+    child: Checked,
     binary: PathBuf,
     dir: PathBuf,
 }
@@ -40,6 +69,27 @@ impl Fixture {
         fs::remove_file(path).unwrap();
         let m = Manifest::parse(&bytes).unwrap();
         assert_eq!(bytes, m.encode().unwrap());
+        let expected = match action {
+            "first" => &self.first,
+            "child" => &self.child,
+            _ => unreachable!(),
+        };
+        assert_eq!(m.record.to_hex(), expected.record);
+        assert_eq!(m.root.as_bytes(), &expected.root);
+        let path = self.dir.join("summaries");
+        let data = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let mut regions = expected.summaries.clone();
+        assert!(data.len().is_multiple_of(34));
+        for entry in data.chunks_exact(34) {
+            let key: se3::Digest = entry[..32].try_into().unwrap();
+            let flags = regions.remove(&key).unwrap();
+            assert_eq!(
+                entry[32..],
+                [flags.can_stop as u8, flags.nondeterministic as u8]
+            );
+        }
+        assert!(regions.is_empty());
         m
     }
 }
@@ -101,9 +151,18 @@ fn main() {
             .expect("supply the platform test binary"),
     )
     .unwrap();
+    let mut lines = io::stdin().lines();
+    let first = read_chain(lines.next().unwrap().unwrap(), 7);
+    let child = read_chain(lines.next().unwrap().unwrap(), 8);
+    assert!(lines.next().is_none());
     let dir = std::env::temp_dir().join(format!("mf-side-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let fixture = Fixture { binary, dir };
+    let fixture = Fixture {
+        binary,
+        dir,
+        first,
+        child,
+    };
     fixture.invoke("write");
     let parent = fixture.load("first");
     let child = fixture.load("child");

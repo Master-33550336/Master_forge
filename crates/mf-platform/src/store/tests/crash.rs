@@ -1514,8 +1514,15 @@ fn side_table_fixture() {
     assert_eq!(root.region, rebuilt.region);
     assert_eq!(*root.uses, *rebuilt.uses);
     assert_eq!(rev.regions.len(), 3);
+    let mut summaries = fs::File::create_new(dir.join("summaries")).unwrap();
     for r in rev.regions.values() {
         assert!(r.uses.validate(&r.region));
+        std::io::Write::write_all(&mut summaries, r.root.as_bytes()).unwrap();
+        std::io::Write::write_all(
+            &mut summaries,
+            &[r.summary.can_stop as u8, r.summary.nondeterministic as u8],
+        )
+        .unwrap();
     }
     // Export the exact checked manifest to the caller, without user paths.
     let mut out = fs::File::create_new(dir.join("checked")).unwrap();
