@@ -398,30 +398,62 @@ impl Row<'_> {
                     |i, path| args.get(i)?.axis(path).ok().cloned(),
                 )?;
             }
-            let types = variables(&body.boundary, args, results);
+            let types = variables(&body.boundary, rule, args, results)?;
             self.body_stops(body, &types, &checks.elements, &mut stops);
         }
         Ok((checks, stops))
     }
 }
 
-fn variables(b: &Boundary, args: &[Type], results: &[Type]) -> Vec<Element> {
+// §6.5. The body sees the arguments of emit, in order. Use the same
+// mapping for domain coverage and for a particular call's stop conditions.
+fn body_inputs(
+    rule: &[u8],
+    n: usize,
+    operand: impl Fn(usize) -> Vec<Element>,
+) -> Result<Vec<Vec<Element>>> {
+    if tag(rule) != 3 {
+        return Ok((0..n).map(operand).collect());
+    }
+    let emit = items(field(arg(rule, 0), 1))
+        .last()
+        .ok_or_else(|| error("DefinitionInvalid", "rule"))?;
+    Ok(items(arg(emit, 1))
+        .map(|a| {
+            let source = arg(a, 0);
+            if tag(a) == 1 {
+                return vec![Element::Concrete(decode::dtype(source))];
+            }
+            let i = unsigned(source) as usize;
+            if i < n {
+                operand(i)
+            } else {
+                // An open instruction appends the two Key words as a u32 tensor.
+                vec![Element::Concrete(DType::U32)]
+            }
+        })
+        .collect())
+}
+
+fn variables(b: &Boundary, rule: &[u8], args: &[Type], results: &[Type]) -> Result<Vec<Element>> {
+    let elements = |ty: &Type| ports::precisions(ty).map(|p| p.element).collect::<Vec<_>>();
+    let inputs = body_inputs(rule, args.len(), |i| elements(&args[i]))?;
     let mut vars = vec![];
     for (formal, actual) in b
         .parameters
         .iter()
-        .zip(args)
-        .chain(b.yields.iter().zip(results))
+        .zip(inputs)
+        .chain(b.yields.iter().zip(results.iter().map(elements)))
     {
-        for (f, a) in ports::precisions(formal).zip(ports::precisions(actual)) {
+        for (f, a) in ports::precisions(formal).zip(actual) {
             if let Element::Variable(i) = f.element
                 && i == vars.len() as u64
             {
-                vars.push(a.element)
+                vars.push(a)
             }
         }
     }
-    vars
+    Ok(vars)
 }
 
 // A body may be strict for just some of the element choices. Keep that
@@ -483,3 +515,6 @@ impl Stops {
         self.inherit(other, &[])
     }
 }
+
+#[cfg(test)]
+mod emit_tests;
