@@ -1,0 +1,251 @@
+use super::*;
+#[test]
+fn undefined_arm_cannot_supply_a_product_identity() {
+    let x = choose(
+        Expr::Less(boxed(Slot(0)), n(1)),
+        Expr::Mul(n(1 << 62), n(4)),
+        Int(1),
+    );
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    let count = |v: Expr| table::arity(&choose(eq(v.clone(), v), Int(1), Int(2)), &values);
+    assert_eq!(count(x.clone()), Err(error("PortMismatch", "open count")));
+    let y = Expr::Mul(n(0), boxed(x));
+    assert_eq!(count(y), Err(error("PortMismatch", "open count")));
+}
+
+#[test]
+fn checked_count_agreement_places() {
+    use claims::{field_changed as change, registration::view};
+    let base = view(2, 1);
+    let t = arg(field(&base, 6), 0);
+    let failure = |rounds| {
+        let count = registry::test_expression(&format!("int({rounds})"));
+        let emit = boundary::sum(
+            4,
+            &[
+                &boundary::option(Some(&count)),
+                arg(field(field(t, 1), 1), 1),
+            ],
+        );
+        let inst = change(field(t, 1), 1, &emit);
+        let m = change(&base, 6, &boundary::sum(3, &[&change(t, 1, &inst)]));
+        let mut reader = ProofReader::default();
+        let e = claims::checked_definition(&m, Some(2), &mut reader).unwrap_err();
+        assert_eq!((e.name, e.reason), ("PortMismatch", "count"));
+        e
+    };
+    assert_ne!(failure(2), failure(1));
+}
+#[test]
+fn checked_view_products_distinguish_rounds() {
+    use claims::field_changed as change;
+    let base = meaning("core.tensor/reshape@1").unwrap().bytes();
+    let sig = field(base, 4);
+    let one = arg(field(field(sig, 2), 0), 0);
+    let count = registry::test_expression("int(2)");
+    let repeat = boundary::sum(2, &[one, &count]);
+    let base = change(base, 4, &change(sig, 2, &tuple(&[&repeat])));
+    let failure = |n| {
+        let emit = registry::test_instruction(
+            "emit",
+            &format!(
+                "some(int(2)) [view(0, list(list(digit), [list(digit, [digit(int(0), int(1)), digit(choose(equal(local(0), int({n})), int(4611686018427387904), int(1)), int(1)), digit(int(4), int(1))])]))]"
+            ),
+        );
+        let gives = boundary::sum(2, &[&boundary::unit(3)]);
+        let t = tuple(&[&1u64.to_le_bytes(), &tuple(&[&gives, &emit])]);
+        let m = change(&base, 6, &boundary::sum(3, &[&t]));
+        let sig = decode::signature(field(&m, 4));
+        rules::check(&m, &sig).unwrap();
+        let row = operation::Row {
+            m: &m,
+            sig: &sig,
+            settings: &[],
+            body: None,
+            children: vec![],
+        };
+        row.counts(1, 2).unwrap();
+        let ty = tensor(&[Dim::Literal(0)]);
+        let inputs = [ty.clone()];
+        let outputs = [ty.clone(), ty];
+        let mut checks = sig.bind(&inputs, &outputs, &[], &Scope::default()).unwrap();
+        let err = table::expand(&row, &inputs, &outputs, &mut checks).unwrap_err();
+        assert_eq!((err.name, err.reason), ("ProductTooLarge", "i64"));
+        err
+    };
+    assert_ne!(failure(0), failure(1));
+}
+
+fn undefined() -> Expr {
+    choose(
+        Expr::Less(boxed(Slot(0)), n(1)),
+        Expr::Mod(n(1), n(0)),
+        Int(1),
+    )
+}
+#[test]
+fn no_value_survives_every_closed_projection() {
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    let list = || boxed(int_list(vec![Int(0), undefined()]));
+    let unknown = || boxed(eq(undefined(), Int(1)));
+    let mut failures = vec![];
+    for e in [
+        Expr::Mul(boxed(undefined()), n(0)),
+        Expr::Product(list()),
+        Expr::At(list(), n(0)),
+        Expr::Count(list()),
+        Expr::Find(list(), n(0)),
+        eq(*list(), int_list(vec![])),
+        eq(*list(), int_list(vec![Int(1), Int(1)])),
+        Expr::Or(unknown(), boxed(yes())),
+        Expr::And(unknown(), boxed(eq(Int(0), Int(1)))),
+        Expr::Each(list(), n(1)),
+        Expr::Keep(list(), boxed(eq(Int(0), Int(1)))),
+        Expr::Stride(list(), n(1)),
+    ] {
+        let v = choose(eq(e.clone(), e.clone()), Int(1), Int(2));
+        if table::arity(&v, &values) != Err(error("PortMismatch", "open count")) {
+            failures.push(e);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+fn check_product(err: Error) {
+    assert_eq!((err.name, err.reason), ("ProductTooLarge", "i64"));
+    assert!(!err.place.is_empty());
+}
+#[test]
+fn group_product_is_checked_even_for_an_empty_view() {
+    check_product(
+        table::test_view(vec![vec![(0, 0), (1 << 62, 0), (4, 0)]], &[Dim::Literal(0)]).unwrap_err(),
+    );
+}
+#[test]
+fn shape_product_is_checked_after_the_groups() {
+    check_product(
+        table::test_view(
+            vec![vec![(0, 0)], vec![(1 << 62, 0)], vec![(4, 0)]],
+            &[Dim::Literal(0)],
+        )
+        .unwrap_err(),
+    );
+}
+#[test]
+fn empty_source_product_is_checked_before_emptiness() {
+    check_product(
+        table::test_view(
+            vec![vec![(0, 0)]],
+            &[Dim::Literal(0), Dim::Literal(1 << 62), Dim::Literal(4)],
+        )
+        .unwrap_err(),
+    );
+}
+
+// Check the actual locations independently of error names and offsets.
+#[test]
+fn every_rule_and_table_refusal_has_its_own_place() {
+    use Expr::*;
+    let mut sites = vec![];
+    let sig = empty();
+    let bits = |x, i, k| Bits(n(x), n(i), n(k));
+    for e in [
+        Range(n(-1)),
+        Range(n(257)),
+        int_list(vec![Int(0); 257]),
+        At(boxed(int_list(vec![])), n(0)),
+        Stride(boxed(int_list(vec![])), n(0)),
+        Find(boxed(int_list(vec![])), n(0)),
+        Add(n(i64::MAX), n(1)),
+        Sub(n(i64::MIN), n(1)),
+        Mod(n(1), n(0)),
+        Power(n(1), n(-1)),
+        Power(n(2), n(63)),
+        bits(-1, 0, 0),
+        bits(0, -1, 0),
+        bits(0, 0, -1),
+        bits(0, 64, 0),
+        bits(0, 63, 2),
+        Digit(n(-1), n(0)),
+        Digit(n(0), n(-1)),
+    ] {
+        let mut p = plan(&sig);
+        p.instructions.push(Instruction::Let(e));
+        sites.push(prove(&p).unwrap_err());
+    }
+    for wide in [false, true] {
+        let mut meter = Meter { used: 0, cap: 30 };
+        let bounds = Bounds::new();
+        let mut r = Run::new(&mut meter, &bounds, true);
+        let x = r.int(MAX + 1);
+        let slot = if wide {
+            r.wide.insert(0);
+            r.list(vec![x], NONE)
+        } else {
+            x
+        };
+        r.settings.push(slot);
+        let mut p = plan(&sig);
+        p.instructions.push(Instruction::Let(Slot(0)));
+        let Err(Stop::Check(_, e)) = r.rule(&p) else {
+            panic!()
+        };
+        sites.push(e);
+    }
+    let mut p = plan(&sig);
+    p.instructions
+        .push(Instruction::Gives(int_list(vec![Int(-1)])));
+    sites.push(prove(&p).unwrap_err());
+    p.instructions.clear();
+    p.reduction = Some(Int(-1));
+    sites.push(prove(&p).unwrap_err());
+    let zero = Int(0);
+    let mut p = plan(&sig);
+    p.repeat = Some(&zero);
+    sites.push(prove(&p).unwrap_err());
+    p.repeat = None;
+    p.emit = Some(Int(0));
+    sites.push(prove(&p).unwrap_err());
+    p.emit = Some(Int(2));
+    sites.push(prove(&p).unwrap_err());
+    p.emit = Some(Int(1));
+    p.body = Some(2);
+    sites.push(prove(&p).unwrap_err());
+    p.emit = None;
+    sites.push(prove(&p).unwrap_err());
+    let mut sig = empty();
+    sig.operands.push(operand(&[Dim::Literal(1)]));
+    let mut p = plan(&sig);
+    p.instructions.push(view(vec![(Int(2), Int(1))]));
+    sites.push(prove(&p).unwrap_err());
+    for i in 0..2 {
+        let bad = Argument::Scalar(DType::I32, Mod(n(1), n(0)));
+        let mut args = vec![Argument::Scalar(DType::I32, Int(0))];
+        args.insert(i, bad);
+        p.instructions = vec![Instruction::Emit(args)];
+        sites.push(prove(&p).unwrap_err());
+    }
+    let source = &[Dim::Literal(1)];
+    for gs in [
+        vec![vec![(1 << 62, 0), (4, 0)]],
+        vec![vec![(1 << 62, 0)], vec![(4, 0)]],
+        vec![vec![(2, 1)]],
+    ] {
+        sites.push(table::test_view(gs, source).unwrap_err());
+    }
+    sites.push(
+        table::test_view(
+            vec![vec![(1, 0)]],
+            &[Dim::Literal(1 << 62), Dim::Literal(4)],
+        )
+        .unwrap_err(),
+    );
+    let mut seen = vec![];
+    for e in sites {
+        assert!(
+            !e.place.is_empty() && !seen.contains(&e.place),
+            "{e:?} after {seen:?}"
+        );
+        seen.push(e.place);
+    }
+}
