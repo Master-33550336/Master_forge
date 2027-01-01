@@ -1190,3 +1190,198 @@ fn each_precision_check_covers_the_whole_row_before_shape_checks() {
         "Unsupported"
     );
 }
+
+fn fresh_range(n: i64) -> Range {
+    Range {
+        low: Literal(0),
+        high: Some(Literal(n)),
+    }
+}
+fn fresh_child(outputs: Vec<Dim>) -> Boundary {
+    Boundary {
+        scope: Scope {
+            lengths: vec![Declaration::Fresh(fresh_range(4))],
+            constraints: vec![],
+        },
+        yields: outputs.into_iter().map(|d| array(&[d])).collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn signed_equations_do_not_constrain_intermediate_values_to_sizes() {
+    let mut s = open(2);
+    s.lengths.fill(Declaration::Open(Some(fresh_range(12))));
+    for sign in [-1, -2] {
+        let scaled = |k| Scale(sign, Box::new(Length(k)));
+        s.constraints = vec![Constraint::Equal(scaled(0), scaled(1))];
+        for k in 0..=12 {
+            let d = s.compose(&Length(0), &Literal(k), 100000).unwrap();
+            assert!(matches!(
+                d.outcome,
+                Outcome::RuntimeSpecialised | Outcome::Unknown(_)
+            ));
+            assert!(d.guard.is_some());
+            for x in 0..=12 {
+                assert_eq!(d.run(&[x, x]).is_ok(), x == k);
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_fresh_calls_allow_either_literal_position() {
+    let b = fresh_child(vec![Length(0); 2]);
+    for pair in [
+        [Length(0), Length(0)],
+        [Literal(3), Literal(3)],
+        [Length(0), Literal(3)],
+        [Literal(3), Length(0)],
+        [Length(0), Length(1)],
+    ] {
+        let outputs = pair.map(|d| array(&[d]));
+        Control::Call
+            .check(&[], &outputs, std::slice::from_ref(&b), None)
+            .unwrap();
+    }
+    assert_eq!(
+        b.bind(&[], &[array(&[Literal(2)]), array(&[Literal(3)])])
+            .unwrap_err()
+            .reason,
+        "shape"
+    );
+}
+
+#[test]
+fn local_fresh_expressions_never_capture_the_caller() {
+    let b = fresh_child(vec![Add(Box::new(Length(0)), Box::new(Literal(1)))]);
+    let results = [array(&[Literal(3)])];
+    let branches = [b.clone(), b.clone()];
+    assert_eq!(
+        Control::Cond
+            .check(&[tensor(DType::Bool, &[])], &results, &branches, None)
+            .unwrap_err()
+            .reason,
+        "multiple length sources"
+    );
+    let call = Control::Call.check(&[], &results, &[b], None).unwrap();
+    assert!(call.children[0].run(&[2]).is_err());
+}
+
+fn producing_signature() -> Signature {
+    let mut s = signature();
+    s.lengths.push(vec![Source::Fresh(Fresh::Builtin {
+        computation: "prefix".into(),
+        inputs: vec![],
+        range: fresh_range(3),
+        guard: Guard::WithinRange,
+        fault: Fault::ShapeMismatch,
+        site: 0,
+    })]);
+    s.results.push(ResultRule::One(port(array(&[Length(0)]))));
+    s
+}
+
+#[test]
+fn a_result_source_must_predate_the_row() {
+    let caller = fresh_child(vec![]).scope;
+    let mut s = producing_signature();
+    s.lengths.push(vec![Source::Result {
+        port: 1,
+        path: vec![0],
+    }]);
+    s.results.push(ResultRule::One(port(array(&[Length(1)]))));
+    let ys = [array(&[Length(0)]), array(&[Length(0)])];
+    let mut rows = caller.rows().unwrap();
+    let err = s
+        .bind(&[], &ys, &[], &caller)
+        .and_then(|c| rows.admit(&[], &ys, &[], &c))
+        .unwrap_err();
+    assert_eq!(err.reason, "unbound length");
+    assert_eq!(rows.finish().unwrap_err().reason, "unbound length");
+}
+
+#[test]
+fn builtin_and_body_exports_must_meet_the_receiving_range() {
+    let mut caller = fresh_child(vec![]).scope;
+    caller.lengths[0] = Declaration::Fresh(fresh_range(1));
+    let mut sig = producing_signature();
+    let ys = [array(&[Length(0)])];
+    let mut body = caller.rows().unwrap();
+    let c = sig.bind(&[], &ys, &[], &caller).unwrap();
+    body.admit(&[], &ys, &[], &c).unwrap();
+    body.finish().unwrap();
+    assert_eq!(c.run(&[2]), Err(Stop::Fault(Fault::ShapeMismatch)));
+    sig.lengths[0] = vec![Source::Fresh(Fresh::Row {
+        row: 0,
+        result: 0,
+        path: vec![0],
+    })];
+    let export = sig.bind_body(&[], &ys, &[], &caller, &body).unwrap();
+    assert_eq!(export.run(&[2]), Err(Stop::Fault(Fault::ShapeMismatch)));
+}
+
+#[test]
+fn true_predicates_and_full_cut_shapes_keep_their_product_limits() {
+    let mut s = open(1);
+    let d = Scale(2, Box::new(Length(0)));
+    s.constraints.push(Constraint::Equal(d.clone(), d));
+    let args = [array(&[Length(0)])];
+    let child = Boundary {
+        parameters: args.to_vec(),
+        scope: s,
+        ..Default::default()
+    };
+    let checks = child.bind(&args, &[]).unwrap();
+    assert!(!checks.can_stop());
+    assert_eq!(checks.run(&[i64::MAX]), Err(Stop::Limit));
+    let xs = [array(&[Scale(0, Box::new(Length(0))), Literal(2)])];
+    let body = Boundary {
+        parameters: vec![array(&[Literal(2)])],
+        yields: vec![array(&[Literal(2)])],
+        ..Default::default()
+    };
+    let checks = Control::Map { sliced: 1, axis: 0 }
+        .check(&xs, &xs, &[body], None)
+        .unwrap();
+    assert!(!checks.can_stop());
+    assert_eq!(checks.run(&[i64::MAX]), Err(Stop::Limit));
+}
+
+#[test]
+fn port_errors_precede_constants_and_missing_sources() {
+    let child = Boundary {
+        parameters: vec![array(&[]); 2],
+        yields: vec![array(&[])],
+        ..Default::default()
+    };
+    let x = array(&[Literal(2)]);
+    for op in [
+        Control::Map { sliced: 1, axis: 0 },
+        Control::Scan {
+            carries: 0,
+            sequences: 1,
+            axis: 0,
+            reverse: false,
+        },
+    ] {
+        let err = op
+            .check(
+                &[x.clone(), Type::Key("rng".into(), 1)],
+                std::slice::from_ref(&x),
+                std::slice::from_ref(&child),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, "ShapeMismatch");
+    }
+    let child = Boundary {
+        scope: open(1),
+        parameters: vec![array(&[Literal(3)])],
+        ..Default::default()
+    };
+    assert_eq!(
+        child.bind(&[array(&[Literal(4)])], &[]).unwrap_err().reason,
+        "shape"
+    );
+}

@@ -474,3 +474,42 @@ fn prefix_runs_for_unused_results_at_the_first_failing_visit() {
     .unwrap();
     assert_eq!(&*ys[0].data, &[Number::Int(8), Number::Int(5)]);
 }
+
+#[test]
+fn direct_tensor_operations_recheck_zero_shapes() {
+    let shape = [0, 65536, 65536, 65536, 65536];
+    let a = ints(&shape, &[]);
+    let b = Tensor::floats(shape.to_vec(), []);
+    for result in [
+        arithmetic("neg", Element::I32, std::slice::from_ref(&a)),
+        roll(&a, 1, 0),
+        reduce_max(&b, &[1]),
+    ] {
+        assert_eq!(result.unwrap_err(), Error::Budget);
+    }
+}
+#[test]
+fn zero_visits_do_not_remove_the_cut_axis_from_product_checks() {
+    let mut seq = ty(&[0, 2]);
+    if let Port::Tensor(_, axes) = &mut seq {
+        axes[0].dim = Dim::Scale(0, Box::new(Dim::Length(0)));
+    }
+    let ports = [seq];
+    let op = TypedControl {
+        op: Control::Map { sliced: 1, axis: 0 },
+        inputs: &ports,
+        outputs: &ports,
+        children: &[child(vec![ty(&[2])], vec![ty(&[2])])],
+    };
+    let a = ints(&[0, 2], &[]);
+    assert_eq!(
+        op.run(
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&a.ty),
+            &[i64::MAX],
+            |_, _, _| panic!("empty")
+        )
+        .unwrap_err(),
+        Error::Budget
+    );
+}

@@ -165,3 +165,38 @@ fn evidence_cannot_be_copied_as_an_approval() {
     ));
     assert!(old.edit(rev(2), vec![Edit::Keep(a)], vec![]).is_err());
 }
+
+#[test]
+fn a_reopened_revision_has_the_same_deletion_answer() {
+    let access = Access(Cell::new(true));
+    let a = Address::Region(rev(1).root);
+    let parent = Snapshot::open(
+        &access,
+        rev(1),
+        vec![Entry::new(a.clone(), obj(7), Name("old".into()))],
+    )
+    .unwrap();
+    let child = parent
+        .edit(rev(2), vec![Edit::Detach("removed".into())], vec![])
+        .unwrap();
+    let reopened = Snapshot::open(&access, rev(2), vec![]).unwrap();
+    for snap in [&child, &reopened] {
+        assert_eq!(
+            snap.side::<Name>(&rev(2), &a, Kind::Names),
+            Answer::Detached("removed")
+        );
+        assert_eq!(
+            snap.side::<Name>(
+                &rev(2),
+                &Address::Region(SemDigest::from_bytes([9; 32])),
+                Kind::Names
+            ),
+            Answer::Absent
+        );
+    }
+    assert!(
+        parent
+            .edit(rev(2), vec![Edit::Detach("different".into())], vec![])
+            .is_err()
+    );
+}
