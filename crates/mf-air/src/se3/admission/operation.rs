@@ -1,6 +1,7 @@
 //! Apply the type rule at a use, including checks outside the generic signature.
 use super::*;
 use region::Summary;
+use std::borrow::Cow;
 pub(super) struct Row<'a> {
     pub m: &'a [u8],
     pub sig: &'a Signature,
@@ -230,9 +231,20 @@ impl Row<'_> {
     ) -> Result<(Checks, Stops)> {
         let name = text(field(self.m, 2));
         let rule = field(self.m, 6);
+        let operands = choices.fixed(args, |i| match self.sig.operands.get(i)? {
+            OperandRule::One(port) => Some(&port.ty),
+            OperandRule::Group(_) => None,
+        });
+        let outputs = choices.fixed(results, |i| match self.sig.results.as_slice() {
+            [ResultRule::Repeat(port, _)] => Some(&port.ty),
+            rules => match rules.get(i)? {
+                ResultRule::One(port) => Some(&port.ty),
+                _ => None,
+            },
+        });
         let mut checks = self.sig.resolve(
-            args,
-            results,
+            &operands,
+            &outputs,
             self.settings,
             &caller.scope,
             &caller.entry,
@@ -357,6 +369,32 @@ pub(super) struct Choices {
     empty: bool,
 }
 impl Choices {
+    // A fixed signature port constrains an open slot to a singleton. Pass
+    // the element to the matcher only at that port, leaving the region open.
+    fn fixed<'a, 'b>(
+        &mut self,
+        actual: &'a [Type],
+        formal: impl Fn(usize) -> Option<&'b Type>,
+    ) -> Cow<'a, [Type]> {
+        let mut bound = Cow::Borrowed(actual);
+        for (i, ty) in actual.iter().enumerate() {
+            let Type::Tensor(p, _) = ty else { continue };
+            if !matches!(p.element, Element::Variable(_)) {
+                continue;
+            }
+            let Some(Type::Tensor(f, _) | Type::Shaped(f)) = formal(i) else {
+                continue;
+            };
+            if let Element::Concrete(t) = f.element {
+                self.restrict(p.element, &[t]);
+                if let Type::Tensor(q, _) = &mut bound.to_mut()[i] {
+                    q.element = f.element;
+                }
+            }
+        }
+        bound
+    }
+
     fn restrict(&mut self, actual: Element, domain: &[DType]) {
         match actual {
             Element::Concrete(t) => self.empty |= !domain.contains(&t),

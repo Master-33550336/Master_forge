@@ -2165,12 +2165,7 @@ fn element_choices_can_make_an_earlier_add_non_stopping() {
 
 #[test]
 fn element_choices_include_unused_rows_and_recheck_after_pruning() {
-    use mf_air::v3_types::*;
-    let mut x = scalar(DType::F32);
-    let Type::Tensor(p, _) = &mut x.ty else {
-        unreachable!()
-    };
-    p.element = Element::Variable(0);
+    let x = variable_port(0);
     let mut r = identity(x.clone());
     for op in ["core.scalar/mod@1", "core.scalar/sqrt@1"] {
         r.rows.push(se3::Node {
@@ -2185,4 +2180,30 @@ fn element_choices_include_unused_rows_and_recheck_after_pruning() {
     refuse(&program, "Unsupported", "element type");
     program.regions[0].rows[0].operation = "core.scalar/add@1".into();
     refuse(&program, "DefinitionInvalid", "binders");
+}
+
+fn variable_port(i: u64) -> mf_air::v3_types::Port {
+    use mf_air::v3_types::*;
+    let mut x = scalar(DType::F32);
+    let Type::Tensor(p, _) = &mut x.ty else {
+        unreachable!()
+    };
+    p.element = Element::Variable(i);
+    x
+}
+
+#[test]
+fn element_choices_concrete_signature_ports_narrow_operands_and_results() {
+    let op = "core.scalar/wrapping_add@1";
+    let bytes = element_rows(&[(op, false)]);
+    let error = se3::read_program(&bytes, &[pin()]).unwrap_err();
+    assert_eq!((error.name, error.reason), ("Unsupported", "open program"));
+    se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap();
+    for rows in [
+        [(op, false), ("core.scalar/sqrt@1", false)],
+        [("core.scalar/sqrt@1", false), (op, false)],
+    ] {
+        let error = se3::read_program(&element_rows(&rows), &[pin()]).unwrap_err();
+        assert_eq!((error.name, error.reason), ("Unsupported", "element type"));
+    }
 }
