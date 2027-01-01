@@ -24,6 +24,15 @@ fn has_number(dtype: DType, low: Option<i64>, high: Option<i64>) -> bool {
         let Span(a, b) = limits(dtype);
         return a.max(low.unwrap_or(i64::MIN).into()) <= high.map_or(b, |n| b.min(n.into()));
     }
+    if matches!(dtype, DType::F8E4M3 | DType::F8E5M2) {
+        // Use the setting reader's own rule for these description-only formats.
+        return (0..=255).any(|byte| {
+            settings::matches(
+                &SettingType::Number(dtype, low, high),
+                &Setting::Number(dtype, vec![byte]),
+            )
+        });
+    }
     let (Some(lo), Some(hi)) = (low, high) else {
         // With one bound there is always an infinity on the allowed side.
         return true;
