@@ -55,7 +55,15 @@ impl Run<'_> {
                 key += 1;
             }
             let value = match *s {
-                SettingType::Length(_) => self.coordinate(key, AXIS, 2)?,
+                // Section 5.4: a setting can precede its source in binding order.
+                SettingType::Length(k) => match self.length_settings.get(&k) {
+                    Some(v) => v.clone(),
+                    None => {
+                        let v = self.coordinate(key, AXIS, 2)?;
+                        self.length_settings.insert(k, v.clone());
+                        v
+                    }
+                },
                 SettingType::Number(d, lo, hi) if !d.floating() => {
                     let Span(mut a, mut b) = limits(d);
                     if let Some(n) = lo {
@@ -241,8 +249,8 @@ impl Run<'_> {
         for (i, sources) in sig.lengths.iter().enumerate() {
             self.charge()?;
             let source = &sources[0];
-            let v = if let Source::Setting(k) = source {
-                self.settings[*k as usize].clone()
+            let v = if let Some(v) = self.length_settings.get(&(i as u64)) {
+                v.clone()
             } else {
                 self.coordinate(LENGTHS + i as u64, AXIS, 2)?
             };
