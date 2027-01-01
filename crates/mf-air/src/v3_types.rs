@@ -338,6 +338,7 @@ mod sources;
 pub use sources::RowSources;
 mod composition;
 mod dimensions;
+pub(crate) use binding::Occurrences;
 pub use binding::{Checks, VisitLengths};
 pub use composition::{Decision, Outcome, Unknown};
 
