@@ -11,11 +11,14 @@ fn signed(b: &[u8]) -> i64 {
 pub(super) fn text(b: &[u8]) -> &str {
     std::str::from_utf8(b).unwrap()
 }
-pub(super) fn dtype(b: &[u8]) -> DType {
+pub(super) const DTYPES: &[DType] = &{
     use DType::*;
     [
         F64, F32, BF16, F16, I64, I32, I16, I8, U64, U32, U16, U8, Bool, F8E4M3, F8E5M2,
-    ][tag(b) as usize]
+    ]
+};
+pub(super) fn dtype(b: &[u8]) -> DType {
+    DTYPES[tag(b) as usize]
 }
 fn precision(b: &[u8]) -> Precision {
     let e = field(b, 0);
