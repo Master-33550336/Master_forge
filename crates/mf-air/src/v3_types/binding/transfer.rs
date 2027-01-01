@@ -90,7 +90,11 @@ impl Checks {
             return Ok(());
         }
         let child = self.children.get_mut(i).ok_or(COUNT)?;
-        let slots = child.local.iter().map(|&k| (k, k)).collect();
+        let slots: BTreeMap<_, _> = child
+            .local
+            .iter()
+            .map(|&k| (k, child.aliases.get(&k).copied().unwrap_or(k)))
+            .collect();
         let mapped = sources
             .rules
             .iter()
@@ -99,7 +103,7 @@ impl Checks {
                     if k >= LOCAL {
                         Ok(Dim::Length(2 * LOCAL + k))
                     } else {
-                        child.substitute(k)
+                        child.substitute(slots.get(&k).copied().unwrap_or(k))
                     }
                 })
             })
@@ -107,6 +111,8 @@ impl Checks {
         // A full summary already includes the child's receiving guards.
         child.inherited = mapped;
         if self.call {
+            // The admitted ledger already includes the child declarations.
+            self.precedes.clear();
             transfer_edges(&sources.edges, &slots, &mut self.precedes);
         }
         Ok(())

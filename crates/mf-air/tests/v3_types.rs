@@ -2736,6 +2736,18 @@ fn a_checked_call_keeps_one_producer_for_two_receiving_names() {
         Err(Stop::Fault(Fault::ShapeMismatch))
     );
     assert_eq!(c.run_with_fresh(&[], &[(0, 2), (1, 2)]), Ok(()));
+    assert_eq!(c.run_with_fresh(&[], &[(0, 2)]), Ok(()));
+    assert_eq!(c.run_with_fresh(&[], &[(1, 2)]), Ok(()));
+    assert_eq!(
+        c.run_with_fresh(&[], &[(1, 3)]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+    let same = [ys[0].clone(), ys[0].clone()];
+    let shared = Control::Call
+        .check_row_with_sources(&[], &same, &[&child], None, &scope)
+        .unwrap();
+    assert_eq!(shared.fresh, [(0, 0)]);
+    assert_eq!(shared.run_with_fresh(&[], &[(0, 2)]), Ok(()));
     let mut body = b.rows().unwrap();
     body.admit(&[], &ys, &[], &c).unwrap();
     assert_eq!(

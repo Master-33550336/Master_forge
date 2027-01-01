@@ -130,7 +130,7 @@ impl Control {
         literal: Option<i128>,
         caller: Option<&Scope>,
     ) -> Result<Checks> {
-        let checks = self.check_ports(args, results, children, literal, caller)?;
+        let checks = self.check_ports(args, results, children, literal, caller, None)?;
         checks.check_index()?;
         checks.constants.check()?;
         checks.constants.tokens()?;
@@ -146,7 +146,7 @@ impl Control {
         literal: Option<i128>,
         caller: &Scope,
     ) -> Result<Checks> {
-        self.check_ports(args, results, children, literal, Some(caller))
+        self.check_ports(args, results, children, literal, Some(caller), None)
     }
     /// Use a checked region, including guards on private and unused rows.
     /// A boundary alone describes the ports but not their computations.
@@ -179,7 +179,14 @@ impl Control {
             .iter()
             .map(|(b, _)| (*b).clone())
             .collect::<Vec<_>>();
-        let mut out = self.check_row(args, results, &boundaries, literal, caller)?;
+        let mut out = self.check_ports(
+            args,
+            results,
+            &boundaries,
+            literal,
+            Some(caller),
+            children.first().map(|c| c.1),
+        )?;
         for (i, (_, sources)) in children.iter().enumerate() {
             out.child_sources(i, sources)?;
         }
@@ -192,6 +199,7 @@ impl Control {
         children: &[Boundary],
         literal: Option<i128>,
         caller: Option<&Scope>,
+        call_sources: Option<&Producers>,
     ) -> Result<Checks> {
         use Control::*;
         if results.is_empty() {
@@ -200,7 +208,7 @@ impl Control {
         let mut out = Checks::default();
         match (self, children) {
             (Call, [child]) => {
-                let check = child.bind_ports(args, results, caller)?;
+                let check = child.bind_child(args, results, caller, call_sources)?;
                 out.call = true;
                 out.fresh.clone_from(&check.fresh);
                 out.local.clone_from(&check.local);

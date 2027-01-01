@@ -98,6 +98,21 @@ impl Checks {
                 return Err(SHAPE.into());
             }
         }
+        let child = if self.call {
+            self.children.first().ok_or(COUNT)?
+        } else {
+            self
+        };
+        for (&alias, &source) in &child.aliases {
+            if let Some(&n) = values.get(&alias) {
+                values.entry(source).or_insert(n);
+            }
+        }
+        for (&alias, &source) in &child.aliases {
+            if let Some(&n) = values.get(&source) {
+                values.entry(alias).or_insert(n);
+            }
+        }
         self.invoke(inputs, Some(&values), |k, _| Ok(values.get(&k).copied()))
     }
     /// Execute the computations in the checked operation. Body exports

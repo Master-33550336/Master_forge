@@ -29,6 +29,8 @@ pub struct Checks {
     // Predecessor and successor in local producer numbers, not port order.
     pub(super) precedes: Vec<(u64, u64)>,
     inherited: Vec<RangeCheck>,
+    // Distinct receiving names of the same admitted child producer.
+    aliases: BTreeMap<u64, u64>,
     // A product limit never creates a strict edge.
     shapes: Vec<Vec<Dim>>,
 }
@@ -432,6 +434,15 @@ impl Boundary {
         results: &[Type],
         caller: Option<&Scope>,
     ) -> Result<Checks> {
+        self.bind_child(args, results, caller, None)
+    }
+    pub(super) fn bind_child(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        caller: Option<&Scope>,
+        sources: Option<&Producers>,
+    ) -> Result<Checks> {
         if self.parameters.len() != args.len() || self.yields.len() != results.len() {
             return Err(COUNT);
         }
@@ -446,6 +457,16 @@ impl Boundary {
         let mut first_sites = BTreeMap::<u64, Source>::new();
         let mut inputs = BTreeSet::new();
         let mut out = Checks::default();
+        if let Some(sources) = sources {
+            let mut first = BTreeMap::new();
+            for (k, site) in sources.slots() {
+                let name = *first.entry(site).or_insert(k);
+                if name != k {
+                    out.aliases.insert(k, name);
+                    out.equal(&Dim::Length(LOCAL + k), &Dim::Length(LOCAL + name))?;
+                }
+            }
+        }
         for (i, (formal, actual)) in pairs.clone().enumerate() {
             actual.walk_axes(|_, d| {
                 let variables = d.variables()?;
@@ -495,7 +516,8 @@ impl Boundary {
                             port: (i - args.len()) as u64,
                             path: path.to_vec(),
                         };
-                        if let Err(e) = out.receive(&mut owners, k, *n) {
+                        let producer = out.aliases.get(&k).copied().unwrap_or(k);
+                        if let Err(e) = out.receive(&mut owners, producer, *n) {
                             out.source_error
                                 .get_or_insert_with(|| e.at(*n, &[first_sites[n].clone(), site]));
                         } else {
