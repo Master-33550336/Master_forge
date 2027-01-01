@@ -33,30 +33,55 @@ struct Run<'a> {
     inputs: &'a [Tensor],
     state: Vec<Tensor>,
     fuel: usize,
+    budget: Option<ReferenceBudget>,
 }
 pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
+    execute(program, inputs, None)
+}
+
+/// Execute the full declared shapes against the caller's working set and deadline.
+/// The sealed entry without a grant retains its original resource profile.
+pub fn reference_with_budget(
+    program: &Program,
+    inputs: &[Tensor],
+    budget: ReferenceBudget,
+) -> Result<Report> {
+    execute(program, inputs, Some(budget))
+}
+
+fn execute(
+    program: &Program,
+    inputs: &[Tensor],
+    budget: Option<ReferenceBudget>,
+) -> Result<Report> {
     arithmetic()?;
-    // Choice of fuel for one interpreter invocation, in nodes and tensor elements.
-    const FUEL: usize = 16 * MAX_ELEMENTS;
-    let mut fuel = FUEL;
-    types::check(program, &mut fuel)?;
+    budget::poll(budget, 0)?;
+    let mut fuel = if budget.is_some() {
+        usize::MAX
+    } else {
+        16 * MAX_ELEMENTS
+    };
+    types::check(program, &mut fuel, budget)?;
     let mut run = Run {
         program,
         inputs,
         state: vec![],
         fuel,
+        budget,
     };
     let mut outputs = vec![];
     for value in run.region("main", &[], 0)? {
         value.flatten(&mut outputs, 0)?
     }
     let state = run.state;
-    let nonfinite = outputs
-        .iter()
-        .chain(&state)
-        .flat_map(|t| t.data.iter())
-        .filter(|v| matches!(v,Number::Float(x) if !x.is_finite()))
-        .count() as u64;
+    let mut nonfinite = 0;
+    for t in outputs.iter().chain(&state) {
+        for (i, v) in t.data.iter().enumerate() {
+            budget::poll(budget, i)?;
+            nonfinite += u64::from(matches!(v,Number::Float(x) if !x.is_finite()));
+        }
+    }
+    budget::poll(budget, 0)?;
     Ok(Report {
         outputs,
         state,
@@ -64,18 +89,50 @@ pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
     })
 }
 impl Run<'_> {
+    // Reserve all live results before evaluating a node. Results stay in the
+    // region environment until it exits. The caller already reserved the
+    // declared returns, but state written by a child outlives that region.
+    fn prepare(&mut self, n: &Node) -> Result<()> {
+        let Some(budget) = &mut self.budget else {
+            self.fuel = self.fuel.checked_sub(1).ok_or(Budget)?;
+            for ty in &n.types {
+                if let Type::Array(_, d) = ty {
+                    self.fuel = self.fuel.checked_sub(count(d)?).ok_or(Budget)?;
+                }
+            }
+            return Ok(());
+        };
+        budget.check()?;
+        budget.reserve::<(&str, Value)>(n.types.len())?;
+        if n.op == "tuple" {
+            budget.reserve::<Value>(n.args.len())?;
+        }
+        let mut scratch = 0;
+        for ty in &n.types {
+            if let Type::Array(_, dims) = ty {
+                let len = ops::elements(dims).map_err(|_| ReferenceTooLarge)?;
+                budget.reserve::<usize>(dims.len())?;
+                budget.reserve::<Number>(len)?;
+                scratch = scratch.max(len);
+            }
+        }
+        // Temporary argument vector and the Vec still live during conversion
+        // to the result's immutable Arc. They expire before the next node.
+        let mut peak = *budget;
+        peak.reserve::<Value>(n.args.len())?;
+        peak.reserve::<Number>(scratch)?;
+        Ok(())
+    }
+
     fn region(&mut self, name: &str, params: &[Value], depth: usize) -> Result<Vec<Value>> {
         nested(depth)?;
+        let saved = self.budget;
+        let state_start = self.state.len();
         let region = self.program.regions.get(name).ok_or(InvalidProgram)?;
         let mut env = BTreeMap::<&str, Value>::new();
         for n in &region.nodes {
             n.setting()?;
-            self.fuel = self.fuel.checked_sub(1).ok_or(Budget)?;
-            for ty in &n.types {
-                if let Type::Array(_, d) = ty {
-                    self.fuel = self.fuel.checked_sub(count(d)?).ok_or(Budget)?
-                }
-            }
+            self.prepare(n)?;
             let args = n
                 .args
                 .iter()
@@ -87,7 +144,7 @@ impl Run<'_> {
             }
             for ((key, ty), val) in n.results.iter().zip(&n.types).zip(ys) {
                 match &val {
-                    Value::Tensor(t) if &t.ty == ty => t.check(&n.op)?,
+                    Value::Tensor(t) if &t.ty == ty => t.check_with_budget(&n.op, self.budget)?,
                     Value::Tuple(_) if ty == &Type::Tuple => {}
                     _ => return Err(ShapeMismatch),
                 }
@@ -96,11 +153,23 @@ impl Run<'_> {
                 }
             }
         }
-        region
+        let returns = region
             .returns
             .iter()
             .map(|s| env.get(s.as_str()).cloned().ok_or(InvalidProgram))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // A tuple can keep its component buffers alive across this boundary.
+        // Keep the region charge in that case.
+        if let Some(mut outer) = saved
+            && !returns.iter().any(|v| matches!(v, Value::Tuple(_)))
+        {
+            for t in &self.state[state_start..] {
+                outer.reserve::<Tensor>(1)?;
+                outer.reserve::<Number>(t.data.len())?;
+            }
+            self.budget = Some(outer);
+        }
+        Ok(returns)
     }
     fn apply(
         &mut self,
@@ -152,8 +221,14 @@ impl Run<'_> {
                 };
                 let (_, yd) = yt.array()?;
                 let mut frame = args.to_vec();
-                let mut data = vec![Number::Int(0); count(yd)?];
+                let len = if self.budget.is_some() {
+                    ops::elements(yd)?
+                } else {
+                    count(yd)?
+                };
+                let mut data = vec![Number::Int(0); len];
                 for t in 0..*steps {
+                    budget::poll(self.budget, t)?;
                     let j = if n.reverse { steps - 1 - t } else { t };
                     let width = xs.data.len() / steps;
                     frame[1] = T(Tensor {
@@ -200,9 +275,10 @@ impl Run<'_> {
                     _ => return Err(ShapeMismatch),
                 }
             }
-            (_, _, []) => T(ops::eval(
+            (_, _, []) => T(ops::eval_with_budget(
                 n,
                 &args.iter().map(Value::tensor).collect::<Result<Vec<_>>>()?,
+                self.budget,
             )?),
             _ => return Err(InvalidProgram),
         };
