@@ -213,6 +213,11 @@ def text_rows():
     ]:
         rows = [(raw, 'Accepted', None, normalized) for raw, normalized in spans]
         yield source(name, TEXT, None, ['Text'], rows)
+    yield source('lone_cr_mid_row', TEXT, None, ['Text'],
+                 [(b'one\rtwo\n', 'Quarantined', 'lone_cr', None),
+                  (b'next\n', 'Accepted', None, b'next')])
+    yield source('lone_cr_end_of_input', TEXT, None, ['Text'],
+                 [(b'one\r', 'Quarantined', 'lone_cr', None)])
     yield source('malformed_utf8', TEXT, None, ['Text'],
                  [(b'\xff\n', 'Quarantined', 'invalid_utf8', None),
                   (b'next\n', 'Accepted', None, b'next')])

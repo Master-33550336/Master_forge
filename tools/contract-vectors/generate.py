@@ -82,7 +82,7 @@ def main():
     delivery = list(admission(hashes))
     require(len(delivery) == len({r['case'] for r in delivery}) == 18, 'delivery cases')
     cases = list(recipes())
-    require(len({r['case'] for r in cases}) == len(cases) == 67, 'recipe cases')
+    require(len({r['case'] for r in cases}) == len(cases) == 69, 'recipe cases')
     require(sum(r['check'] == 'pair' for r in cases) == 26, 'recipe pairing matrix')
     directory = BASE / 'vectors'
     for name, rows in [('positive', positive), ('negative', negative),
