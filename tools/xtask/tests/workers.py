@@ -137,6 +137,71 @@ class WorkerChecks(unittest.TestCase):
                 path.write_text(source + prefix + "test_zero = check_sum(0, 0, 1)\n")
                 self.check("workers", "test_zero", False)
 
+    def test_duplicate_worker_bindings(self):
+        path = self.root / "workers/import/test_totals.py"
+        path.parent.mkdir(parents=True)
+        source = (
+            "import unittest\n"
+            "def check_sum(a, b, expected):\n"
+            "    def check(self): self.assertEqual(a + b, expected)\n"
+            "    return check\n"
+            "class TestTotals(unittest.TestCase):\n"
+        )
+        bad = "    test_zero = check_sum(0, 0, 1)\n"
+        good = "    test_zero = check_sum(0, 0, 0)\n"
+        defined = "    def test_zero(self): self.fail()\n"
+        for bindings in [
+            bad + good,
+            "    from operator import neg as test_zero\n" + good,
+            "    for expected in (1, 0): test_zero = check_sum(0, 0, expected)\n",
+            bad + "    def test_zero(self): pass\n",
+            defined + good,
+            defined + "TestTotals.test_zero = check_sum(0, 0, 0)\n",
+            defined + "    if True: test_zero = check_sum(0, 0, 0)\n",
+            bad.replace("test_zero =", "test_zero: object =") + good,
+            bad + "    @unittest.skipUnless(True, 'available')\n    def test_zero(self): pass\n",
+            "    @staticmethod\n    def test_zero(): assert False\n" + good,
+            bad + "setattr(TestTotals, 'test_zero', check_sum(0, 0, 0))\n",
+            good + "test_zero = lambda: False\ntest_zero = None\n",
+        ]:
+            with self.subTest(bindings=bindings):
+                path.write_text(source + bindings)
+                self.check("workers", "test_zero", False)
+
+        path.write_text(source + bad + "name = 'test_zero'\nsetattr(TestTotals, name, check_sum(0, 0, 0))\n")
+        self.check("workers", "literal name for setattr", False)
+
+        # Different names must still invoke both factory results.
+        path.write_text(source + bad.replace("test_zero", "test_first") + good)
+        self.check("workers", "0 != 1", False)
+        path.write_text(
+            source + "    test_zero: object\n" + good + good.replace("test_zero", "test_first")
+            + "    values = [test_zero for test_zero in range(2)]\n"
+        )
+        self.check("workers", "Ran 2 tests", True)
+
+    def test_package_bindings_and_unrelated_data(self):
+        package = self.root / "workers/data/checks"
+        package.mkdir(parents=True)
+        (package / "test_ok.py").write_text(
+            "import unittest\nclass Good(unittest.TestCase):\n    def test_one(self): pass\n"
+        )
+        init = package / "__init__.py"
+        init.write_text(
+            "import unittest\nclass Good(unittest.TestCase):\n"
+            "    test_zero = lambda self: self.fail()\n"
+            "    test_zero = lambda self: None\n"
+        )
+        self.check("workers", "test_zero", False)
+
+        (package / "test_ok.py").write_text(
+            "import unittest\nclass Options: pass\n"
+            "for test_option in ['size', 'count']: setattr(Options, test_option, 1)\n"
+            "class Good(unittest.TestCase):\n    def test_one(self): self.assertEqual(Options.size, 1)\n"
+        )
+        init.write_text("")
+        self.check("workers", "Ran 1 test", True)
+
     def test_shadowed_and_uncollected_methods(self):
         path = self.root / "workers/data/test_bindings.py"
         path.parent.mkdir(parents=True)

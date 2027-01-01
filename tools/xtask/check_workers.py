@@ -46,6 +46,7 @@ def check_declarations(path, module, covered):
     # supplies test identities, including inherited and dynamic methods.
     class Visitor(ast.NodeVisitor):
         owner = module
+        repeating = False
 
         def visit_ClassDef(self, node):
             outer = self.owner
@@ -53,19 +54,73 @@ def check_declarations(path, module, covered):
             self.generic_visit(node)
             self.owner = outer
 
+        def bind(self, owner, name, node):
+            if not name.startswith("test"):
+                return
+            key = (owner, name)
+            if self.repeating and key in covered:
+                sys.exit(f"{path}:{node.lineno}: {name} can be replaced in a loop. Bind it once.")
+            if key in seen:
+                sys.exit(f"{path}:{node.lineno}: {name} is shadowed. Give each test a unique name.")
+            seen.add(key)
+
         def visit_Name(self, node):
-            if isinstance(node.ctx, ast.Store) and (self.owner, node.id) in seen:
-                sys.exit(f"{path}:{node.lineno}: {node.id} was replaced. Keep the original test.")
+            if isinstance(node.ctx, ast.Store):
+                self.bind(self.owner, node.id, node)
+
+        def visit_alias(self, node):
+            self.bind(self.owner, node.asname or node.name.split(".")[0], node)
+
+        def visit_For(self, node):
+            outer = self.repeating
+            self.repeating = True
+            self.generic_visit(node)
+            self.repeating = outer
+
+        visit_While = visit_For
+
+        def visit_comprehension(self, node):
+            # The iteration variable is local to the comprehension.
+            self.visit(node.iter)
+            for condition in node.ifs:
+                self.visit(condition)
+
+        def visit_AnnAssign(self, node):
+            # A bare annotation supplies no value and does not bind the name.
+            if node.value is not None:
+                self.generic_visit(node)
+
+        def target(self, expr):
+            # Resolve dotted class names without evaluating user expressions.
+            if isinstance(expr, ast.Name):
+                return inspect.getattr_static(self.owner, expr.id, vars(module).get(expr.id))
+            if isinstance(expr, ast.Attribute):
+                return inspect.getattr_static(self.target(expr.value), expr.attr, None)
+
+        def attribute(self, expr, name, node):
+            owner = self.target(expr)
+            if owner is module or isinstance(owner, type):
+                if isinstance(name, str):
+                    self.bind(owner, name, node)
+                elif owner is module or any(cls is owner for cls, _ in covered):
+                    sys.exit(f"{path}:{node.lineno}: Use a literal name for setattr on test classes.")
+
+        def visit_Attribute(self, node):
+            if isinstance(node.ctx, ast.Store):
+                self.attribute(node.value, node.attr, node)
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            if isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) == 3:
+                obj, name, _ = node.args
+                self.attribute(obj, name.value if isinstance(name, ast.Constant) else None, node)
+            self.generic_visit(node)
 
         def visit_FunctionDef(self, node):
-            if not node.name.startswith("test"):
-                return
-            key = (self.owner, node.name)
-            if key in seen:
-                sys.exit(f"{path}:{node.lineno}: {node.name} is shadowed. Give each test a unique name.")
-            if key not in covered:
+            # The decorated result binds once. Local names belong to the body.
+            self.bind(self.owner, node.name, node)
+            if node.name.startswith("test") and (self.owner, node.name) not in covered:
                 sys.exit(f"{path}:{node.lineno}: {node.name} did not run. Use a unittest.TestCase method.")
-            seen.add(key)
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -146,10 +201,10 @@ def suite():
                 for method in self.getTestCaseNames(obj):
                     if standalone or (obj, method) not in covered:
                         sys.exit(f"{path}: {name}.{method} did not run. Use a unittest.TestCase method.")
-            if path in files:
+            if path in files or covered:
                 check_declarations(path, module, covered)
-                if covered:
-                    files.remove(path)
+            if covered:
+                files.discard(path)
             return tests
 
     tests = unittest.TestSuite(Loader().discover(str(root)) for root in sorted(roots))
