@@ -156,3 +156,14 @@ fn unsupported_body_names_its_first_operation() {
     assert!(matches!(super::plan(&design),
         Err(super::ScanError::Unsupported(name)) if name == "core.tensor/square@1"));
 }
+
+#[test]
+fn scan_cost_counts_only_executed_rounds() {
+    use crate::compiler::{Facts, analyse};
+    for len in [0, 3, 7] {
+        let design = two_tap(len, 4);
+        let report = analyse::<Facts>(&design).unwrap();
+        assert_eq!(report.regions()[0].flops, Some(12));
+        assert_eq!(report.entry().flops, Some(12 * len as u64));
+    }
+}
