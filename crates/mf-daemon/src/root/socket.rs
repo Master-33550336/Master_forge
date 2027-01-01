@@ -1,6 +1,6 @@
 //! Attach one session to one OS-checked connection, independent of HTTP/2 streams.
 use super::Session;
-use mf_wire::service::{Limits, SOCKET, peer_allowed};
+use mf_wire::service::{Limits, SOCKET};
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -98,16 +98,14 @@ pub(super) async fn listen(
     let permits = Arc::new(Semaphore::new(limits.clients as usize));
     let connections = UnixListenerStream::new(listener).map(move |accepted| {
         let stream = accepted?;
-        if !peer_allowed(uid, stream.peer_cred().ok().map(|c| c.uid())) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        let session = Session::from_peer(uid, stream.peer_cred().ok().map(|c| c.uid()))?;
         let permit = permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         Ok(Connection {
             stream,
-            session: Arc::default(),
+            session: Arc::new(session),
             _permit: permit,
             deadline: Box::pin(tokio::time::sleep(limits.deadline())),
             timeout: limits.deadline(),
@@ -156,7 +154,7 @@ impl AsyncWrite for Connection {
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
         // Until Negotiate succeeds the deadline is absolute. After that,
         // only outbound progress extends it. Partial reads cannot hold a slot.
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) && self.session.nonce.get().is_some() {
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) && self.session.handshake.get().is_some() {
             let next = Instant::now() + self.timeout;
             self.deadline.as_mut().reset(next);
         }
@@ -193,7 +191,7 @@ mod tests {
                 let _peer = UnixStream::connect(&endpoint.path).await.unwrap();
                 let mut connection = incoming.next().await.unwrap().unwrap();
                 if negotiated {
-                    connection.session.start().unwrap();
+                    connection.session.start(vec![]).unwrap();
                 }
                 let _excess = UnixStream::connect(&endpoint.path).await.unwrap();
                 let excess = incoming.next().await;

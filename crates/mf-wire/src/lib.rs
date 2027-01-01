@@ -508,6 +508,14 @@ pub mod service {
         }
     }
 
+    /// View zero is the project object listing in catalog order.
+    pub fn registered_viewport(id: u64) -> Result<u64, &'static str> {
+        match id {
+            0 => Ok(id),
+            _ => Err("View unavailable for an unknown viewport. Use 0 for the project listing."),
+        }
+    }
+
     pub const SOCKET: &str = "control.sock";
     pub const SESSION: &str = "mf-session-bin";
     pub const NONCE_BYTES: usize = 16;

@@ -1,20 +1,27 @@
 //! The local service owns the listening socket and the lifetime of each session.
+mod authority;
 mod socket;
+
+pub use authority::Command;
+use authority::{Peer, Project};
+use mf_platform::broker::Error;
 
 use mf_wire::{
     Codec, Frame, MAX_DEPTH, Message,
     service::{
-        Limits, NONCE_BYTES, SESSION,
+        Limits, Method, NONCE_BYTES, SESSION,
         control_server::{Control, ControlServer},
+        peer_allowed, registered_viewport,
     },
 };
 use std::{
+    collections::BTreeMap,
     fs::File,
     future::poll_fn,
     io::{self, Read, Write},
     path::Path,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     task::Poll,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -25,32 +32,62 @@ use tonic::{
 };
 
 type Nonce = MetadataValue<Binary>;
-#[derive(Default)]
+struct Handshake {
+    nonce: Nonce,
+    peer: Peer,
+    features: Vec<u32>,
+}
+
 struct Session {
-    nonce: OnceLock<Nonce>,
+    principal: u64,
+    handshake: OnceLock<Handshake>,
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 impl Session {
-    fn start(&self) -> Result<Nonce, &'static str> {
-        let mut random = [0; NONCE_BYTES];
-        File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut random))
-            .map_err(|_| "Cannot create a session. Reconnect and try again.")?;
-        let mut nonce = Nonce::from_bytes(&random);
+    fn from_peer(account: u32, uid: Option<u32>) -> io::Result<Self> {
+        let uid = uid
+            .filter(|peer| peer_allowed(account, Some(*peer)))
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        // Injective local namespace for the verified Unix credential.
+        let principal = (u64::from(u32::from_be_bytes(*b"uid:")) << 32) | u64::from(uid);
+        Ok(Self {
+            principal,
+            handshake: OnceLock::new(),
+        })
+    }
+
+    fn start(&self, features: Vec<u32>) -> Result<Nonce, &'static str> {
+        let failed = "Cannot create a session. Reconnect and try again.";
+        let mut nonce = Nonce::from_bytes(&random::<NONCE_BYTES>().map_err(|_| failed)?);
         nonce.set_sensitive(true);
-        self.nonce
-            .set(nonce.clone())
+        // The audit trail gets a handshake ID, never the secret nonce.
+        let peer = Peer {
+            principal: self.principal,
+            session: u64::from_ne_bytes(random().map_err(|_| failed)?),
+        };
+        self.handshake
+            .set(Handshake {
+                nonce: nonce.clone(),
+                peer,
+                features,
+            })
             .map_err(|_| "Already negotiated. Open a fresh connection.")?;
         Ok(nonce)
     }
 
-    fn check(&self, request: &Request<Frame>) -> Result<(), &'static str> {
+    fn check(&self, request: &Request<Frame>) -> Result<&Handshake, &'static str> {
         let mut values = request.metadata().get_all_bin(SESSION).iter();
-        if let Some(nonce) = self.nonce.get()
-            && values.next() == Some(nonce)
+        if let Some(handshake) = self.handshake.get()
+            && values.next() == Some(&handshake.nonce)
             && values.next().is_none()
         {
-            Ok(())
+            Ok(handshake)
         } else {
             Err("Invalid session. Reconnect and negotiate first.")
         }
@@ -59,22 +96,95 @@ impl Session {
 
 struct Service {
     codec: Codec,
+    limits: Limits,
+    clock: fn() -> Result<u64, Error>,
+    projects: Mutex<BTreeMap<u64, Arc<Mutex<Project>>>>,
 }
 
 type Reply<'a, T = Frame> = Pin<Box<dyn Future<Output = Result<Response<T>, Status>> + Send + 'a>>;
 
-fn unavailable<'a, T>(request: Request<Frame>) -> Reply<'a, T> {
-    Box::pin(async move {
-        request
-            .extensions()
-            .get::<Arc<Session>>()
-            .ok_or_else(|| Status::unauthenticated("Reconnect through the local socket."))?
-            .check(&request)
-            .map_err(Status::unauthenticated)?;
-        Err(Status::unimplemented(
-            "This operation was not negotiated. Check available features.",
-        ))
-    })
+fn status(error: Error) -> Status {
+    match error {
+        Error::NotFound => Status::not_found(error.to_string()),
+        Error::Conflict => Status::aborted(error.to_string()),
+        Error::CatalogFull(_) => Status::resource_exhausted(error.to_string()),
+        Error::RecoveryOnly | Error::Unavailable => Status::unavailable(error.to_string()),
+    }
+}
+
+// JOIN: writer operations and opening page records. Do not advertise
+// project features until the corresponding handlers are available.
+fn pending<T>(_: &mut Command<'_>, _: Frame) -> Result<T, Error> {
+    Err(Error::Unavailable)
+}
+
+impl Service {
+    fn dispatch<'a, T: Send + 'static>(
+        &'a self,
+        method: Method,
+        request: Request<Frame>,
+        handler: fn(&mut Command<'_>, Frame) -> Result<T, Error>,
+    ) -> Reply<'a, T> {
+        Box::pin(async move {
+            let handshake = request
+                .extensions()
+                .get::<Arc<Session>>()
+                .ok_or_else(|| Status::unauthenticated("Reconnect through the local socket."))?
+                .check(&request)
+                .map_err(Status::unauthenticated)?;
+            let peer = handshake.peer;
+            if !method
+                .feature()
+                .is_some_and(|f| handshake.features.contains(&f))
+            {
+                return Err(Status::unimplemented(
+                    "This operation was not negotiated. Check available features.",
+                ));
+            }
+            let frame = request.get_ref();
+            let id = match (method, &frame.body) {
+                (Method::Submit, Message::Submit(intent)) if intent.request == frame.request => {
+                    intent.project
+                }
+                (Method::Watch, Message::Watch { project, .. }) => *project,
+                (
+                    Method::GetView,
+                    Message::GetView {
+                        project, viewport, ..
+                    },
+                ) => {
+                    registered_viewport(*viewport).map_err(Status::invalid_argument)?;
+                    *project
+                }
+                _ => {
+                    return Err(Status::invalid_argument(
+                        "Wrong command or request ID. Check the request.",
+                    ));
+                }
+            };
+            let project = self
+                .projects
+                .lock()
+                .map_err(|_| status(Error::Unavailable))?
+                .get(&id.raw())
+                .cloned()
+                .ok_or_else(|| status(Error::NotFound))?;
+            let limits = self.limits;
+            let clock = self.clock;
+            let frame = request.into_inner();
+            // Keep synchronous catalog work off the socket executor.
+            tokio::task::spawn_blocking(move || {
+                let mut project = project.try_lock().map_err(|_| Error::Unavailable)?;
+                project.dispatch(peer, id, method, limits, clock, |command| {
+                    handler(command, frame)
+                })
+            })
+            .await
+            .map_err(|_| status(Error::Unavailable))?
+            .map(Response::new)
+            .map_err(status)
+        })
+    }
 }
 
 // Match the generated boxed futures without a procedural macro in the daemon.
@@ -100,7 +210,9 @@ impl Control for Service {
                 .extensions()
                 .get::<Arc<Session>>()
                 .ok_or_else(|| Status::unauthenticated("Reconnect through the local socket."))?;
-            let nonce = session.start().map_err(Status::failed_precondition)?;
+            let nonce = session
+                .start(features.clone())
+                .map_err(Status::failed_precondition)?;
             let mut reply = Response::new(Frame {
                 request: frame.request,
                 body: Message::Features(features),
@@ -118,7 +230,7 @@ impl Control for Service {
         's: 'a,
         Self: 'a,
     {
-        unavailable(request)
+        self.dispatch(Method::Submit, request, pending)
     }
     // JOIN: decision 286. Pull Broker::events one row at a time after
     // the last delivered sequence. Resync requires a fresh project view.
@@ -128,7 +240,7 @@ impl Control for Service {
         's: 'a,
         Self: 'a,
     {
-        unavailable(request)
+        self.dispatch(Method::Watch, request, pending)
     }
     // JOIN: decision 286. Broker::view supplies the objects and watermark
     // from one authorized page, bounded by the negotiated frame budget.
@@ -137,7 +249,7 @@ impl Control for Service {
         's: 'a,
         Self: 'a,
     {
-        unavailable(request)
+        self.dispatch(Method::GetView, request, pending)
     }
 }
 
@@ -155,12 +267,18 @@ async fn serve(folder: &Path, limits: Limits) -> io::Result<()> {
     let max = limits.frame_bytes as usize;
     let codec =
         Codec::new(max, MAX_DEPTH, &[]).map_err(|_| io::Error::other("Check frame_bytes"))?;
-    let service = ControlServer::new(Service { codec })
-        .max_decoding_message_size(max)
-        .max_encoding_message_size(max);
+    let service = ControlServer::new(Service {
+        codec,
+        limits,
+        clock: authority::now_ms,
+        projects: Mutex::default(),
+    })
+    .max_decoding_message_size(max)
+    .max_encoding_message_size(max);
     let _account = socket::account_lock()?;
     let (_endpoint, incoming) = socket::listen(folder, limits).await?;
-    // JOIN: decision 284. Resolve retries through receipt_of after restart.
+    // JOIN: decision 284. Retry through commit_intent to recheck the payload.
+    // Use receipt_of for an authorized lookup only.
     // Work and reservations outlive this socket. Never clear them on start.
     let stop = poll_fn(move |cx| {
         if terminate.poll_recv(cx).is_ready() || interrupt.poll_recv(cx).is_ready() {
@@ -183,34 +301,104 @@ async fn serve(folder: &Path, limits: Limits) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mf_wire::service::peer_allowed;
 
     #[test]
     fn only_our_account_may_connect() {
         assert!(peer_allowed(501, Some(501)));
         assert!(!peer_allowed(501, Some(502)));
         assert!(!peer_allowed(501, None));
+        assert!(Session::from_peer(501, Some(502)).is_err());
+        assert!(Session::from_peer(501, None).is_err());
+        let session = Session::from_peer(501, Some(501)).unwrap();
+        assert_eq!(session.principal, u64::from_be_bytes(*b"uid:\0\0\x01\xf5"));
     }
 
     #[test]
     fn handshake_is_per_connection_and_once_only() {
-        let session = Session::default();
-        let fresh = Session::default();
+        let session = Session::from_peer(501, Some(501)).unwrap();
+        let fresh = Session::from_peer(501, Some(501)).unwrap();
         let mut before = Request::new(Frame {
             request: mf_types::RequestId::from_raw(1),
             body: Message::Features(vec![]),
         });
         assert!(session.check(&before).is_err());
-        let token = session.start().unwrap();
-        assert!(session.start().is_err());
+        let token = session.start(vec![]).unwrap();
+        assert!(session.start(vec![]).is_err());
         assert!(session.check(&before).is_err());
         before.metadata_mut().insert_bin(SESSION, token.clone());
         assert!(session.check(&before).is_ok());
         assert!(fresh.check(&before).is_err());
-        fresh.start().unwrap();
+        fresh.start(vec![]).unwrap();
+        assert_ne!(
+            session.handshake.get().unwrap().peer.session,
+            fresh.handshake.get().unwrap().peer.session
+        );
         assert!(fresh.check(&before).is_err());
         before.metadata_mut().append_bin(SESSION, token);
         assert!(session.check(&before).is_err());
+    }
+
+    #[test]
+    fn rpc_must_match_the_negotiated_method_and_registered_view() {
+        use mf_types::{ProjectId, RequestId};
+        use mf_wire::{VIEW, WATCH};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let service = Service {
+                codec: Codec::new(mf_wire::MAX_BYTES, MAX_DEPTH, &[VIEW, WATCH]).unwrap(),
+                limits: Limits::default(),
+                clock: authority::now_ms,
+                projects: Mutex::default(),
+            };
+            let session = Arc::new(Session::from_peer(501, Some(501)).unwrap());
+            let token = session.start(vec![VIEW]).unwrap();
+            let project = ProjectId::from_raw(2);
+            let request = |body| {
+                let mut req = Request::new(Frame {
+                    request: RequestId::from_raw(5),
+                    body,
+                });
+                req.extensions_mut().insert(session.clone());
+                req.metadata_mut().insert_bin(SESSION, token.clone());
+                req
+            };
+            let view = |viewport| {
+                request(Message::GetView {
+                    project,
+                    viewport,
+                    page: 0,
+                })
+            };
+            let watch = || {
+                request(Message::Watch {
+                    project,
+                    incarnation: 1,
+                    after_seq: 0,
+                })
+            };
+            assert_eq!(
+                service.watch(watch()).await.unwrap_err().code(),
+                tonic::Code::Unimplemented
+            );
+            assert_eq!(
+                service.get_view(watch()).await.unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+            assert!(
+                service
+                    .get_view(view(1))
+                    .await
+                    .unwrap_err()
+                    .message()
+                    .contains("unknown viewport")
+            );
+            assert_eq!(
+                service.get_view(view(0)).await.unwrap_err().code(),
+                tonic::Code::NotFound
+            );
+        });
     }
 
     #[test]
@@ -221,10 +409,13 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let service = Service {
+                limits: Limits::default(),
+                clock: authority::now_ms,
+                projects: Mutex::default(),
                 codec: Codec::new(mf_wire::MAX_BYTES, MAX_DEPTH, &[]).unwrap(),
             };
             let id = mf_types::RequestId::from_raw(5);
-            let session = Arc::new(Session::default());
+            let session = Arc::new(Session::from_peer(501, Some(501)).unwrap());
             let request = |body| {
                 let mut req = Request::new(Frame { request: id, body });
                 req.extensions_mut().insert(session.clone());

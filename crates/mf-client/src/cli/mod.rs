@@ -53,8 +53,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool, Act
         })),
         (Method::GetView, [p, v, n]) => Action::Call(Box::new(Message::GetView {
             project: ProjectId::from_raw(number(p, "project")?),
-            // JOIN: decision 286. The broker interprets both fields.
-            viewport: number(v, "viewport")?,
+            viewport: mf_wire::service::registered_viewport(number(v, "viewport")?)?,
             page: number(n, "page")?,
         })),
         (Method::Submit, [p, r, h, o, u, m, e]) => {
@@ -194,6 +193,25 @@ fn execute(args: Vec<OsString>, out: &mut impl Write) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_project_listing_is_registered() {
+        assert!(parse(["get-view", "data", "1", "0", "1"].map(OsString::from)).is_ok());
+        for id in ["1", "18446744073709551615"] {
+            let args = ["get-view", "data", "1", id, "0"];
+            let plain = run(args.map(OsString::from), &mut vec![]).unwrap_err();
+            assert!(plain.contains("unknown viewport"));
+            let json = run(
+                args.into_iter().chain(["--json"]).map(OsString::from),
+                &mut vec![],
+            )
+            .unwrap_err();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json).unwrap()["error"],
+                plain
+            );
+        }
+    }
 
     #[test]
     fn arguments_are_explicit() {
