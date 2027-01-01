@@ -19,6 +19,7 @@ pub struct Run {
     pub reference: String,
     pub carry: String,
     pub provenance: String,
+    /// [`Revision::evaluator`] of the judge chosen for the whole group.
     pub evaluator: String,
 }
 

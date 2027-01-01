@@ -29,21 +29,24 @@ impl Revision {
         format!("{self:?}@{}", self.digest())
     }
 
-    /// Runs from before there was a choice name J1 in their own words.
-    /// A text with the name of a revision must match a build of this checker.
+    /// The revision that a run names together with the digest of its build.
+    /// There is no default, and another build is never taken in its place.
     pub(super) fn named(evaluator: &str) -> Result<Self, Diagnostic> {
         if let Some(r) = Self::ALL.into_iter().find(|r| r.evaluator() == evaluator) {
             return Ok(r);
         }
-        let name = evaluator.split('@').next().unwrap_or_default();
-        let digits = name.strip_prefix('J').unwrap_or_default();
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(refusal(
+        let known = |r: &Self| evaluator.split('@').next() == Some(&format!("{r:?}"));
+        Err(if Self::ALL.iter().any(known) {
+            refusal(
                 19,
-                "This run names a judge build that is not here. Use the evaluator text of a revision of this checker.",
-            ));
-        }
-        Ok(Self::J1)
+                "JudgeBuildDiffers. This run names another build of its judge than the one here. Compare the digests and start a new run with Revision::evaluator.",
+            )
+        } else {
+            refusal(
+                24,
+                "JudgeNotNamed. This run does not name a judge revision of this checker. Put Revision::evaluator into the run before it starts.",
+            )
+        })
     }
 
     /// A group with a check that its judge does not have never starts.

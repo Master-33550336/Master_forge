@@ -16,8 +16,9 @@
 //!
 //! One revision decides a whole group. [`Policy::revision`] gives the lowest
 //! one that has every check. Put its [`Revision::evaluator`] text into
-//! [`Run::evaluator`] before the run. Another revision starts another
-//! selection, so its receipts never mix with these.
+//! [`Run::evaluator`] before the run. It names the revision and the digest of
+//! its build. There is no default, and another build is refused. Another
+//! revision starts another selection, so its receipts never mix with these.
 //!
 //! # Release rule for any faster evaluator (§58.2)
 //!

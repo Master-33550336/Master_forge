@@ -196,33 +196,42 @@ fn a_boolean_output_accepts_only_the_exact_scope() {
 #[test]
 fn a_group_that_needs_a_missing_check_never_starts() {
     let p = policy(vec![number("x", vec![1]), flag("f")]);
-    for judge_name in ["v1", "check", &Revision::J1.evaluator()] {
-        let r = [value(judge_name, "x", 1.), flags(judge_name, "f", [1, 0])];
-        refused(judge(judge_name, &p, &r, &r), "Boolean check");
-    }
+    let j1 = Revision::J1.evaluator();
+    let r = [value(&j1, "x", 1.), flags(&j1, "f", [1, 0])];
+    refused(judge(&j1, &p, &r, &r), "Boolean check");
 }
 
 #[test]
-fn a_named_judge_must_be_a_build_of_this_checker() {
+fn a_run_names_its_judge_with_the_digest_of_the_build() {
     let p = policy(vec![number("x", vec![1])]);
-    let other = Revision::J1.digest();
-    for name in [
-        "J1",
-        "J2",
-        "J3",
-        "J9",
-        "J1@",
-        "J2@",
-        &format!("J2@{other}"),
-        &format!("{} ", Revision::J2.evaluator()),
-    ] {
+    let attempt = |name: &str| {
         let r = [value(name, "x", 1.)];
-        refused(judge(name, &p, &r, &r), "judge build that is not here");
-    }
-    for name in ["v1", "check", "Jx", &Revision::J1.evaluator()] {
-        let r = [value(name, "x", 1.)];
-        let g = judge(name, &p, &r, &r).unwrap();
+        judge(name, &p, &r, &r)
+    };
+    for r in [Revision::J1, Revision::J2] {
+        let g = attempt(&r.evaluator()).unwrap();
         assert_eq!(consume(&g, g.required()).status(), "Pass");
+
+        // Another build, even one digit away, and never a silent change to
+        // the build or the revision that is here.
+        let digest = r.digest();
+        let last = if digest.ends_with('0') { '1' } else { '0' };
+        let near = format!("{}{last}", &digest[..63]);
+        for other in [
+            format!("{r:?}"),
+            format!("{r:?}@"),
+            format!("{r:?}@{near}"),
+            format!("{r:?}@{}", &digest[..63]),
+            format!("{} ", r.evaluator()),
+            format!("{r:?}@{}", digest.to_uppercase()),
+        ] {
+            refused(attempt(&other), "JudgeBuildDiffers");
+        }
+    }
+    let swapped = format!("J2@{}", Revision::J1.digest());
+    refused(attempt(&swapped), "JudgeBuildDiffers");
+    for unnamed in ["v1", "check", "J", "J9", "j1", Revision::J1.digest()] {
+        refused(attempt(unnamed), "JudgeNotNamed");
     }
 }
 
