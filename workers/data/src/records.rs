@@ -17,6 +17,8 @@ pub enum Error {
     Layout,
     Decimal,
     Header,
+    Dtype,
+    Shape,
 }
 
 impl fmt::Display for Error {
@@ -32,6 +34,8 @@ impl fmt::Display for Error {
             Self::Layout => {
                 "Invalid structured record. Check tuple lengths and missing field tags."
             }
+            Self::Dtype => "Numeric type differs from the schema. Check the declared type.",
+            Self::Shape => "Numeric shape differs from the schema. Check the dimensions.",
             Self::Header => "Missing or incorrect header. Supply the declared columns in order.",
             Self::Decimal => "Invalid decimal field. Quarantine the raw row.",
             Self::FieldCount => {
@@ -264,7 +268,7 @@ impl Tuple {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Number {
     F32,
     F64,
@@ -491,6 +495,25 @@ impl WineCsv {
     }
 }
 
+/// Numeric output required by the resolved ordered schema.
+#[derive(Clone, Copy)]
+pub struct NumericSchema<'a> {
+    pub dtype: Number,
+    pub shape: &'a [u64],
+}
+
+impl NumericSchema<'_> {
+    fn check(self, dtype: Number, shape: &[u64]) -> Result<(), Error> {
+        if self.dtype != dtype {
+            return Err(Error::Dtype);
+        }
+        if self.shape != shape {
+            return Err(Error::Shape);
+        }
+        Ok(())
+    }
+}
+
 /// JOIN: O4 Framing, OrderedSchema and Normalization. The worker resolves
 /// the frozen inputs to a decoder before reading the source.
 #[derive(Clone, Copy)]
@@ -500,9 +523,13 @@ pub enum Decoder<'a> {
         dtype: Number,
         shape: &'a [u64],
         finite_only: bool,
+        expected: NumericSchema<'a>,
     },
     Structured(&'a FieldSchema),
-    Wine(&'a [&'a str]),
+    Wine {
+        names: &'a [&'a str],
+        expected: NumericSchema<'a>,
+    },
 }
 
 /// Both slices expire together. A rejected or quarantined row has a reason
@@ -529,15 +556,21 @@ pub fn scan(
     mut emit: impl FnMut(Prepared<'_>) -> Result<(), Error>,
 ) -> Result<Scan, Error> {
     let framing = match decoder {
-        Decoder::Utf8 | Decoder::Wine(_) => Framing::Lines,
+        Decoder::Utf8 | Decoder::Wine { .. } => Framing::Lines,
         Decoder::Structured(_) => Framing::Fields,
-        Decoder::Numeric { dtype, shape, .. } => {
+        Decoder::Numeric {
+            dtype,
+            shape,
+            expected,
+            ..
+        } => {
+            expected.check(dtype, shape).map_err(|_| Error::Schema)?;
             let (_, width) = dtype.layout(shape)?;
             Framing::Fixed(usize::try_from(width).map_err(|_| Error::Width)?)
         }
     };
     let mut frames = Frames::new(input, framing, limit);
-    let csv = if let Decoder::Wine(names) = decoder {
+    let csv = if let Decoder::Wine { names, .. } = decoder {
         let header = frames.next_frame()?.ok_or(Error::Header)?;
         let csv = WineCsv::from_header(header.payload, names).map_err(|_| Error::Header)?;
         // Keep the consumed byte offset. Only data rows receive ordinals.
@@ -561,15 +594,19 @@ pub fn scan(
                 dtype,
                 shape,
                 finite_only,
+                ..
             } => {
                 encoded = dtype.encode(shape, frame.raw, finite_only, limit);
                 encoded.as_deref().map_err(|e| *e)
             }
             Decoder::Structured(schema) => schema.validate(frame.raw).map(|()| frame.raw),
-            Decoder::Wine(_) => {
-                encoded = frame
-                    .text()
-                    .and_then(|text| csv.as_ref().ok_or(Error::Header)?.encode(text, limit));
+            Decoder::Wine { names, expected } => {
+                // A failed conversion has no numeric record to check.
+                encoded = frame.text().and_then(|text| {
+                    let bytes = csv.as_ref().ok_or(Error::Header)?.encode(text, limit)?;
+                    expected.check(Number::F64, &[names.len() as u64])?;
+                    Ok(bytes)
+                });
                 encoded.as_deref().map_err(|e| *e)
             }
         };
@@ -577,6 +614,8 @@ pub fn scan(
         let row = match normalized {
             Ok(_) => Row::Accepted,
             Err(Error::Schema) => Row::Rejected("schema_reference"),
+            Err(Error::Dtype) => Row::Rejected("dtype"),
+            Err(Error::Shape) => Row::Rejected("shape"),
             Err(Error::FieldCount) if matches!(decoder, Decoder::Structured(_)) => {
                 Row::Rejected("field_count")
             }

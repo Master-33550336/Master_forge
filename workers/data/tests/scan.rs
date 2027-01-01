@@ -1,5 +1,5 @@
 use mf_data::counts::Row;
-use mf_data::records::{Decoder, Error, FieldSchema, Number, scan};
+use mf_data::records::{Decoder, Error, FieldSchema, Number, NumericSchema, scan};
 use mf_types::{ObjectType, records::Completeness};
 use std::io::{BufReader, Read};
 
@@ -45,7 +45,13 @@ fn text_counts_and_quarantine_follow_original_spans() {
 
 #[test]
 fn wine_header_is_checked_before_row_zero_and_never_counted() {
-    let decoder = Decoder::Wine(&["a", "b"]);
+    let decoder = Decoder::Wine {
+        names: &["a", "b"],
+        expected: NumericSchema {
+            dtype: Number::F64,
+            shape: &[2],
+        },
+    };
     for bad in [b"".as_slice(), b"1;2\n", b"\"b\";\"a\"\n1;2", b"\xff\n"] {
         assert!(matches!(
             scan(bad, decoder, 256, |_| panic!("bad header")),
@@ -77,6 +83,10 @@ fn partial_numeric_and_structured_data_never_become_a_complete_source() {
         dtype: Number::F32,
         shape: &[2, 2],
         finite_only: true,
+        expected: NumericSchema {
+            dtype: Number::F32,
+            shape: &[2, 2],
+        },
     };
     let input = [
         include_bytes!("fixtures/numbers.0").as_slice(),
@@ -110,6 +120,10 @@ fn limits_and_output_failure_abort_the_scan() {
         dtype: Number::F64,
         shape: &[u64::MAX],
         finite_only: true,
+        expected: NumericSchema {
+            dtype: Number::F64,
+            shape: &[u64::MAX],
+        },
     };
     assert!(matches!(
         scan(b"".as_slice(), numeric, 64, |_| Ok(())),
