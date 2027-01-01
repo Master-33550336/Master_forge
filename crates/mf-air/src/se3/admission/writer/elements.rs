@@ -113,3 +113,51 @@ fn child_port_must_allow_every_definition_choice() {
 fn child_port_allows_singleton_definition() {
     definition(false, true, vec![DType::F32]).unwrap();
 }
+
+#[test]
+fn submitted_child_inherits_the_unpromised_matmul_cases() {
+    let matrix = |element| {
+        let mut x = port(element);
+        let Type::Tensor(_, axes) = &mut x.ty else {
+            unreachable!()
+        };
+        axes.resize(
+            2,
+            Axis {
+                dim: Dim::Literal(1),
+                role: AxisRole::None,
+            },
+        );
+        x
+    };
+    let x = matrix(Variable(0));
+    let mut child = region(vec![x.clone()], Input::Result(0, 0));
+    child.rows.push(Node {
+        operation: "core.tensor/matmul@1".into(),
+        inputs: vec![Input::Parameter(0); 3],
+        results: vec![x],
+        ..Default::default()
+    });
+    let mut builder = Builder::default();
+    let id = builder.region(0, &child, false, true).unwrap();
+    assert!(builder.retained[&id].stops.any());
+    for (i, (dtype, expected)) in [(DType::I64, true), (DType::F32, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let p = matrix(Concrete(dtype));
+        let mut caller = region(vec![p.clone()], Input::Result(0, 0));
+        caller.rows.push(Node {
+            operation: "core.ctrl/call@1".into(),
+            inputs: vec![Input::Parameter(0)],
+            children: vec![0],
+            results: vec![p],
+            ..Default::default()
+        });
+        let id = builder.region(i + 1, &caller, false, true).unwrap();
+        let summary = &builder.retained[&id];
+        // A child token forces the call even when its selected body is total.
+        assert!(summary.strict);
+        assert_eq!(summary.stops.any(), expected);
+    }
+}

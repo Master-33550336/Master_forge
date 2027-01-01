@@ -2500,3 +2500,76 @@ fn submitted_children_keep_constraints_after_digest_sharing() {
         }
     }
 }
+#[test]
+fn submitted_matmul_is_total_after_float_narrowing() {
+    for is_var in [false, true] {
+        for strict in [false, true] {
+            let element = if is_var {
+                s(1, &[&n(0)])
+            } else {
+                s(0, &[&e(1)])
+            };
+            let axis = t(&[&s(1, &[&n(1)]), &e(1)]);
+            let x = t(&[
+                &s(0, &[&t(&[&element, &e(0), &e(0)]), &t(&[&axis, &axis])]),
+                &e(0),
+                &e(0),
+            ]);
+            let token = t(&[&s(2, &[&e(0)]), &e(0), &e(0)]);
+            let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+            let q = Record::encode(Tag::Parameter, &[&n(1), &token]).unwrap();
+            let input = t(&[&e(1), p.digest(), &n(0)]);
+            let chain = t(&[&e(1), q.digest(), &n(0)]);
+            let mut operands = vec![input.as_slice(); 3];
+            let mut ports = vec![x.as_slice()];
+            if strict {
+                operands.push(&chain);
+                ports.push(&token);
+            }
+            let matmul = se3::meaning("core.tensor/matmul@1").unwrap();
+            let sqrt = se3::meaning("core.tensor/sqrt@1").unwrap();
+            let attrs = t(&[&n(0), &e(0)]);
+            let m = Record::encode(
+                Tag::Node,
+                &[matmul.digest(), &t(&ports), &attrs, &n(0), &t(&operands)],
+            )
+            .unwrap();
+            let y = t(&[&e(2), m.digest(), &n(0)]);
+            let z = Record::encode(
+                Tag::Node,
+                &[sqrt.digest(), &t(&[&x]), &attrs, &n(0), &t(&[&y])],
+            )
+            .unwrap();
+            let mut exits = vec![t(&[&x, &t(&[&e(2), z.digest(), &n(0)])])];
+            if strict {
+                exits.push(t(&[&token, &t(&[&e(2), m.digest(), &n(1)])]));
+            }
+            let r = Record::encode(
+                Tag::Region,
+                &[
+                    &t(&ports),
+                    &t(&[&n(0), &n(0)]),
+                    &n(0),
+                    &n(0),
+                    &n(0),
+                    &t(&[&t(&vec![e(0).as_slice(); exits.len()]), &n(0)]),
+                    &t(&exits.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+                ],
+            )
+            .unwrap();
+            let id = *r.digest();
+            let bytes = se3::assemble(id, &[r, p, q, m, z, matmul.clone(), sqrt.clone()])
+                .unwrap()
+                .encode();
+            let mut rights = se3::Approvals::default();
+            rights.promises.insert(*matmul.digest());
+            let check = se3::read_regions(&bytes, &[pin()], &rights).map(|a| a[&id].can_stop);
+            if strict {
+                let err = check.unwrap_err();
+                assert_eq!((err.name, err.reason), ("OrderMismatch", "strict"));
+            } else {
+                assert_eq!(check, Ok(false));
+            }
+        }
+    }
+}

@@ -248,21 +248,53 @@ impl Row<'_> {
         }
     }
 
-    fn promised(&self, types: &[Element]) -> bool {
-        let Some(bits) = some(field(self.m, 14)) else {
-            return false;
+    // The promise concerns the body only. The caller's own open checks
+    // still stop independently (§9.1). Keep each unpromised stopping case
+    // conditional until later rows and callers have restricted the slots.
+    fn body_stops(
+        &self,
+        body: &Summary,
+        variables: &[Element],
+        actual: &[Element],
+        stops: &mut Stops,
+    ) {
+        let b = &body.boundary;
+        let mut inner = Stops {
+            always: !b.entry.is_empty()
+                || !b.scope.constraints.is_empty()
+                || b.scope
+                    .lengths
+                    .iter()
+                    .any(|l| !matches!(l, Length::Open(None))),
+            ..Stops::default()
         };
-        let mut index = 0;
-        for (var, &elem) in self.sig.elements.iter().zip(types) {
-            let Element::Concrete(d) = elem else {
-                return items(bits).all(|b| b == [1]);
-            };
-            let Some(j) = var.domain.iter().position(|x| *x == d) else {
-                return false;
-            };
-            index = index * var.domain.len() + j;
+        inner.inherit(&body.stops, variables);
+        let Some(bits) = some(field(self.m, 14)) else {
+            stops.merge(&inner);
+            return;
+        };
+        // The promise already lists the signature product, last slot
+        // changing fastest. Never expand the surrounding region's product.
+        for (mut index, bit) in items(bits).enumerate() {
+            if bit == [1] {
+                continue;
+            }
+            let mut case = vec![];
+            let mut chosen = Choices::default();
+            for (var, &e) in self.sig.elements.iter().zip(actual).rev() {
+                let d = var.domain[index % var.domain.len()];
+                index /= var.domain.len();
+                chosen.restrict(e, &[d]);
+                case.push((e, d));
+            }
+            if chosen.check().is_ok() {
+                let mut candidate = inner.clone();
+                candidate.restrict(&chosen);
+                if candidate.any() {
+                    stops.cases.insert(case);
+                }
+            }
         }
-        items(bits).nth(index) == Some(&[1][..])
     }
 
     pub fn check(
@@ -358,16 +390,7 @@ impl Row<'_> {
                 )?;
             }
             let types = variables(&body.boundary, args, results);
-            if !self.promised(&types) {
-                stops.inherit(&body.stops, &types);
-                let b = &body.boundary;
-                stops.always |= !b.entry.is_empty()
-                    || !b.scope.constraints.is_empty()
-                    || b.scope
-                        .lengths
-                        .iter()
-                        .any(|l| !matches!(l, Length::Open(None)));
-            }
+            self.body_stops(body, &types, &checks.elements, &mut stops);
         }
         Ok((checks, stops))
     }
@@ -398,13 +421,22 @@ fn variables(b: &Boundary, args: &[Type], results: &[Type]) -> Vec<Element> {
 pub(super) struct Stops {
     always: bool,
     dependent: Vec<(&'static str, Element, Element)>,
+    cases: std::collections::HashSet<Vec<(Element, DType)>>,
 }
 impl Stops {
     pub fn any(&self) -> bool {
-        self.always || !self.dependent.is_empty()
+        self.always || !self.dependent.is_empty() || !self.cases.is_empty()
     }
-    // Only a cast can depend on two different variables.
     pub fn restrict(&mut self, choices: &Choices) {
+        self.cases.retain(|case| {
+            case.iter().enumerate().all(|(i, &(e, dtype))| {
+                choices.any(e, |t| t == dtype)
+                    && case[..i]
+                        .iter()
+                        .all(|&(other, t)| t == dtype || !choices.same(e, other))
+            })
+        });
+        // Only a cast can depend on two different arithmetic operands.
         self.dependent.retain(|&(op, x, y)| {
             choices.any(x, |a| {
                 if choices.same(x, y) {
@@ -430,6 +462,10 @@ impl Stops {
             _ => e,
         };
         self.always |= other.always;
+        for case in &other.cases {
+            self.cases
+                .insert(case.iter().map(|&(e, d)| (map(e), d)).collect());
+        }
         for &(op, a, b) in &other.dependent {
             self.add(op, map(a), map(b))
         }
