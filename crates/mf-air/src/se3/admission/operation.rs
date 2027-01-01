@@ -212,7 +212,7 @@ impl Row<'_> {
                     .iter()
                     .map(|c| c.boundary.clone())
                     .collect::<Vec<_>>();
-                checks = ctrl.check(args, results, &children, literal)?;
+                checks = ctrl.check_row(args, results, &children, literal, &caller.scope)?;
                 stops.always |= checks.can_stop();
             } else {
                 stops.always |= special(name, args, results, self.settings)?

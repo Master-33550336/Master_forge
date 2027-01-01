@@ -229,7 +229,7 @@ impl Builder {
             })
             .collect::<Vec<_>>();
         let state_fields = [list(&states), list(&starts), list(&resets)];
-        region::header(
+        let mut sources = region::header(
             &boundary,
             &parameters,
             state_fields.each_ref().map(Vec::as_slice),
@@ -316,7 +316,8 @@ impl Builder {
             } else {
                 None
             };
-            let (_, stops) = row.check(&args, &results, &boundary, literal)?;
+            let (checks, stops) = row.check(&args, &results, &boundary, literal)?;
+            sources.admit(&args, &results, &settings, &checks)?;
             let value = if name == "const"
                 && let Some(Setting::Literal(bytes)) = &settings[0]
                 && let Type::Tensor(
@@ -360,6 +361,7 @@ impl Builder {
             }
             nodes.push(d)
         }
+        sources.finish()?;
         let mut observations = r
             .interface
             .observations

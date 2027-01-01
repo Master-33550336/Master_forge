@@ -1573,3 +1573,123 @@ fn parameter_and_yield_errors_point_to_the_port() {
         );
     }
 }
+
+#[test]
+fn reader_refuses_an_unbound_fresh_length_at_a_call() {
+    let precision = t(&[&s(0, &[&e(1)]), &e(0), &e(0)]);
+    let axis = t(&[&s(0, &[&n(0)]), &e(1)]);
+    let x = t(&[&s(0, &[&precision, &t(&[&axis])]), &e(0), &e(0)]);
+    let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+    let input = t(&[&e(1), p.digest(), &n(0)]);
+    let region = |length: &[u8], source: &[u8]| {
+        Record::encode(
+            Tag::Region,
+            &[
+                &t(&[&x]),
+                &t(&[&t(&[length]), &n(0)]),
+                &n(0),
+                &n(0),
+                &n(0),
+                &t(&[&t(&[&e(0)]), &n(0)]),
+                &t(&[&t(&[&x, source])]),
+            ],
+        )
+        .unwrap()
+    };
+    let open = s(0, &[&e(0)]);
+    let child = region(&open, &input);
+    let m = se3::meaning("core.ctrl/call@1").unwrap();
+    let node = Record::encode(
+        Tag::Node,
+        &[
+            m.digest(),
+            &t(&[&x]),
+            &t(&[&n(0), &e(0)]),
+            &t(&[child.digest()]),
+            &t(&[&input]),
+        ],
+    )
+    .unwrap();
+    let output = t(&[&e(2), node.digest(), &n(0)]);
+    let encode = |decl: &[u8]| {
+        let root = region(decl, &output);
+        se3::assemble(
+            *root.digest(),
+            &[m.clone(), p.clone(), node.clone(), child.clone(), root],
+        )
+        .unwrap()
+        .encode()
+    };
+    se3::read_program(&encode(&open), &[pin()]).unwrap();
+    let fresh = s(1, &[&t(&[&s(1, &[&n(0)]), &e(0)])]);
+    let bytes = encode(&fresh);
+    let err = se3::read_program(&bytes, &[pin()]).unwrap_err();
+    assert_eq!((err.name, err.reason), ("ShapeMismatch", "unbound length"));
+    assert_eq!(err.source.unwrap().binder, Some(0));
+    assert_eq!(
+        err.offset,
+        bytes
+            .windows(node.bytes().len())
+            .position(|b| b == node.bytes())
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_bad_yield_precedes_a_key_among_map_constants() {
+    use mf_air::v3_types::*;
+    let key = Port {
+        ty: Type::Key("threefry2x32".into(), 1),
+        ..scalar(DType::F32)
+    };
+    let mut body = identity(scalar(DType::I64));
+    body.parameters.push(key.clone());
+    let value = vector(DType::I64, &[Dim::Literal(2)]);
+    let mut root = identity(value.clone());
+    root.parameters.push(key);
+    root.rows.push(se3::Node {
+        operation: "core.ctrl/map@1".into(),
+        children: vec![0],
+        inputs: vec![se3::Input::Parameter(0), se3::Input::Parameter(1)],
+        attributes: Attributes {
+            settings: vec![
+                Some(Setting::Number(DType::U64, n(1).to_vec())),
+                Some(Setting::Number(DType::U8, vec![0])),
+            ],
+            instance: None,
+        },
+        results: vec![value],
+    });
+    root.yields[0].1 = se3::Input::Result(0, 0);
+    let mut d = se3::Program {
+        regions: vec![body, root],
+    };
+    refuse(&d, "KeyReused", "key");
+    d.regions[1].yields[0].0 = scalar(DType::I64);
+    refuse(&d, "ShapeMismatch", "shape");
+}
+
+#[test]
+fn a_missing_length_source_precedes_the_next_submitted_row() {
+    use mf_air::v3_types::*;
+    let x = vector(DType::F32, &[Dim::Length(0)]);
+    let mut root = identity(x.clone());
+    root.scope.lengths.push(Length::Fresh(Range {
+        low: Dim::Literal(0),
+        high: None,
+    }));
+    root.rows.push(se3::Node {
+        operation: "core.tensor/add@1".into(),
+        inputs: vec![se3::Input::Parameter(0); 2],
+        results: vec![x],
+        ..Default::default()
+    });
+    root.rows.push(se3::Node::default());
+    refuse(
+        &se3::Program {
+            regions: vec![root],
+        },
+        "ShapeMismatch",
+        "unbound length",
+    );
+}

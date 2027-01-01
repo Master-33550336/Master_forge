@@ -46,7 +46,8 @@ impl Values {
         }
         Ok(p.ty.clone())
     }
-    fn check(&self) -> Result<()> {
+    fn check(&self, sources: &RowSources<'_>) -> Result<()> {
+        sources.check_constants()?;
         if self
             .0
             .values()
@@ -54,6 +55,7 @@ impl Values {
         {
             return Err(error("KeyReused", "key"));
         }
+        sources.check_token_constants()?;
         if self
             .0
             .values()
@@ -72,19 +74,19 @@ fn data(ports: &[Port]) -> Vec<Type> {
         .collect()
 }
 
-pub(super) fn header(
-    b: &Boundary,
+pub(super) fn header<'a>(
+    b: &'a Boundary,
     params: &[Port],
     state_fields: [&[u8]; 3],
     yields: usize,
     observations: usize,
-) -> Result<()> {
-    b.scope.validate(&b.entry)?;
+) -> Result<RowSources<'a>> {
+    b.scope.validate_scope(&b.entry)?;
     ports::states(state_fields, params)?;
     if yields == 0 || observations != yields {
         return Err(count());
     }
-    Ok(())
+    Ok(b.scope.rows_with_entry(&b.entry)?)
 }
 
 pub(super) fn check(
@@ -134,14 +136,13 @@ pub(super) fn check(
         }
     }
     summary.token = next.is_some();
-    header(
+    let mut sources = header(
         b,
         &ps,
         [field(bytes, 3), field(bytes, 4), field(bytes, 5)],
         ys.len(),
         items(field(interface, 0)).count(),
     )?;
-    let mut sources = b.scope.rows_with_entry(&b.entry)?;
     let mut variables = BTreeSet::new();
     for d in nodes {
         let k = (Tag::Node, *d);
@@ -285,7 +286,7 @@ pub(super) fn check(
         }
     }
     ports::state_links(field(bytes, 3), &ps, &ys)?;
-    values.check()?;
+    values.check(&sources)?;
     let mut n = 0;
     for p in b
         .parameters
