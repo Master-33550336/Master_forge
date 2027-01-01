@@ -2075,3 +2075,114 @@ fn state_read_compares_each_result_with_its_part_in_order() {
     assert_eq!(read(&batch, &wrapped), mismatch);
     assert_eq!(read(&time, &wrapped), Err(("StateMisused", "state")));
 }
+
+// One variable shared by every operand and result. Build the strict chain
+// independently of the writer so a wrong token decision is observable.
+fn element_rows(rows: &[(&str, bool)]) -> Vec<u8> {
+    let x = port(&s(1, &[&n(0)]), &e(0));
+    let token = t(&[&s(2, &[&e(0)]), &e(0), &e(0)]);
+    let mut params = vec![x.as_slice()];
+    let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+    let input = t(&[&e(1), p.digest(), &n(0)]);
+    let q = Record::encode(Tag::Parameter, &[&n(1), &token]).unwrap();
+    let mut chain = t(&[&e(1), q.digest(), &n(0)]);
+    let mut records = vec![p, q];
+    let mut exits = vec![];
+    for &(op, strict) in rows {
+        let m = se3::meaning(op).unwrap();
+        let mut args = vec![input.as_slice(); if op == "core.scalar/sqrt@1" { 1 } else { 2 }];
+        let mut results = vec![x.as_slice()];
+        if strict {
+            args.push(&chain);
+            results.push(&token);
+        }
+        let row = Record::encode(
+            Tag::Node,
+            &[
+                m.digest(),
+                &t(&results),
+                &t(&[&n(0), &e(0)]),
+                &n(0),
+                &t(&args),
+            ],
+        )
+        .unwrap();
+        exits.push(t(&[&x, &t(&[&e(2), row.digest(), &n(0)])]));
+        if strict {
+            chain = t(&[&e(2), row.digest(), &n(1)]);
+        }
+        records.push(row);
+    }
+    if rows.iter().any(|r| r.1) {
+        params.push(&token);
+        exits.push(t(&[&token, &chain]));
+    }
+    let root = Record::encode(
+        Tag::Region,
+        &[
+            &t(&params),
+            &t(&[&n(0), &n(0)]),
+            &n(0),
+            &n(0),
+            &n(0),
+            &t(&[&t(&vec![e(0).as_slice(); exits.len()]), &n(0)]),
+            &t(&exits.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+        ],
+    )
+    .unwrap();
+    let id = *root.digest();
+    records.push(root);
+    se3::assemble(id, &records).unwrap().encode()
+}
+
+#[test]
+fn element_choices_must_satisfy_every_row_before_the_strict_chain() {
+    let sqrt = ("core.scalar/sqrt@1", false);
+    let modulo = ("core.scalar/mod@1", true);
+    let add = ("core.scalar/add@1", true);
+    let control = element_rows(&[add, modulo]);
+    assert_eq!(
+        se3::read_program(&control, &[pin()]).unwrap_err().reason,
+        "open program"
+    );
+    for rows in [[sqrt, modulo], [modulo, sqrt], [sqrt, (modulo.0, false)]] {
+        let bytes = element_rows(&rows);
+        let error = se3::read_program(&bytes, &[pin()]).unwrap_err();
+        assert_eq!((error.name, error.reason), ("Unsupported", "element type"));
+        assert_eq!(
+            se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap_err(),
+            error
+        );
+    }
+}
+
+#[test]
+fn element_choices_can_make_an_earlier_add_non_stopping() {
+    let bytes = element_rows(&[("core.scalar/add@1", false), ("core.scalar/sqrt@1", false)]);
+    let checked = se3::read_regions(&bytes, &[pin()], &Default::default()).unwrap();
+    assert!(!checked.values().next().unwrap().can_stop);
+}
+
+#[test]
+fn element_choices_include_unused_rows_and_recheck_after_pruning() {
+    use mf_air::v3_types::*;
+    let mut x = scalar(DType::F32);
+    let Type::Tensor(p, _) = &mut x.ty else {
+        unreachable!()
+    };
+    p.element = Element::Variable(0);
+    let mut r = identity(x.clone());
+    for op in ["core.scalar/mod@1", "core.scalar/sqrt@1"] {
+        r.rows.push(se3::Node {
+            operation: op.into(),
+            inputs: vec![se3::Input::Parameter(0); if r.rows.is_empty() { 2 } else { 1 }],
+            results: vec![x.clone()],
+            ..Default::default()
+        });
+    }
+    r.yields[0].1 = se3::Input::Result(0, 0);
+    let mut program = se3::Program { regions: vec![r] };
+    refuse(&program, "Unsupported", "element type");
+    program.regions[0].rows[0].operation = "core.scalar/add@1".into();
+    refuse(&program, "DefinitionInvalid", "binders");
+}

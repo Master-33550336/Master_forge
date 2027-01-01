@@ -11,6 +11,8 @@ pub(super) const LOCAL: u64 = 65536;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
     pub bindings: Vec<Dim>,
+    // Actual elements in formal variable order, for region admission.
+    pub(crate) elements: Vec<Element>,
     pub guards: Vec<(Constraint, Fault)>,
     /// Entry guards run only on visits to this child.
     pub children: Vec<Checks>,
@@ -541,6 +543,7 @@ impl Boundary {
         for (x, y) in pairs {
             matcher.pair(x, y, &mut out)?;
         }
+        out.elements = matcher.elements.into_values().map(|p| p.element).collect();
         for (i, l) in self.scope.lengths.iter().enumerate() {
             match l {
                 Length::Open(Some(r)) => {
@@ -849,6 +852,7 @@ impl Signature {
             y.walk_axes(|_, d| caller.check_axes(std::slice::from_ref(d), entry))?;
             matcher.pair(x, y, &mut out)?;
         }
+        out.elements = matcher.elements.into_values().map(|p| p.element).collect();
         for (ty, v) in self.settings.iter().zip(settings) {
             if let (SettingType::Length(k), Some(Setting::Length(x))) = (ty, v) {
                 caller.check_axes(std::slice::from_ref(x), entry)?;

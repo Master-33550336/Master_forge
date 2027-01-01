@@ -226,6 +226,7 @@ impl Row<'_> {
         results: &[Type],
         caller: &Boundary,
         literal: Option<i128>,
+        choices: &mut Choices,
     ) -> Result<(Checks, Stops)> {
         let name = text(field(self.m, 2));
         let rule = field(self.m, 6);
@@ -237,6 +238,9 @@ impl Row<'_> {
             &caller.entry,
             self.body.map(|body| &body.producers),
         )?;
+        for (formal, &actual) in self.sig.elements.iter().zip(&checks.elements) {
+            choices.restrict(actual, &formal.domain);
+        }
         let mut stops = Stops {
             always: checks.can_stop(),
             ..Stops::default()
@@ -249,6 +253,14 @@ impl Row<'_> {
                     .map(|c| (&c.boundary, &c.producers))
                     .collect::<Vec<_>>();
                 checks = ctrl.check_regions(args, results, &children, literal, &caller.scope)?;
+                for (child, binding) in self.children.iter().zip(&checks.children) {
+                    for (&k, domain) in &child.choices.domains {
+                        choices.restrict(
+                            *binding.elements.get(k as usize).ok_or_else(element)?,
+                            domain,
+                        );
+                    }
+                }
                 stops.always |= checks.can_stop();
             } else {
                 stops.always |= special(name, args, results, self.settings)?
@@ -257,10 +269,8 @@ impl Row<'_> {
                 "0" => (),
                 "1" => stops.always = true,
                 "children" => {
-                    for child in &self.children {
-                        let ports = if name == "cond" { &args[1..] } else { args };
-                        let vars = variables(&child.boundary, ports, results);
-                        stops.inherit(&child.stops, &vars);
+                    for (child, binding) in self.children.iter().zip(&checks.children) {
+                        stops.inherit(&child.stops, &binding.elements);
                     }
                 }
                 "cast" | "integers" => {
@@ -338,6 +348,42 @@ fn variables(b: &Boundary, args: &[Type], results: &[Type]) -> Vec<Element> {
     vars
 }
 
+// Each signature lists independent domains. Repeated occurrences already
+// bind to one element in Match, so the intersection factors by variable.
+// Keep only constrained slots, never enumerate the Cartesian product.
+#[derive(Default, Clone)]
+pub(super) struct Choices {
+    domains: BTreeMap<u64, Vec<DType>>,
+    empty: bool,
+}
+impl Choices {
+    fn restrict(&mut self, actual: Element, domain: &[DType]) {
+        match actual {
+            Element::Concrete(t) => self.empty |= !domain.contains(&t),
+            Element::Variable(k) => {
+                let left = self.domains.entry(k).or_insert_with(|| domain.to_vec());
+                left.retain(|d| domain.contains(d));
+                self.empty |= left.is_empty();
+            }
+        }
+    }
+    pub fn check(&self) -> Result<()> {
+        if self.empty { Err(element()) } else { Ok(()) }
+    }
+    fn any(&self, e: Element, mut f: impl FnMut(DType) -> bool) -> bool {
+        match e {
+            Element::Concrete(t) => f(t),
+            Element::Variable(k) => self
+                .domains
+                .get(&k)
+                .map_or(decode::DTYPES, Vec::as_slice)
+                .iter()
+                .copied()
+                .any(f),
+        }
+    }
+}
+
 // A body may be strict for just some of the element choices. Keep that
 // dependence through child calls, so a float use need not carry its token.
 #[derive(Default, Clone)]
@@ -348,6 +394,18 @@ pub(super) struct Stops {
 impl Stops {
     pub fn any(&self) -> bool {
         self.always || !self.dependent.is_empty()
+    }
+    // Only a cast can depend on two different variables.
+    pub fn restrict(&mut self, choices: &Choices) {
+        self.dependent.retain(|&(op, x, y)| {
+            choices.any(x, |a| {
+                if x == y {
+                    arithmetic_fault(op, a, a).is_some()
+                } else {
+                    choices.any(y, |b| arithmetic_fault(op, a, b).is_some())
+                }
+            })
+        });
     }
     fn add(&mut self, op: &'static str, x: Element, y: Element) {
         if let (Element::Concrete(a), Element::Concrete(b)) = (x, y) {

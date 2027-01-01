@@ -109,6 +109,7 @@ fn strict() -> Port {
 struct Builder {
     records: BTreeMap<Key, Record>,
     boundaries: BTreeMap<Digest, region::Summary>,
+    retained: BTreeMap<Digest, region::Summary>,
     signatures: BTreeMap<Digest, Signature>,
     ids: BTreeMap<usize, Digest>,
 }
@@ -176,6 +177,10 @@ impl Builder {
         let mut summary = self.boundaries[&id].clone();
         summary.token = true;
         self.boundaries.insert(new, summary);
+        if let Some(mut retained) = self.retained.get(&id).cloned() {
+            retained.token = true;
+            self.retained.insert(new, retained);
+        }
         Ok(new)
     }
 
@@ -241,16 +246,18 @@ impl Builder {
         let mut takes_token = false;
         let mut nodes = vec![];
         let mut literals = vec![];
-        let resolve = |source: Input, nodes: &[Digest]| -> Result<(Reference, Type)> {
+        let mut prepared = vec![];
+        let mut choices = operation::Choices::default();
+        let resolve = |source: Input, nodes: &[Digest]| -> Result<Reference> {
             Ok(match source {
-                Input::Parameter(i) => (
-                    Reference((Tag::Parameter, *ids.get(i).ok_or_else(dangling)?), 0),
-                    r.parameters[i].ty.clone(),
-                ),
-                Input::Result(i, k) => (
-                    Reference((Tag::Node, *nodes.get(i).ok_or_else(dangling)?), k),
-                    r.rows[i].results.get(k).ok_or_else(dangling)?.ty.clone(),
-                ),
+                Input::Parameter(i) => {
+                    Reference((Tag::Parameter, *ids.get(i).ok_or_else(dangling)?), 0)
+                }
+                Input::Result(i, k) => {
+                    let d = *nodes.get(i).ok_or_else(dangling)?;
+                    r.rows[i].results.get(k).ok_or_else(dangling)?;
+                    Reference((Tag::Node, d), k)
+                }
             })
         };
         for n in &r.rows {
@@ -300,12 +307,14 @@ impl Builder {
                 body: (tag(semantics) == 2).then(|| &self.boundaries[&digest(arg(semantics, 0))]),
             };
             row.counts(n.inputs.len(), n.results.len())?;
-            let mut refs = vec![];
             let mut args = vec![];
             for &source in &n.inputs {
-                let (reference, ty) = resolve(source, &nodes)?;
-                refs.push(reference.bytes());
-                args.push(ty)
+                let port = match source {
+                    Input::Parameter(i) => r.parameters.get(i),
+                    Input::Result(i, k) if i < prepared.len() => r.rows[i].results.get(k),
+                    Input::Result(..) => None,
+                };
+                args.push(port.ok_or_else(dangling)?.ty.clone());
             }
             for port in &n.results {
                 ports::check(port, ports::Place::result(name), &boundary)?;
@@ -316,7 +325,7 @@ impl Builder {
             } else {
                 None
             };
-            let (checks, stops) = row.check(&args, &results, &boundary, literal)?;
+            let (checks, stops) = row.check(&args, &results, &boundary, literal, &mut choices)?;
             sources.admit(&args, &results, &settings, &checks)?;
             let value = if name == "const"
                 && let Some(Setting::Literal(bytes)) = &settings[0]
@@ -335,10 +344,22 @@ impl Builder {
             };
             literals.push(value);
             let effects = field(m, 8);
-            let required = stops.any()
-                || field(effects, 2) == [0]
+            let forced = field(effects, 2) == [0]
                 || items(field(effects, 0)).next().is_some()
                 || row.children.iter().any(|c| c.token);
+            prepared.push((*op.digest(), attributes, children, stops, forced));
+        }
+        sources.finish()?;
+        // Later rows can narrow an earlier row to non-stopping choices.
+        // Wait until all submitted rows have contributed before encoding.
+        for (n, (op, attributes, children, mut stops, forced)) in r.rows.iter().zip(prepared) {
+            stops.restrict(&choices);
+            let required = forced || stops.any();
+            let mut refs = n
+                .inputs
+                .iter()
+                .map(|&src| Ok(resolve(src, &nodes)?.bytes()))
+                .collect::<Result<Vec<_>>>()?;
             let mut out = n.results.clone();
             if required {
                 out.push(strict());
@@ -349,7 +370,7 @@ impl Builder {
             let d = self.insert(Record::encode(
                 Tag::Node,
                 &[
-                    op.digest(),
+                    &op,
                     &p.ports(&out)?,
                     &attributes,
                     &list(&children),
@@ -357,11 +378,10 @@ impl Builder {
                 ],
             )?);
             if required {
-                chain = Reference((Tag::Node, d), results.len())
+                chain = Reference((Tag::Node, d), n.results.len())
             }
             nodes.push(d)
         }
-        sources.finish()?;
         let mut observations = r
             .interface
             .observations
@@ -379,7 +399,7 @@ impl Builder {
             if ports::strict(&port.ty) {
                 return Err(order());
             }
-            let (id, _) = resolve(*source, &nodes)?;
+            let id = resolve(*source, &nodes)?;
             yields.push(tuple(&[&p.port(port)?, &id.bytes()]));
         }
         if takes_token {
@@ -413,10 +433,32 @@ impl Builder {
             &nodes,
             &entries,
             &self.signatures,
-            &self.boundaries,
+            |d| &self.boundaries[d],
             root,
             None,
         )?;
+        // A retained row's token must still be right without the constraints
+        // of dropped rows, including dropped rows in a child (§6.3).
+        if summary.polymorphic {
+            let kept = rows(entries[&(Tag::Region, id)], &entries)?;
+            let retained = region::check(
+                id,
+                &kept,
+                &entries,
+                &self.signatures,
+                |d| self.retained.get(d).unwrap_or(&self.boundaries[d]),
+                root,
+                None,
+            )
+            .map_err(|e| {
+                if e.name == "OrderMismatch" {
+                    error("DefinitionInvalid", "binders")
+                } else {
+                    e
+                }
+            })?;
+            self.retained.insert(id, retained);
+        }
         if first && !r.scope.lengths.is_empty() {
             let mut order = numbers::Order::default();
             for port in &r.parameters {
