@@ -254,6 +254,27 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
         ..Default::default()
     };
     match site {
+        "repeated-list" | "sorted-set" => {
+            let mut data = value("u64", args[1]);
+            let n = unsigned(&data);
+            let mut item = unhex(args[2]);
+            let size = (item.len() as u64).to_le_bytes();
+            // Only the final divisor differs in the ordered constraint sets.
+            let mut divisors = Vec::new();
+            if site == "sorted-set" {
+                divisors.extend((1..=n).map(u64::to_le_bytes));
+                divisors.sort_unstable();
+            }
+            for i in 0..n {
+                if site == "sorted-set" {
+                    let offset = item.len() - 8;
+                    item[offset..].copy_from_slice(&divisors[i as usize]);
+                }
+                data.extend_from_slice(&size);
+                data.extend_from_slice(&item);
+            }
+            assert_eq!(Value::read(args[0], &data)?.encode(), data);
+        }
         "split" => uses::split(args)?,
         "closure" => exchange::replay_closure(&value("exchange", args[0]))?,
         "counted" => {
@@ -411,7 +432,9 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
             settings::check(&m, &sig, &attr, &[], &scope, &[], false)?;
         }
         "state_read" | "state_out" | "index" | "stack" => {
-            operation::special(site, &types(args[0]), &types(args[1]), &[])?;
+            let mut choices = operation::Choices::default();
+            operation::special(site, &types(args[0]), &types(args[1]), &[], &mut choices)?;
+            choices.check()?;
         }
         "map" | "scan" | "while" | "arms" => {
             let mut children = vec![Boundary {
@@ -474,6 +497,15 @@ fn local_corpus() {
         };
         let got = if *site == "rotate" {
             uses::rotate(args)
+        } else if *site == "limit" {
+            let n = unsigned(&value("u64", args[1]));
+            let bound = wire::limit_named(args[0]);
+            let inside = if args[0] == "minimum_delay" {
+                n >= bound
+            } else {
+                n <= bound
+            };
+            u8::from(inside).to_string()
         } else {
             check(site, args).map_or_else(
                 |e| format!("{}/{}", e.name, e.reason),
