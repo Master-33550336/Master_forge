@@ -150,12 +150,45 @@ fn rights(args: &[&str]) -> Result<()> {
     rights.check(&entries, &checked)
 }
 
+fn wrapper(args: &[&str]) -> Result<()> {
+    let root = digest(&value("digest", args[1]));
+    let fold = meaning("core.key/fold_in@1").unwrap();
+    let mut records = vec![
+        fold.clone(),
+        meaning("core.key/key_open@1").unwrap().clone(),
+        meaning("core.ctrl/call@1").unwrap().clone(),
+    ];
+    for raw in &args[2..] {
+        let (kind, data) = raw.split_once('=').unwrap();
+        let tag = match kind {
+            "parameter" => Tag::Parameter,
+            "node" => Tag::Node,
+            "region" => Tag::Region,
+            _ => panic!("invalid input record"),
+        };
+        let b = value(kind, data);
+        let record = Record::encode(tag, &items(&b).skip(1).collect::<Vec<_>>())?;
+        assert_eq!(b, record.bytes());
+        records.push(record);
+    }
+    let bytes = assemble(root, &records)?.encode();
+    let mut rights = Approvals::default();
+    rights.promises.insert(*fold.digest());
+    if args[0] == "1" {
+        rights.keys.insert(*fold.digest());
+    }
+    let pin = Pin::new(PROFILE, Some(*schema()), Codec::Se3)?;
+    read_with_approvals(&bytes, &[pin], &rights)?;
+    Ok(())
+}
+
 fn check(site: &str, args: &[&str]) -> Result<()> {
     let scope = Scope {
         lengths: vec![Length::Open(None); 3],
         ..Default::default()
     };
     match site {
+        "wrapper" => wrapper(args)?,
         "definition" => {
             claims::definition(&value("meaning", args[0]))?;
         }
