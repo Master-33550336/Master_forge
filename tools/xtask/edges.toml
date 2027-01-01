@@ -19,6 +19,7 @@ text = "none"
 members = ["mf-types"]
 allowed = []
 external = ["blake3"]
+tests = ["serde_json"]
 
 [row.mf-air]
 text = "mf-types"
@@ -99,7 +100,10 @@ external = []
 
 [row.workers]
 text = "mf-types, mf-wire and only required safe mf-air or mf-check, plus private worker shims. No privileged library or controller dependency"
-members = ["mf-worker", "mf-eve"]
+members = [
+    "mf-worker", "mf-eve",
+    "mf-import", "mf-data", "mf-solver", "mf-proof", "mf-proof-judge", "mf-phone-diagnostic",
+]
 allowed = ["mf-types", "mf-wire", "mf-worker"]
 external = []
 tests = ["mf-reference"]
@@ -135,6 +139,7 @@ tests = ["mf-client", "mf-sdk"]
 
 # Frozen files outside every package, and who may embed them as data.
 [data]
+"schemas/contracts" = ["mf-types"]
 "schemas/inventory" = ["mf-air", "mf-client", "mf-reference", "mf-eve", "proposal-harness"]
 "schemas/ops" = ["mf-air", "mf-client", "proposal-harness"]
 "schemas/library" = ["mf-air", "mf-client", "mf-sdk", "proposal-harness"]
@@ -160,9 +165,9 @@ links = ["blake3:static=blake3_neon", "libsqlite3-sys:static=sqlite3"]
 imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 
 [build.generated]
-"crates/mf-wire/contract.proto" = "4ef541ba7837f27a7811d5ae28faba1db54779b20a81f8e1496fca2d9e2ebce4"
-"crates/mf-wire/generated/forge.v1.rs" = "41656a53d44895ac7b29c42965084ed1339e726478eac2ae39c632863969828b"
-"crates/mf-wire/generated/schema.bin" = "fa442ccbcc2d966c1caf752705a4ca42fd29341cd7d673c569ebb492463a7b86"
+"crates/mf-wire/contract.proto" = "5f629b71fe2a48c563fc0dab46f67f3837b4edf38e4622e4fde6f799b95d77e6"
+"crates/mf-wire/generated/forge.v1.rs" = "c2392d23efa09c0d9db7553e84f895d259b226ff9cd040b3c3381028476ae511"
+"crates/mf-wire/generated/schema.bin" = "c4d1db2e75c6a19661733b06d2edf1331dcb4a6a057519bc0d896e348dfc6d4d"
 
 # Upper bound on third-party features across the locked host graph.
 [build.features]
