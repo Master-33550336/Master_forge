@@ -12,7 +12,26 @@ type Step<T> = std::result::Result<T, Stop>;
 enum Stop {
     Excluded,
     Check(Dependency, Error),
-    Exhausted,
+    Exhausted(Option<Bound>),
+}
+#[derive(Debug)]
+enum Bound {
+    Lower,
+    Upper,
+}
+impl Stop {
+    fn site(self, site: RuleSite) -> Self {
+        match self {
+            Stop::Check(d, e) => Stop::Check(d, e.site(site)),
+            other => other,
+        }
+    }
+    fn at_bound(self, bound: Bound) -> Self {
+        match self {
+            Stop::Exhausted(_) => Stop::Exhausted(Some(bound)),
+            other => other,
+        }
+    }
 }
 
 fn invalid() -> Error {
@@ -132,7 +151,7 @@ struct Meter {
 impl Meter {
     fn charge(&mut self) -> Step<()> {
         if self.used == self.cap {
-            return Err(Stop::Exhausted);
+            return Err(Stop::Exhausted(None));
         }
         self.used += 1;
         Ok(())
@@ -439,7 +458,7 @@ pub(super) fn body_results(sig: &Signature, n: usize, emit: Option<&Expr>) -> Re
     }) {
         Ok(()) => Ok(()),
         Err(Stop::Check(_, e)) => Err(e),
-        Err(Stop::Exhausted) => Err(exhausted()),
+        Err(Stop::Exhausted(_)) => Err(exhausted()),
         Err(Stop::Excluded) => unreachable!(),
     }
 }

@@ -211,14 +211,16 @@ pub(super) fn child_count(sig: &Signature, n: usize) -> Result<()> {
     }
 }
 impl Row<'_> {
-    fn arity(&self, e: &Expr) -> Result<usize> {
-        table::arity(e, self.settings).map_err(|err| {
-            if err.name == "DefinitionInvalid" {
-                count()
-            } else {
-                err
-            }
-        })
+    fn arity(&self, e: &Expr, expected: usize, site: RuleSite) -> Result<()> {
+        table::arity(e, self.settings)
+            .and_then(|n| if n == expected { Ok(()) } else { Err(count()) })
+            .map_err(|err| {
+                if err.name == "DefinitionInvalid" {
+                    count().site(site)
+                } else {
+                    err.site(site)
+                }
+            })
     }
     pub fn counts(&self, args: usize, results: usize) -> Result<()> {
         let sig = self.sig;
@@ -235,7 +237,10 @@ impl Row<'_> {
             Some(ResultRule::Group(k)) => results
                 .checked_sub(sig.results.len() - 1)
                 .is_some_and(|x| x as u64 >= *k),
-            Some(ResultRule::Repeat(_, e)) => self.arity(e)? == results,
+            Some(ResultRule::Repeat(_, e)) => {
+                self.arity(e, results, RuleSite::Repeat)?;
+                true
+            }
             _ => results == sig.results.len(),
         } {
             return Err(count());
@@ -243,9 +248,8 @@ impl Row<'_> {
         let rule = field(self.m, 6);
         if tag(rule) == 3
             && let Some(e) = table::emit_count(arg(rule, 0))?
-            && self.arity(&e)? != data_results(sig, results)
         {
-            return Err(count());
+            self.arity(&e, data_results(sig, results), RuleSite::EmitCount)?;
         }
         Ok(())
     }

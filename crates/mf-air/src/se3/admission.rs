@@ -32,6 +32,7 @@ impl From<Refusal> for Error {
             name: e.kind,
             reason: e.reason,
             offset: 0,
+            place: vec![],
             source: Some(Box::new(e)),
         }
     }

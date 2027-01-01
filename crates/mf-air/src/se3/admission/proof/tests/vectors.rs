@@ -93,7 +93,7 @@ pub(in crate::se3::admission::proof) fn stopped<T>(r: Step<T>) -> String {
     match r {
         Ok(_) | Err(Stop::Excluded) => "accept".into(),
         Err(Stop::Check(_, e)) => answer::<()>(Err(e)),
-        Err(Stop::Exhausted) => answer::<()>(Err(exhausted())),
+        Err(Stop::Exhausted(_)) => answer::<()>(Err(exhausted())),
     }
 }
 fn evaluate(c: &Case, all: &Cases) -> String {

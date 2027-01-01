@@ -53,7 +53,7 @@ fn test(p: &Plan, cap: u64) -> (Result<()>, u64) {
     let answer = match p.prove(&mut meter) {
         Ok(()) => Ok(()),
         Err(Stop::Check(_, e)) => Err(e),
-        Err(Stop::Exhausted) => Err(exhausted()),
+        Err(Stop::Exhausted(_)) => Err(exhausted()),
         Err(Stop::Excluded) => panic!(),
     };
     (answer, meter.used)
@@ -101,7 +101,10 @@ fn view(digits: Vec<(Expr, Expr)>) -> Instruction {
 fn bad_expr(bad: Expr, good: Expr, name: &'static str, reason: &'static str) {
     let sig = empty();
     let mut p = plan(&sig);
-    let expected = Err(error(name, reason));
+    let expected = match name {
+        "NegativeRangeEnd" | "LimitExceeded" => error(name, reason).site(RuleSite::Range),
+        _ => error(name, reason),
+    };
     for e in [choose(yes(), good.clone(), bad.clone()), good] {
         p.instructions = vec![Instruction::Let(e)];
         assert_eq!(prove(&p), Ok(()));
@@ -117,16 +120,16 @@ fn bad_expr(bad: Expr, good: Expr, name: &'static str, reason: &'static str) {
     ))];
     assert_eq!(prove(&p), Ok(()));
     p.instructions = vec![Instruction::Let(bad.clone())];
-    assert_eq!(prove(&p), expected);
+    assert_eq!(prove(&p), Err(expected.clone()));
     let wrapped = Expr::Count(boxed(List(ExprType::Int, vec![bad])));
     p.instructions.clear();
     p.repeat = Some(&wrapped);
-    assert_eq!(prove(&p), expected);
+    assert_eq!(prove(&p), Err(expected.clone().site(RuleSite::Repeat)));
     p.repeat = None;
     p.emit = Some(wrapped.clone());
-    assert_eq!(prove(&p), expected);
+    assert_eq!(prove(&p), Err(expected.clone().site(RuleSite::EmitCount)));
     p.reduction = p.emit.take();
-    assert_eq!(prove(&p), expected);
+    assert_eq!(prove(&p), Err(expected.clone()));
 }
 #[test]
 fn reached_failures_keep_the_child_and_field_order() {
@@ -297,7 +300,11 @@ fn setting_conversions_are_at_the_read() {
             if value == MAX {
                 assert!(r.eval(&Slot(0)).is_ok())
             } else {
-                assert!(matches!(r.eval(&Slot(0)),Err(Stop::Check(_,e)) if e==error(name,reason)))
+                let mut expected = error(name, reason);
+                if matches!(setting, SettingType::Numbers(_)) {
+                    expected = expected.site(RuleSite::Member(1));
+                }
+                assert!(matches!(r.eval(&Slot(0)),Err(Stop::Check(_,e)) if e==expected))
             }
         }
         assert_eq!(prove(&p), Ok(()));
@@ -323,7 +330,14 @@ fn views_admit_products_and_compare_the_last_address_without_wrap() {
         p.instructions.push(view(
             digits.into_iter().map(|(x, y)| (Int(x), Int(y))).collect(),
         ));
-        assert_eq!(prove(&p), if safe { Ok(()) } else { Err(invalid()) });
+        assert_eq!(
+            prove(&p),
+            if safe {
+                Ok(())
+            } else {
+                Err(invalid().site(RuleSite::View(0)))
+            }
+        );
     }
 }
 #[test]
@@ -341,7 +355,7 @@ fn only_reached_rounds_and_reductions_generate_values() {
     p.instructions = vec![test(2)];
     assert_eq!(prove(&p), Ok(()));
     p.instructions = vec![test(3)];
-    assert_eq!(prove(&p), Err(limit()));
+    assert_eq!(prove(&p), Err(limit().site(RuleSite::Range)));
     p.instructions = vec![Instruction::Let(Int(-1))];
     p.reduction = Some(Expr::Product(boxed(Expr::Each(
         boxed(int_list(vec![Int(1)])),
@@ -355,7 +369,10 @@ fn only_reached_rounds_and_reductions_generate_values() {
     );
     p.reduction = Some(Int(0));
     p.instructions = vec![Instruction::Gives(int_list(vec![Int(-1)]))];
-    assert_eq!(prove(&p), Err(error("NegativeGivenAxis", "gives axis")));
+    assert_eq!(
+        prove(&p),
+        Err(error("NegativeGivenAxis", "gives axis").site(RuleSite::Member(0)))
+    );
     p.instructions = vec![Instruction::Gives(int_list(vec![Int(0)]))];
     assert_eq!(prove(&p), Ok(()));
     p.emit = Some(Int(3));
@@ -364,7 +381,10 @@ fn only_reached_rounds_and_reductions_generate_values() {
         Int(2),
         choose(eq(Local(0), Int(2)), Int(2), Int(1)),
     )])];
-    assert_eq!(prove(&p), Err(invalid()));
+    assert_eq!(
+        prove(&p),
+        Err(invalid().site(RuleSite::View(0)).site(RuleSite::Round(2)))
+    );
     p.instructions = vec![Instruction::Emit(vec![
         Argument::Scalar(DType::I32, Int(1 << 31)),
         Argument::Scalar(DType::I32, excess()),
@@ -409,7 +429,15 @@ fn item_coordinates_determine_the_first_refusal() {
         let mut p = plan(&sig);
         p.body = Some(1);
         p.repeat = Some(&e);
-        assert_eq!(prove(&p), Err(if each.0 == 5 { limit() } else { count() }));
+        assert_eq!(
+            prove(&p),
+            Err(if each.0 == 5 {
+                limit().site(RuleSite::Range).site(RuleSite::Iteration(1))
+            } else {
+                count()
+            }
+            .site(RuleSite::Repeat))
+        );
     }
 }
 #[test]
@@ -459,7 +487,14 @@ fn false_premises_do_not_skip_range_or_product_passes() {
             Int(2),
             choose(eq(Slot(0), Int(2)), Int(2), Int(1)),
         )])];
-        assert_eq!(prove(&p), if admitted { Err(invalid()) } else { Ok(()) });
+        assert_eq!(
+            prove(&p),
+            if admitted {
+                Err(invalid().site(RuleSite::View(0)))
+            } else {
+                Ok(())
+            }
+        );
     }
 }
 #[test]
@@ -492,10 +527,10 @@ fn range_split_uses_the_lower_comparison_alone() {
     };
     let span = Span(0, 3);
     let (result, k) = run(span, span, 10000);
-    assert!(matches!(result,Err(Stop::Check(_,e)) if e==invalid()));
-    assert!(matches!(run(span, span, k - 1).0, Err(Stop::Exhausted)));
+    assert!(matches!(result,Err(Stop::Check(_,e)) if e==invalid().site(RuleSite::View(0))));
+    assert!(matches!(run(span, span, k - 1).0, Err(Stop::Exhausted(_))));
     assert!(
-        matches!(run(Span::point(1),Span::point(2),10000).0,Err(Stop::Check(_,e)) if e==limit())
+        matches!(run(Span::point(1),Span::point(2),10000).0,Err(Stop::Check(_,e)) if e==limit().site(RuleSite::Range))
     );
 }
 #[test]
@@ -514,14 +549,14 @@ fn count_agreement_and_replay_are_charged_once() {
         if events == 3 {
             result.unwrap()
         } else {
-            assert!(matches!(result,Err(Stop::Check(_,e)) if e==count()))
+            assert!(matches!(result,Err(Stop::Check(_,e)) if e==count().site(RuleSite::Repeat)))
         }
         assert_eq!(meter.used, events);
         meter.used = 0;
         meter.cap -= 1;
         assert!(matches!(
             tree(&mut meter, false, |r| r.counts(&p)),
-            Err(Stop::Exhausted)
+            Err(Stop::Exhausted(_))
         ));
     }
 }
@@ -564,7 +599,7 @@ fn sixty_four_boolean_inputs_do_not_need_a_truth_table() {
     let all = boolean_tree(0, 64, true);
     let never = Expr::And(boxed(all.clone()), boxed(Expr::Not(boxed(all.clone()))));
     for (condition, step, want) in [
-        (all.clone(), 2, Err(invalid())),
+        (all.clone(), 2, Err(invalid().site(RuleSite::View(0)))),
         (all.clone(), 1, Ok(())),
         (never.clone(), 2, Ok(())),
         (boolean_tree(0, 64, false), 1, Err(exhausted())),
@@ -575,9 +610,13 @@ fn sixty_four_boolean_inputs_do_not_need_a_truth_table() {
     p.instructions.clear();
     p.body = Some(1);
     for (condition, result, want) in [
-        (all.clone(), Int(0), Err(count())),
+        (all.clone(), Int(0), Err(count().site(RuleSite::EmitCount))),
         (all.clone(), Int(2), Err(count())),
-        (all, excess(), Err(limit())),
+        (
+            all,
+            excess(),
+            Err(limit().site(RuleSite::Range).site(RuleSite::EmitCount)),
+        ),
         (never, excess(), Ok(())),
     ] {
         p.emit = Some(choose(condition, result, Int(1)));
@@ -719,7 +758,7 @@ fn published_split_checks_its_setting_before_arity() {
                 if (1..=65536).contains(&n) {
                     Ok(())
                 } else {
-                    Err(count())
+                    Err(count().site(RuleSite::Repeat))
                 }
             );
         }
@@ -811,7 +850,7 @@ fn every_setting_in_a_small_domain_agrees_with_concrete_replay() {
                         concrete = Err(e);
                         break;
                     }
-                    Err(Stop::Exhausted) => panic!(),
+                    Err(Stop::Exhausted(_)) => panic!(),
                 }
             }
             assert_eq!(prove(&p), concrete);
@@ -835,7 +874,7 @@ fn depth_and_event_boundaries_are_inclusive() {
     let mut meter = Meter { used: cap - 2, cap };
     meter.charge().unwrap();
     meter.charge().unwrap();
-    assert!(matches!(meter.charge(), Err(Stop::Exhausted)));
+    assert!(matches!(meter.charge(), Err(Stop::Exhausted(_))));
     assert_eq!(meter.used, cap);
 }
 

@@ -201,29 +201,17 @@ fn run_part(c: &Case, all: &Cases, m: &mut Meter) -> Step<()> {
         } else {
             r.rule(&p)
         };
-        if r.replay
-            && matches!(result, Err(Stop::Check(..)))
+        if let Err(Stop::Check(_, err)) = &result
+            && r.replay
             && !matches!(get(c, "place"), "" | "null")
         {
-            let actual = if !r.failed_path.is_empty() {
-                let root = encoded(if site == "rule" { c["let"] } else { c["expr"] });
-                let mut node = root.as_slice();
-                for &i in r.failed_path.iter().rev() {
-                    node = if tag(node) == 5 {
-                        field(arg(node, 1), i)
-                    } else {
-                        arg(node, i)
-                    };
-                }
-                assert!(matches!(decode::expr(node), Expr::Range(_)));
-                "range".to_string()
-            } else if matches!(site, "repeat" | "emit") {
-                site.to_string()
-            } else if p.emit.is_some() && site == "view" {
-                format!("round {}", r.locals.last().unwrap().fixed().unwrap())
-            } else {
-                assert!(matches!(p.instructions.last(), Some(Instruction::Emit(_))));
-                "view".to_string()
+            let actual = match err.place.as_slice() {
+                [RuleSite::Range, ..] => "range".to_owned(),
+                [RuleSite::Repeat] => "repeat".to_owned(),
+                [RuleSite::EmitCount] => "emit".to_owned(),
+                [RuleSite::View(0), RuleSite::Round(i)] => format!("round {i}"),
+                [RuleSite::View(0)] => "view".to_owned(),
+                _ => panic!("unexpected failure site {err:?}"),
             };
             assert_eq!(actual, c["place"]);
         }

@@ -14,11 +14,27 @@ pub fn schema() -> &'static Digest {
     });
     &ID
 }
+// A byte identifies an operation, but not an occurrence in a loop or scan.
+// Store the more specific components first, as the traversal unwinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleSite {
+    Member(usize),
+    Iteration(usize),
+    Round(usize),
+    View(usize),
+    Range,
+    Repeat,
+    EmitCount,
+    Instruction(usize),
+    Child(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub name: &'static str,
     pub reason: &'static str,
     pub offset: usize,
+    pub(crate) place: Vec<RuleSite>,
     pub source: Option<Box<crate::v3_types::Refusal>>,
 }
 impl std::fmt::Display for Error {
@@ -38,6 +54,11 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 impl Error {
+    fn site(mut self, site: RuleSite) -> Self {
+        self.place.push(site);
+        self
+    }
+
     /// Keep the innermost place. Assembled records have no envelope offset.
     fn at(mut self, bytes: Option<&[u8]>, part: &[u8]) -> Self {
         if self.offset == 0
@@ -54,6 +75,7 @@ fn error(name: &'static str, reason: &'static str) -> Error {
         name,
         reason,
         offset: 0,
+        place: vec![],
         source: None,
     }
 }

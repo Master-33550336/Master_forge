@@ -72,7 +72,37 @@ fn weights(c: &Case) -> Result<()> {
     let first = products
         .iter()
         .position(|x| x.parse::<u128>().unwrap() > i64::MAX as u128);
-    let place = table::test_weight_products(&row, &inputs, &outputs);
+    // Paths in the pinned predicates, from the failing mul out to its
+    // instruction. In bits both products overflow, so the side matters.
+    let place = actual.as_ref().err().map(|e| {
+        use RuleSite::{Child, Instruction};
+        let mut expected = Error::from(Refusal {
+            kind: "ProductTooLarge",
+            reason: "i64",
+            binder: None,
+            sites: vec![],
+        });
+        expected.place.clone_from(&e.place);
+        assert_eq!(*e, expected);
+        let instruction = match c["base"] {
+            "core.weights/bits@1" | "core.weights/digits@1" => 0,
+            "core.weights/group_dequantize@1" => 1,
+            "core.weights/codebook@1" => 5,
+            "core.weights/codebook_scaled@1" => 6,
+            _ => unreachable!(),
+        };
+        let Some((Instruction(i), path)) = e.place.split_last() else {
+            panic!("{e:?}")
+        };
+        assert_eq!(*i, instruction);
+        match (c["base"], path) {
+            ("core.weights/bits@1", [Child(k @ 0..=1), Child(0), Child(0)]) => *k,
+            ("core.weights/bits@1", _) => panic!("{e:?}"),
+            (_, [Child(0), Child(0)]) => 0,
+            (_, [Child(0), Child(0), Child(1)]) => 1,
+            _ => panic!("{e:?}"),
+        }
+    });
     assert_eq!(place, first);
     assert_eq!(
         place.map(|i| ["first product", "second product"][i]),
@@ -153,16 +183,11 @@ fn count_row(c: &Case) -> Result<()> {
         items(&refs).count(),
         get(c, "declared").parse().unwrap_or(1),
     );
-    let mut place = None;
-    for (site, count) in [("repeat", get(c, "repeat")), ("emit", get(c, "emit_count"))] {
-        if !matches!(count, "" | "null")
-            && let Err(e) = table::arity(&expr(count), &settings)
-        {
-            assert_eq!(result, Err(e));
-            place = Some(site);
-            break;
-        }
-    }
+    let place = result.as_ref().err().map(|err| match err.place.last() {
+        Some(RuleSite::Repeat) => "repeat",
+        Some(RuleSite::EmitCount) => "emit",
+        _ => panic!("unexpected count site {err:?}"),
+    });
     assert_eq!(place, c.get("place").copied());
     if result.is_ok() {
         assert_eq!(k, 0);
@@ -230,16 +255,12 @@ fn limited(c: &Case) -> Result<()> {
     table::expand(&row, &inputs, &outputs, &mut checks).map(drop)
 }
 
-// Check the concrete witness as well as the definition traversal. Stop
-// immediately before the changed view, then run that argument in isolation.
+// Check the supplied concrete witness independently of the definition.
+// Only the definition traversal below determines its first refusal.
 fn changed_view(c: &Case, m: &[u8]) {
     let sig = decode::signature(field(m, 4));
     let split = c.contains_key("children");
-    let mut plan = Plan::new(m, &sig, Some(1), split).unwrap();
-    let Some(Instruction::Emit(args)) = plan.instructions.pop() else {
-        panic!()
-    };
-    assert!(matches!(args[0], Argument::View(..)));
+    let plan = Plan::new(m, &sig, Some(1), split).unwrap();
     let mut bounds = Bounds::new();
     if split {
         bounds.insert(
@@ -260,11 +281,9 @@ fn changed_view(c: &Case, m: &[u8]) {
         cap: wire::limit_named("proof_steps"),
     };
     let mut run = Run::new(&mut meter, &bounds, true);
-    run.rule(&plan).unwrap();
-    plan.instructions
-        .push(Instruction::Emit(args.into_iter().take(1).collect()));
-    let mut run = Run::new(&mut meter, &bounds, true);
-    assert!(matches!(run.rule(&plan), Err(Stop::Check(_,e)) if e==invalid()));
+    assert!(
+        matches!(run.rule(&plan), Err(Stop::Check(_,e)) if (e.name,e.reason)==("DefinitionInvalid","rule"))
+    );
     if split {
         let actual = run
             .operands
@@ -281,7 +300,6 @@ fn changed_view(c: &Case, m: &[u8]) {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
     }
-    assert_eq!(c["place"], "view");
 }
 
 fn published(c: &Case) -> Result<()> {
@@ -314,7 +332,19 @@ fn published(c: &Case) -> Result<()> {
         m = change(&m, 16, &tuple(&[]));
         m = change(&m, 8, &change(field(&m, 8), 1, &[1]));
     }
-    claims::definition(&m).map(drop)
+    let result = claims::definition(&m).map(drop);
+    if let Some(expected) = c.get("place") {
+        let err = result.as_ref().unwrap_err();
+        let actual = match err.place.first() {
+            Some(RuleSite::View(0)) => "view",
+            _ => panic!("unexpected definition site {err:?}"),
+        };
+        assert_eq!(actual, *expected);
+        let inst = items(field(arg(field(&m, 6), 0), 1)).last().unwrap();
+        let view = field(arg(inst, 1), 0);
+        assert_eq!(err.offset, view.as_ptr() as usize - m.as_ptr() as usize);
+    }
+    result
 }
 
 fn token(name: &str) -> Port {

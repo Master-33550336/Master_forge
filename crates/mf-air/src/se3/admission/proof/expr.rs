@@ -4,9 +4,10 @@ impl Run<'_> {
     fn read_setting(&mut self, i: usize) -> Step<Value> {
         let v = self.settings[i].clone();
         if self.wide.contains(&i) {
-            for x in v.items()? {
+            for (i, x) in v.items()?.iter().enumerate() {
                 self.charge()?;
-                x.within(AXIS, error("RuleItemOverflow", "setting item"))?;
+                x.within(AXIS, error("RuleItemOverflow", "setting item"))
+                    .map_err(|s| s.site(RuleSite::Member(i)))?;
             }
         } else if matches!(v.kind, Kind::Number(_)) {
             v.within(Span(MIN, MAX), error("RuleSettingOverflow", "setting"))?;
@@ -69,11 +70,13 @@ impl Run<'_> {
             }
             Range(x) => {
                 let v = self.child(x, 0)?;
-                v.within(AXIS, error("NegativeRangeEnd", "range end"))?;
+                v.within(AXIS, error("NegativeRangeEnd", "range end"))
+                    .map_err(|s| s.site(RuleSite::Range))?;
                 v.within(
                     Span(0, i128::from(wire::limit_named("rule_items"))),
                     limit(),
-                )?;
+                )
+                .map_err(|s| s.site(RuleSite::Range))?;
                 let mut values = vec![];
                 for i in 0..v.fixed()? {
                     let item = self.int(i);
@@ -135,10 +138,12 @@ impl Run<'_> {
         let list = self.child(source, 0)?;
         let mut dep = list.dep;
         let mut out = vec![];
-        for item in list.items()? {
+        for (i, item) in list.items()?.iter().enumerate() {
             self.charge()?;
             self.locals.push(item.clone());
-            let v = self.child(body, 1)?;
+            let v = self
+                .child(body, 1)
+                .map_err(|s| s.site(RuleSite::Iteration(i)))?;
             self.locals.pop();
             dep = dep.or(v.dep);
             if !keep {

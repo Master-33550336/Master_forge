@@ -35,7 +35,7 @@ impl Instruction {
         }
     }
 }
-fn location(f: impl FnOnce(&[u8]) -> &[u8]) -> impl FnOnce(&[u8]) -> &[u8] {
+fn location(f: impl Fn(&[u8]) -> &[u8]) -> impl Fn(&[u8]) -> &[u8] {
     f
 }
 fn instructions(m: &[u8]) -> &[u8] {
@@ -46,6 +46,7 @@ impl Run<'_> {
     pub(super) fn repeat_count(&mut self, p: &Plan, fixed: bool) -> Step<Option<Value>> {
         self.multiplicity(p.repeat, fixed).map_err(|stop| {
             self.at_expression(stop, p.meaning, |m| arg(field(field(field(m, 4), 2), 0), 1))
+                .site(RuleSite::Repeat)
         })
     }
     pub(super) fn emit_count(&mut self, p: &Plan, fixed: bool) -> Step<Option<Value>> {
@@ -53,6 +54,7 @@ impl Run<'_> {
             self.at_expression(stop, p.meaning, |m| {
                 arg(arg(items(instructions(m)).last().unwrap(), 0), 0)
             })
+            .site(RuleSite::EmitCount)
         })
     }
     pub(super) fn multiplicity(&mut self, e: Option<&Expr>, fixed: bool) -> Step<Option<Value>> {
@@ -90,9 +92,10 @@ impl Run<'_> {
     }
     fn gives(&mut self, v: &Value) -> Step<()> {
         if !matches!(v.kind, Kind::List(_, _, true)) {
-            for x in v.items()? {
+            for (i, x) in v.items()?.iter().enumerate() {
                 self.charge()?;
-                x.within(AXIS, error("NegativeGivenAxis", "gives axis"))?;
+                x.within(AXIS, error("NegativeGivenAxis", "gives axis"))
+                    .map_err(|s| s.site(RuleSite::Member(i)))?;
             }
         }
         for i in 0..self.results.len() {
@@ -143,31 +146,43 @@ impl Run<'_> {
         rounds: Option<&Value>,
         meaning: Option<&[u8]>,
     ) -> Step<()> {
-        for index in 0..rounds.map_or(1, |v| v.span().0) {
+        for round in 0..rounds.map_or(1, |v| v.span().0) {
             if let Some(r) = rounds {
                 self.charge()?;
-                let i = self.num(Span::point(index), r.dep);
+                let i = self.num(Span::point(round), r.dep);
                 self.locals.push(i);
             }
             for (index, argument) in args.iter().enumerate() {
                 let at = location(|m| {
                     let emit = items(instructions(m)).last().unwrap();
-                    arg(field(arg(emit, 1), index), 1)
+                    field(arg(emit, 1), index)
                 });
                 self.charge()?;
+                let expr = match argument {
+                    Argument::View(_, e) | Argument::Scalar(_, e) => e,
+                };
+                let in_round = |s: Stop| {
+                    if rounds.is_some() {
+                        s.site(RuleSite::Round(round as usize))
+                    } else {
+                        s
+                    }
+                };
+                let value = self
+                    .eval(expr)
+                    .map_err(|s| in_round(self.at_expression(s, meaning, |m| arg(at(m), 1))))?;
                 match argument {
-                    Argument::View(i, e) => {
-                        let groups = self
-                            .eval(e)
-                            .map_err(|s| self.at_expression(s, meaning, at))?;
-                        self.view(&self.operands[*i].clone(), &groups)?;
+                    Argument::View(i, _) => {
+                        self.view(&self.operands[*i].clone(), &value).map_err(|s| {
+                            in_round(
+                                self.at_expression(s, meaning, at)
+                                    .site(RuleSite::View(index)),
+                            )
+                        })?
                     }
-                    Argument::Scalar(dtype, e) => {
-                        let v = self
-                            .eval(e)
-                            .map_err(|s| self.at_expression(s, meaning, at))?;
-                        self.fit(&v, domain::limits(*dtype))?;
-                    }
+                    Argument::Scalar(dtype, _) => self
+                        .fit(&value, domain::limits(*dtype))
+                        .map_err(|s| in_round(self.at_expression(s, meaning, at)))?,
                 }
             }
             self.charge()?;
@@ -230,7 +245,9 @@ impl Run<'_> {
                     let shape = self
                         .eval(e)
                         .map_err(|s| self.at_expression(s, p.meaning, at))?;
-                    self.gives(&shape)?;
+                    self.gives(&shape).map_err(|s| {
+                        self.at_expression(s, p.meaning, |m| field(instructions(m), i))
+                    })?;
                 }
                 Instruction::Open => {
                     let two = self.int(2);

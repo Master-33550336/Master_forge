@@ -385,16 +385,18 @@ impl Run<'_> {
         Ok(())
     }
     fn member(&mut self, v: &Value, r: &RangeValues) -> Step<Answer> {
-        let lo = self.le(&r.0, v)?;
+        let lo = self.le(&r.0, v).map_err(|s| s.at_bound(Bound::Lower))?;
         if matches!(lo, False) {
             return Ok(False);
         }
         let Some(high) = &r.1 else { return Ok(lo) };
-        Ok(match self.le(v, high)? {
-            False => False,
-            hi if matches!(lo, True) => hi,
-            _ => lo,
-        })
+        Ok(
+            match self.le(v, high).map_err(|s| s.at_bound(Bound::Upper))? {
+                False => False,
+                hi if matches!(lo, True) => hi,
+                _ => lo,
+            },
+        )
     }
     fn predicate(&mut self, c: &Constraint) -> Step<Predicate> {
         self.charge()?;
@@ -540,9 +542,13 @@ pub(super) fn vector(c: &super::tests::vectors::Case) -> String {
             };
             r.member(&v, &range)
         };
-        if matches!(value, Err(Stop::Exhausted)) {
-            assert!(range.1.is_some());
-            assert_eq!(if m.used == start { "lower" } else { "upper" }, c["place"]);
+        if let Err(Stop::Exhausted(bound)) = &value {
+            let place = match bound {
+                Some(Bound::Lower) => "lower",
+                Some(Bound::Upper) => "upper",
+                None => panic!("no membership bound"),
+            };
+            assert_eq!(place, c["place"]);
         }
         assert_eq!(m.used - start, c["pairs"].parse::<u64>().unwrap());
         value
@@ -570,7 +576,7 @@ mod tests {
                     let value = run.int(n);
                     let answer = run.member(&value, &range);
                     if n > 2 && cap == 1 {
-                        assert!(matches!(answer, Err(Stop::Exhausted)))
+                        assert!(matches!(answer, Err(Stop::Exhausted(_))))
                     } else {
                         assert_eq!(matches!(answer, Ok(True)), n == 3)
                     }

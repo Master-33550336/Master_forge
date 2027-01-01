@@ -213,6 +213,15 @@ struct Eval<'a> {
     operands: Vec<Item>,
     declared: Item,
 }
+impl Error {
+    fn product_site(self, site: RuleSite) -> Self {
+        if self.name == "ProductTooLarge" {
+            self.site(site)
+        } else {
+            self
+        }
+    }
+}
 impl Eval<'_> {
     fn setting(&self, k: u64) -> Result<Item> {
         let read = |d, b: &[u8]| {
@@ -268,10 +277,17 @@ impl Eval<'_> {
         result
     }
 
+    // A row points at a node in the exchange. Keep the operation inside
+    // the invoked table as a separate path, even for identical subtrees.
+    fn child(&mut self, e: &Expr, index: usize) -> Result<Item> {
+        self.eval(e)
+            .map_err(|err| err.product_site(RuleSite::Child(index)))
+    }
+
     // An undecided branch can contain a calculation with no value. Its
     // completed work still counts, and a limit is never a branch result.
-    fn arm(&mut self, expr: &Expr) -> Result<Item> {
-        match self.eval(expr) {
+    fn arm(&mut self, expr: &Expr, index: usize) -> Result<Item> {
+        match self.child(expr, index) {
             Err(e) if matches!(e.name, "DefinitionInvalid" | "ProductTooLarge") => Ok(Open),
             other => other,
         }
@@ -287,9 +303,14 @@ impl Eval<'_> {
             Expr::List(_, v) if v.len() as u64 > wire::limit_named("rule_items") => {
                 return Err(limit());
             }
-            Expr::List(_, v) => List(v.iter().map(|x| self.eval(x)).collect::<Result<_>>()?),
+            Expr::List(_, v) => List(
+                v.iter()
+                    .enumerate()
+                    .map(|(i, x)| self.child(x, i))
+                    .collect::<Result<_>>()?,
+            ),
             Expr::Range(x) => {
-                let end = self.eval(x)?;
+                let end = self.child(x, 0)?;
                 let Some(n) = end.integer()? else {
                     return Ok(term(e, [end]));
                 };
@@ -302,7 +323,7 @@ impl Eval<'_> {
                 List((0..n).map(int).collect())
             }
             Expr::Each(xs, body) | Expr::Keep(xs, body) => {
-                let values = self.eval(xs)?;
+                let values = self.child(xs, 0)?;
                 *extra = values.len();
                 if values.open_list() {
                     if !self.meter.arity_only {
@@ -310,7 +331,7 @@ impl Eval<'_> {
                     }
                     self.locals.push(Entry(self.open_depth));
                     self.open_depth += 1;
-                    let result = self.arm(body);
+                    let result = self.arm(body, 1);
                     self.open_depth -= 1;
                     self.locals.pop();
                     if !self.meter.arity_only {
@@ -321,12 +342,14 @@ impl Eval<'_> {
                 let mut unknown = false;
                 let mut tests = vec![];
                 let mut out = vec![];
-                for x in values.list()? {
+                for (i, x) in values.list()?.iter().enumerate() {
                     if !self.meter.arity_only {
                         self.meter.hold(8)?;
                     }
                     self.locals.push(x.clone());
-                    let entry = self.eval(body);
+                    let entry = self
+                        .child(body, 1)
+                        .map_err(|err| err.product_site(RuleSite::Iteration(i)));
                     self.locals.pop();
                     if !self.meter.arity_only {
                         self.meter.live -= 8;
@@ -351,11 +374,11 @@ impl Eval<'_> {
                 }
             }
             Expr::At(xs, i) | Expr::Stride(xs, i) => {
-                let values = self.eval(xs)?;
+                let values = self.child(xs, 0)?;
                 if matches!(e, Expr::Stride(..)) {
                     *extra = values.len();
                 }
-                let index = self.eval(i)?;
+                let index = self.child(i, 1)?;
                 let Some(i) = index.integer()? else {
                     return Ok(term(e, [values, index]));
                 };
@@ -374,7 +397,7 @@ impl Eval<'_> {
                 }
             }
             Expr::Count(xs) | Expr::Product(xs) | Expr::Permutation(xs) => {
-                let values = self.eval(xs)?;
+                let values = self.child(xs, 0)?;
                 if values.open_list() {
                     return Ok(term(e, [values]));
                 }
@@ -400,8 +423,8 @@ impl Eval<'_> {
                 }
             }
             Expr::Find(xs, value) => {
-                let l = self.eval(xs)?;
-                let v = self.eval(value)?;
+                let l = self.child(xs, 0)?;
+                let v = self.child(value, 1)?;
                 if l.open_list() {
                     return Ok(term(e, [l, v]));
                 }
@@ -421,8 +444,8 @@ impl Eval<'_> {
             | Expr::Mod(a, b)
             | Expr::Power(a, b)
             | Expr::Less(a, b) => {
-                let a = self.eval(a)?;
-                let b = self.eval(b)?;
+                let a = self.child(a, 0)?;
+                let b = self.child(b, 1)?;
                 if matches!(e, Expr::Mul(..)) {
                     return product(&[a, b]);
                 }
@@ -443,8 +466,8 @@ impl Eval<'_> {
                 }
             }
             Expr::Equal(a, b) => {
-                let left = self.eval(a)?;
-                let right = self.eval(b)?;
+                let left = self.child(a, 0)?;
+                let right = self.child(b, 1)?;
                 *extra = left.pairs(&right);
                 match left.compare(&right)? {
                     Unknown => term(e, [left, right]),
@@ -457,14 +480,14 @@ impl Eval<'_> {
                 } else {
                     True
                 };
-                let x = self.eval(a)?;
+                let x = self.child(a, 0)?;
                 if x.flag()? == stop {
                     return Ok(Bool(stop));
                 }
                 let y = if x.flag()? == Unknown {
-                    self.arm(b)?
+                    self.arm(b, 1)?
                 } else {
-                    self.eval(b)?
+                    self.child(b, 1)?
                 };
                 if y.flag()? == stop {
                     Bool(stop)
@@ -475,7 +498,7 @@ impl Eval<'_> {
                 }
             }
             Expr::Not(x) => {
-                let v = self.eval(x)?;
+                let v = self.child(x, 0)?;
                 match v.flag()? {
                     True => Bool(False),
                     False => Bool(True),
@@ -483,15 +506,15 @@ impl Eval<'_> {
                 }
             }
             Expr::Choose(c, a, b) => {
-                let test = self.eval(c)?;
+                let test = self.child(c, 0)?;
                 match test.flag()? {
-                    True => self.eval(a)?,
-                    False => self.eval(b)?,
-                    Unknown => term(e, [test, self.arm(a)?, self.arm(b)?]),
+                    True => self.child(a, 1)?,
+                    False => self.child(b, 2)?,
+                    Unknown => term(e, [test, self.arm(a, 1)?, self.arm(b, 2)?]),
                 }
             }
             Expr::Bits(x, i, n) => {
-                let args = [self.eval(x)?, self.eval(i)?, self.eval(n)?];
+                let args = [self.child(x, 0)?, self.child(i, 1)?, self.child(n, 2)?];
                 let (Some(x), Some(i), Some(n)) =
                     (args[0].integer()?, args[1].integer()?, args[2].integer()?)
                 else {
@@ -503,8 +526,8 @@ impl Eval<'_> {
                 int(((x as u64 >> i) & (u64::MAX.checked_shr((64 - n) as u32).unwrap_or(0))) as i64)
             }
             Expr::Digit(a, b) => {
-                let x = self.eval(a)?;
-                let y = self.eval(b)?;
+                let x = self.child(a, 0)?;
+                let y = self.child(b, 1)?;
                 if x.integer()?.is_some_and(|v| v < 0) || y.integer()?.is_some_and(|v| v < 0) {
                     return Err(invalid());
                 }
@@ -618,7 +641,9 @@ pub(super) fn expand(
         .filter(|b| b.producers.has_ranges())
         .map(|body| (body, checks));
     if let [ResultRule::Repeat(_, count)] = row.sig.results.as_slice() {
-        state.repeat(count, outputs.len())?;
+        state
+            .repeat(count, outputs.len())
+            .map_err(|e| e.product_site(RuleSite::Repeat))?;
     }
     let stop = state.invoke(field(row.m, 6), outputs)?;
     state.reduction(field(row.m, 10))?;
@@ -691,7 +716,8 @@ impl Eval<'_> {
         let original = self.operands.len();
         let rows = field(t, 1);
         let rounds = if let Some(expr) = emit_count(t)? {
-            self.count(&expr, outputs.len())?;
+            self.count(&expr, outputs.len())
+                .map_err(|e| e.product_site(RuleSite::EmitCount))?;
             Some(outputs.len())
         } else {
             None
@@ -705,17 +731,18 @@ impl Eval<'_> {
     fn run(&mut self, rows: &[u8], outputs: &[Type], count: Option<usize>) -> Result<bool> {
         let mut stop = false;
         let mut empty_axis = false;
-        for inst in items(rows) {
+        for (index, inst) in items(rows).enumerate() {
+            let at = |err: Error| err.product_site(RuleSite::Instruction(index));
             self.meter.visit()?;
             let first = arg(inst, 0);
             match tag(inst) {
                 0 => {
-                    let value = self.eval(&decode::expr(first))?;
+                    let value = self.eval(&decode::expr(first)).map_err(at)?;
                     self.locals.push(value)
                 }
                 1 => {
                     let base = self.meter.live;
-                    let answer = self.eval(&decode::expr(first))?.flag()?;
+                    let answer = self.eval(&decode::expr(first)).map_err(at)?.flag()?;
                     self.meter.live = base;
                     let fault = decode::fault(arg(inst, 1));
                     if answer == False {
@@ -738,7 +765,7 @@ impl Eval<'_> {
                 }
                 2 => {
                     let base = self.meter.live;
-                    let expected = self.eval(&decode::expr(first))?;
+                    let expected = self.eval(&decode::expr(first)).map_err(at)?;
                     for output in outputs {
                         let actual = shape(output)?;
                         self.meter.visit()?;
@@ -771,7 +798,14 @@ impl Eval<'_> {
                         let mut views = BTreeMap::new();
                         for (i, (kind, data, expr)) in args.iter().enumerate() {
                             self.meter.visit()?;
-                            let value = self.eval(expr)?;
+                            let value = self.eval(expr).map_err(|err| {
+                                let err = err.product_site(RuleSite::Child(i));
+                                at(if count.is_some() {
+                                    err.product_site(RuleSite::Round(r))
+                                } else {
+                                    err
+                                })
+                            })?;
                             if *kind == 0 {
                                 let source = self
                                     .operands
@@ -851,60 +885,6 @@ fn reduction(
 ) -> Result<Option<Dim>> {
     frame(inputs, outputs, settings)?.reduction(rule)
 }
-// Replay the two compared products in the published weight predicate,
-// retaining its preceding locals and the actual row's dtypes and shapes.
-#[cfg(test)]
-pub(super) fn test_weight_products(
-    row: &operation::Row,
-    inputs: &[Type],
-    outputs: &[Type],
-) -> Option<usize> {
-    fn products<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-        match e {
-            Expr::Mul(..) => out.push(e),
-            Expr::Less(a, b) | Expr::And(a, b) => {
-                products(a, out);
-                products(b, out);
-            }
-            Expr::Not(x) => products(x, out),
-            _ => (),
-        }
-    }
-    let mut state = frame(inputs, outputs, row.settings).unwrap();
-    for inst in items(field(arg(field(row.m, 6), 0), 1)) {
-        let e = decode::expr(arg(inst, 0));
-        if tag(inst) == 0 {
-            let x = state.eval(&e).unwrap();
-            state.locals.push(x);
-            continue;
-        }
-        assert_eq!(tag(inst), 1);
-        let mut factors = vec![];
-        products(&e, &mut factors);
-        if factors.is_empty() {
-            assert_eq!(state.eval(&e).unwrap().flag(), Ok(True));
-            continue;
-        }
-        assert_eq!(factors.len(), 2);
-        return factors.iter().position(|f| match state.eval(f) {
-            Ok(_) => false,
-            Err(e) => {
-                // Section 6.6.1 and 13.2: the failing operation is a
-                // product, not a length binder with source sites.
-                let failure = Refusal {
-                    kind: "ProductTooLarge",
-                    reason: "i64",
-                    binder: None,
-                    sites: vec![],
-                };
-                assert_eq!(e, Error::from(failure));
-                true
-            }
-        });
-    }
-    panic!("no weight predicate")
-}
-
 #[cfg(test)]
 pub(super) fn test_visits(n: u64) -> Result<()> {
     let mut m = Meter {

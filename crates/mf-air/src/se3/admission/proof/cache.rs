@@ -47,8 +47,16 @@ impl Outcome {
             .as_ref()
             .err()
             .map_or(("", ""), |e| (e.name, e.reason));
+        // The file is verified against the same reader's in-memory answer.
+        let place = self
+            .answer
+            .as_ref()
+            .err()
+            .map(|e| format!("{:?}", e.place))
+            .unwrap_or_default();
         tuple(&[
             key,
+            place.as_bytes(),
             &self.events.to_le_bytes(),
             name.as_bytes(),
             reason.as_bytes(),
@@ -104,7 +112,7 @@ impl ProofReader {
     pub(super) fn prove(&mut self, m: &[u8], p: &Plan) -> Result<()> {
         let official = wire::limit_named("proof_steps");
         let local = self.budget.unwrap_or(official);
-        let key = cache_key(m, schema(), env!("CARGO_PKG_VERSION"), "cases/2");
+        let key = cache_key(m, schema(), env!("CARGO_PKG_VERSION"), "cases/3");
         let path = self
             .folder
             .as_ref()
@@ -120,7 +128,7 @@ impl ProofReader {
             let answer = match p.prove(&mut meter) {
                 Ok(()) => Some(Ok(())),
                 Err(Stop::Check(_, e)) => Some(Err(e)),
-                Err(Stop::Exhausted) => None,
+                Err(Stop::Exhausted(_)) => None,
                 Err(Stop::Excluded) => unreachable!(),
             };
             answer.map(|answer| {
@@ -225,7 +233,7 @@ pub(super) fn vector(
         let answer = match p.arity(&mut meter) {
             Ok(()) => Ok(()),
             Err(Stop::Check(_, e)) => Err(e),
-            Err(Stop::Exhausted) => return None,
+            Err(Stop::Exhausted(_)) => return None,
             Err(Stop::Excluded) => panic!(),
         };
         assert_eq!(meter.used, subject["events"].parse::<u64>().unwrap());
