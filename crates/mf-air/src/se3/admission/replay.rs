@@ -55,7 +55,47 @@ fn writer_cases(site: &str, args: &[&str]) -> Result<()> {
     };
     let mut root = identity(v.clone());
     let mut regions = vec![];
-    if site == "writer-rows" {
+    if site == "writer" {
+        let port = |d| {
+            let mut p = vector(3, 1);
+            let Type::Tensor(_, axes) = &mut p.ty else {
+                unreachable!()
+            };
+            axes[0].dim = d;
+            p
+        };
+        let axis = if args[0] == "1" {
+            Dim::Add(Box::new(Dim::Literal(1)), Box::new(Dim::Literal(2)))
+        } else {
+            Dim::Literal(3)
+        };
+        regions.push(identity(port(axis)));
+        regions.push(identity(vector(3, args[1].parse().unwrap())));
+        let v = vector(3, 1);
+        root = identity(v.clone());
+        root.parameters
+            .extend([port(Dim::Length(0)), port(Dim::Length(1)), flag]);
+        root.scope.lengths = vec![Length::Open(None); 2];
+        for n in 0..args[2].parse().unwrap() {
+            root.scope
+                .constraints
+                .push(Constraint::Equal(Dim::Length(n), Dim::Length(1 - n)));
+        }
+        root.rows.push(Node {
+            operation: "core.tensor/sub@1".into(),
+            inputs: vec![P(0); args[3].parse().unwrap()],
+            results: vec![v.clone()],
+            ..Default::default()
+        });
+        root.rows.push(Node {
+            operation: "core.ctrl/cond@1".into(),
+            inputs: vec![P(3), Y(0, 0)],
+            children: vec![0, 1],
+            results: vec![v],
+            ..Default::default()
+        });
+        root.yields[0].1 = Y(1, 0);
+    } else if site == "writer-rows" {
         for (rank, n) in [(args[0].parse().unwrap(), 2), (1, args[1].parse().unwrap())] {
             root.rows.push(Node {
                 operation: "core.tensor/sub@1".into(),
@@ -208,6 +248,12 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
         ..Default::default()
     };
     match site {
+        "closure" => exchange::replay_closure(&value("exchange", args[0]))?,
+        "counted" => {
+            let sig = decode::signature(&value("signature", args[0]));
+            let emit = decode::expr(&value("expr", args[1]));
+            claims::body_results(&sig, 1, Some(&emit))?;
+        }
         "wrapper" => wrapper(args)?,
         "definition" => {
             claims::definition(&value("meaning", args[0]))?;
@@ -298,8 +344,8 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
         )?,
         "rights" => rights(args)?,
         "observer" => observer(args)?,
-        "writer-rows" | "writer-children" => writer_cases(site, args)?,
-        "child" | "child-entry" | "switch" => {
+        "writer" | "writer-rows" | "writer-children" => writer_cases(site, args)?,
+        "child" | "child-entry" | "child-within" | "switch" => {
             let child = Boundary {
                 parameters: types(args[2]),
                 yields: types(args[3]),
@@ -311,7 +357,10 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
             } else {
                 (Control::Call, vec![child])
             };
-            let caller = Scope::default();
+            let mut caller = Scope::default();
+            if site == "child-within" {
+                caller.lengths.push(Length::Open(None));
+            }
             let inputs = types(args[0]);
             let outputs = types(args[1]);
             let checks = control.check_row(
