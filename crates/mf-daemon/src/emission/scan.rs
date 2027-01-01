@@ -20,13 +20,14 @@ fn unsupported(item: &str) -> ScanError {
     ScanError::Unsupported(item.to_owned())
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step<'a> {
     Literal(&'a [u8]),
     Binary(&'static str, usize, usize),
 }
 
 // Slots are the two body parameters followed by single-result rows in order.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ScanPlan<'a> {
     pub(super) root: se3::Digest,
     pub(super) initial: &'a [u8],

@@ -21,9 +21,12 @@ fn last_reader_and_capture_control_the_first_aligned_hole() {
         let order = plan_order(&d, OrderMode::Serial).unwrap();
         let memory = plan_state(order.root(), &order, peak, limits(16, peak)).unwrap();
         let frame = memory.entry();
-        assert_eq!(frame.parameters, [0..12]);
-        assert_eq!(frame.results[0], [16..28]);
-        assert_eq!(frame.results[1], [expected..expected + 12]);
+        assert_eq!(frame.parameters.as_slice(), std::slice::from_ref(&(0..12)));
+        assert_eq!(frame.results[0].as_slice(), std::slice::from_ref(&(16..28)));
+        assert_eq!(
+            frame.results[1].as_slice(),
+            std::slice::from_ref(&(expected..expected + 12))
+        );
         assert_eq!(frame.live_peak, live);
         assert_eq!(frame.bytes, peak);
     }
@@ -99,7 +102,7 @@ fn both_old_states_survive_until_the_complete_draft() {
     let memory = plan_state(order.root(), &order, 100, limits(4, 100)).unwrap();
     let root = memory.entry();
     assert_eq!(root.parameters, [0..1, 4..8, 8..12, 12..16]);
-    assert_eq!(root.results[0], [16..20]);
+    assert_eq!(root.results[0].as_slice(), std::slice::from_ref(&(16..20)));
     // The true child needs old state, input and one more scalar. The
     // passthrough child fits in this same space at the exclusive call.
     assert_eq!(root.children[0], Some(20..32));

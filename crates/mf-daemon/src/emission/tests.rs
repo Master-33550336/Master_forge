@@ -185,3 +185,20 @@ fn scan_preallocates_a_single_body_frame() {
         assert_eq!(memory.required, 32 * n as u64 + 32 + 64);
     }
 }
+
+#[test]
+fn replanning_compares_every_ordered_step_and_word() {
+    let design = two_tap(3, 4);
+    let mut again = design.clone();
+    let first = super::plan(&design).unwrap();
+    assert_eq!(first, super::plan(&again).unwrap());
+    again.regions[0].rows[1].inputs.reverse();
+    assert_ne!(first, super::plan(&again).unwrap());
+    again.regions[0].rows[1].inputs.reverse();
+    again.regions[1].rows[1].attributes.settings[3] = Some(Setting::Number(DType::Bool, vec![1]));
+    assert_ne!(first, super::plan(&again).unwrap());
+    again.regions[1].rows[1].attributes.settings[3] = Some(Setting::Number(DType::Bool, vec![0]));
+    again.regions[0].rows[0].attributes.settings[0] =
+        Some(Setting::Literal(2f32.to_le_bytes().repeat(4)));
+    assert_ne!(first, super::plan(&again).unwrap());
+}
