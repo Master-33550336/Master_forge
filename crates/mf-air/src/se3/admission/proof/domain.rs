@@ -1,0 +1,486 @@
+use super::*;
+
+// Reserve independent address ranges so that shrinking an earlier list or
+// group never moves a later coordinate to a different box.
+const SETTINGS: u64 = 1 << 48;
+const LENGTHS: u64 = 2 << 48;
+const INPUTS: u64 = 3 << 48;
+const OUTPUTS: u64 = 4 << 48;
+
+pub(super) fn limits(d: DType) -> Span {
+    match d {
+        DType::Bool => Span(0, 1),
+        DType::I8 | DType::I16 | DType::I32 | DType::I64 => {
+            let top = 1i128 << (d.bits() - 1);
+            Span(-top, top - 1)
+        }
+        _ => Span(0, (1i128 << d.bits()) - 1),
+    }
+}
+impl Run<'_> {
+    fn coordinate(&mut self, key: u64, initial: Span, pick: i128) -> Step<Value> {
+        self.charge()?;
+        if initial.0 > initial.1 {
+            return Err(Stop::Excluded);
+        }
+        let s = *self.bounds.get(&key).unwrap_or(&initial);
+        let (s, d) = if self.replay {
+            (Span::point(pick.clamp(s.0, s.1)), NONE)
+        } else if s.single() {
+            (s, NONE)
+        } else {
+            (s, Dependency(key, s))
+        };
+        self.first = self.first.or(d);
+        Ok(self.num(s, d))
+    }
+    fn sequence(&mut self, key: u64, axis: bool, range: Span) -> Step<Value> {
+        let limit = wire::limit_named(if axis { "axes" } else { "setting_items" });
+        let n = self.coordinate(key, Span(0, limit.into()), i128::from(axis))?;
+        let mut d = n.dep;
+        let mut entries = vec![];
+        for i in 0..n.span().1 as u64 {
+            let v = self.coordinate(key + 1 + i, range, if axis { 2 } else { range.0 })?;
+            d = d.or(v.dep);
+            entries.push(v);
+        }
+        Ok(self.value(Kind::List(n.span(), entries.into(), axis), d))
+    }
+    pub(super) fn settings(&mut self, p: &Plan) -> Step<()> {
+        for (i, s) in p.sig.settings.iter().enumerate() {
+            self.charge()?;
+            let mut key = SETTINGS + ((i as u64) << 16);
+            if p.optional.contains(&i) {
+                self.coordinate(key, Span(0, 1), 0)?;
+                key += 1;
+            }
+            let value = match *s {
+                SettingType::Length(_) => self.coordinate(key, AXIS, 2)?,
+                SettingType::Number(d, lo, hi) if !d.floating() => {
+                    let Span(mut a, mut b) = limits(d);
+                    if let Some(n) = lo {
+                        a = a.max(n.into())
+                    }
+                    if let Some(n) = hi {
+                        b = b.min(n.into())
+                    }
+                    if p.split && i == 0 {
+                        a = 1;
+                        b = wire::limit_named("split")
+                            .min(wire::limit_named("results"))
+                            .into()
+                    }
+                    let n = self.coordinate(key, Span(a, b), a)?;
+                    if d == DType::Bool {
+                        self.value(
+                            Kind::Truth(n.span().single().then(|| n.span().0 == 1)),
+                            n.dep,
+                        )
+                    } else {
+                        n
+                    }
+                }
+                SettingType::Numbers(d) if !d.floating() => {
+                    if d == DType::U64 {
+                        self.wide.insert(i);
+                    }
+                    self.sequence(key, false, limits(d))?
+                }
+                SettingType::Axes => {
+                    let list = self.sequence(key, false, Span(0, 255))?;
+                    if list.dep.0 == NONE.0 {
+                        let mut seen = BTreeSet::new();
+                        for item in list.items()? {
+                            self.charge()?;
+                            if !seen.insert(item.fixed()?) {
+                                return Err(Stop::Excluded);
+                            }
+                        }
+                    }
+                    list
+                }
+                _ => self.int(0),
+            };
+            self.settings.push(value);
+        }
+        Ok(())
+    }
+    fn dimension(&mut self, dim: &Dim) -> Step<Value> {
+        self.charge()?;
+        use Dim::*;
+        let result = match dim {
+            Length(i) => return Ok(self.lengths[*i as usize].clone()),
+            Literal(n) => self.int((*n).into()),
+            Add(a, b) => {
+                let (x, y) = (self.dimension(a)?, self.dimension(b)?);
+                let (a, b) = (x.span(), y.span());
+                self.num(Span(a.0 + b.0, a.1 + b.1), x.dep.or(y.dep))
+            }
+            Product(a, b) => {
+                let (x, y) = (self.dimension(a)?, self.dimension(b)?);
+                self.product([&x, &y], x.dep.or(y.dep))?
+            }
+            Scale(k, x) => {
+                let a = self.int((*k).into());
+                let b = self.dimension(x)?;
+                self.product([&a, &b], b.dep)?
+            }
+            Quotient(x, k) | Remainder(x, k) => {
+                let v = self.dimension(x)?;
+                let n = v.fixed()?;
+                let k = i128::from(*k);
+                let n = if matches!(dim, Quotient(..)) {
+                    n.div_euclid(k)
+                } else {
+                    n.rem_euclid(k)
+                };
+                self.num(Span::point(n), v.dep)
+            }
+        };
+        self.fit(&result, Span(MIN, MAX))?;
+        Ok(result)
+    }
+    pub(super) fn fit(&self, v: &Value, allowed: Span) -> Step<()> {
+        let s = v.span();
+        if s.1 < allowed.0 || s.0 > allowed.1 {
+            return Err(Stop::Excluded);
+        }
+        v.within(allowed, invalid())
+    }
+    fn shape(&mut self, ty: &Type, key: &mut u64, seen: &mut [usize]) -> Step<Value> {
+        match ty {
+            Type::Shaped(_) => {
+                let shape = self.sequence(*key, true, AXIS)?;
+                *key += 512;
+                if self.replay {
+                    self.product(shape.items()?, shape.dep)?;
+                }
+                Ok(shape)
+            }
+            Type::Tensor(_, axes) => {
+                let mut values = vec![];
+                for axis in axes {
+                    let v = self.dimension(&axis.dim)?;
+                    self.fit(&v, AXIS)?;
+                    if let Dim::Length(i) = axis.dim {
+                        let n = &mut seen[i as usize];
+                        for _ in 0..=*n {
+                            self.charge()?;
+                        }
+                        *n += 1;
+                    }
+                    values.push(v)
+                }
+                let shape = self.list(values, NONE);
+                self.product(shape.items()?, shape.dep)?;
+                Ok(shape)
+            }
+            Type::State(t) | Type::Set(t) | Type::Distribution(t) => self.shape(t, key, seen),
+            Type::Tuple(ts) => {
+                for t in ts {
+                    self.shape(t, key, seen)?;
+                }
+                Ok(self.list(vec![], NONE))
+            }
+            _ => Ok(self.list(vec![], NONE)),
+        }
+    }
+    fn ports(&mut self, sig: &Signature, copies: usize) -> Step<()> {
+        let mut seen = vec![0; sig.lengths.len()];
+        let mut key = INPUTS;
+        for (i, r) in sig.operands.iter().enumerate() {
+            match r {
+                OperandRule::One(p) => {
+                    self.charge()?;
+                    let shape = self.shape(&p.ty, &mut key, &mut seen)?;
+                    self.operands.push(shape);
+                }
+                OperandRule::Group(k) => self.group(key, *k, i, "ports")?,
+            }
+        }
+        key = OUTPUTS;
+        for (i, r) in sig.results.iter().enumerate() {
+            match r {
+                ResultRule::One(p) | ResultRule::Repeat(p, _) => {
+                    for _ in 0..copies {
+                        self.charge()?;
+                        let shape = self.shape(&p.ty, &mut key, &mut seen)?;
+                        self.results.push(shape);
+                    }
+                }
+                ResultRule::Group(k) => self.group(key, *k, i, "results")?,
+            }
+        }
+        Ok(())
+    }
+    fn group(&mut self, key: u64, min: u64, prior: usize, limit: &str) -> Step<()> {
+        let n = self.coordinate(
+            key,
+            Span(
+                min.into(),
+                i128::from(wire::limit_named(limit)) - prior as i128,
+            ),
+            min.into(),
+        )?;
+        for _ in 0..n.fixed()? {
+            self.charge()?;
+        }
+        Ok(())
+    }
+    pub(super) fn prefix(&mut self, p: &Plan) -> Step<Option<Value>> {
+        let sig = p.sig;
+        for (i, var) in sig.elements.iter().enumerate() {
+            self.coordinate(i as u64, Span(0, var.domain.len() as i128 - 1), 0)?;
+        }
+        self.settings(p)?;
+        let n = self
+            .multiplicity(p.repeat, true)?
+            .map(|x| x.span().0 as usize)
+            .unwrap_or(1);
+        let rounds = self.multiplicity(p.emit.as_ref(), true)?;
+        for (i, sources) in sig.lengths.iter().enumerate() {
+            self.charge()?;
+            let source = &sources[0];
+            let v = if let Source::Setting(k) = source {
+                self.settings[*k as usize].clone()
+            } else {
+                self.coordinate(LENGTHS + i as u64, AXIS, 2)?
+            };
+            self.lengths.push(v.clone());
+            if let Source::Fresh(Fresh::Builtin { range, .. }) = source {
+                let bounds = self.range(range)?;
+                self.charge()?;
+                self.empty(&bounds)?;
+                self.member(&v, &bounds)?.require()?;
+            }
+        }
+        self.ports(sig, n)?;
+        for c in &sig.constraints {
+            let pred = self.predicate(c)?;
+            self.second(c, &pred)?;
+            self.truth_test(&pred)?.require()?;
+        }
+        Ok(rounds)
+    }
+}
+
+struct RangeValues(Value, Option<Value>);
+enum Predicate {
+    Equal(Value, Value, Vec<Predicate>),
+    Divisible(Value, i64),
+    Within(Value, RangeValues),
+}
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    True,
+    False,
+    Unknown(Dependency),
+}
+use Answer::*;
+impl Answer {
+    fn require(self) -> Step<()> {
+        match self {
+            True => Ok(()),
+            False => Err(Stop::Excluded),
+            Unknown(d) => Err(Stop::Check(d, invalid())),
+        }
+    }
+}
+impl Run<'_> {
+    fn le(&mut self, x: &Value, y: &Value) -> Step<Answer> {
+        self.charge()?;
+        Ok(if x.id == y.id || x.span().1 <= y.span().0 {
+            True
+        } else if x.span().0 > y.span().1 {
+            False
+        } else {
+            Unknown(x.dep.or(y.dep))
+        })
+    }
+    fn range(&mut self, r: &Range) -> Step<RangeValues> {
+        self.charge()?;
+        Ok(RangeValues(
+            self.dimension(&r.low)?,
+            r.high.as_ref().map(|x| self.dimension(x)).transpose()?,
+        ))
+    }
+    fn empty(&mut self, r: &RangeValues) -> Step<()> {
+        if let Some(high) = &r.1 {
+            self.le(&r.0, high)?.require()?
+        }
+        Ok(())
+    }
+    fn member(&mut self, v: &Value, r: &RangeValues) -> Step<Answer> {
+        let lo = self.le(&r.0, v)?;
+        if matches!(lo, False) {
+            return Ok(False);
+        }
+        let Some(high) = &r.1 else { return Ok(lo) };
+        Ok(match self.le(v, high)? {
+            False => False,
+            hi if matches!(lo, True) => hi,
+            _ => lo,
+        })
+    }
+    fn predicate(&mut self, c: &Constraint) -> Step<Predicate> {
+        self.charge()?;
+        use Constraint::*;
+        Ok(match c {
+            Equal(a, b) => Predicate::Equal(self.dimension(a)?, self.dimension(b)?, vec![]),
+            Divisible(a, k) => Predicate::Divisible(self.dimension(a)?, *k),
+            Within(v, r) => Predicate::Within(self.dimension(v)?, self.range(r)?),
+            Conditioned {
+                left,
+                right,
+                premises,
+            } => Predicate::Equal(
+                self.dimension(left)?,
+                self.dimension(right)?,
+                premises
+                    .iter()
+                    .map(|p| self.predicate(p))
+                    .collect::<Step<_>>()?,
+            ),
+        })
+    }
+    fn revisit(&mut self, d: &Dim) -> Step<()> {
+        self.charge()?;
+        match d {
+            Dim::Product(a, b) | Dim::Add(a, b) => {
+                self.revisit(a)?;
+                self.revisit(b)
+            }
+            Dim::Scale(_, x) | Dim::Quotient(x, _) | Dim::Remainder(x, _) => self.revisit(x),
+            _ => Ok(()),
+        }
+    }
+    fn second(&mut self, c: &Constraint, p: &Predicate) -> Step<()> {
+        self.charge()?;
+        use Constraint::*;
+        match (c, p) {
+            (Within(a, r), Predicate::Within(_, values)) => {
+                self.revisit(a)?;
+                self.charge()?;
+                self.revisit(&r.low)?;
+                if let Some(h) = &r.high {
+                    self.revisit(h)?
+                }
+                self.empty(values)?
+            }
+            (Divisible(a, _), _) => self.revisit(a)?,
+            (Equal(a, b), _) => {
+                self.revisit(a)?;
+                self.revisit(b)?;
+            }
+            (
+                Conditioned {
+                    left,
+                    right,
+                    premises,
+                },
+                Predicate::Equal(_, _, children),
+            ) => {
+                self.revisit(left)?;
+                self.revisit(right)?;
+                for (c, p) in premises.iter().zip(children) {
+                    self.second(c, p)?
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+    fn truth_test(&mut self, p: &Predicate) -> Step<Answer> {
+        self.charge()?;
+        Ok(match p {
+            Predicate::Within(v, r) => self.member(v, r)?,
+            Predicate::Divisible(v, k) => {
+                if !v.span().single() {
+                    Unknown(v.dep)
+                } else if v.span().0 % i128::from(*k) == 0 {
+                    True
+                } else {
+                    False
+                }
+            }
+            Predicate::Equal(x, y, premises) => {
+                let mut first = None;
+                for premise in premises {
+                    match self.truth_test(premise)? {
+                        False => return Ok(True),
+                        Unknown(d) if first.is_none() => first = Some(d),
+                        _ => (),
+                    }
+                }
+                match self.equal(x, y)? {
+                    Some(true) => True,
+                    eq => match first {
+                        Some(d) => Unknown(d),
+                        None if eq.is_none() => Unknown(x.dep.or(y.dep)),
+                        _ => False,
+                    },
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn membership_charges_only_reached_tests() {
+        for replay in [true, false] {
+            for n in [2, 3, 6] {
+                for cap in [1, 2] {
+                    let mut meter = Meter { used: 0, cap };
+                    let bounds = Bounds::new();
+                    let mut run = Run::new(&mut meter, &bounds, replay);
+                    let range = RangeValues(run.int(3), Some(run.int(5)));
+                    let value = run.int(n);
+                    let answer = run.member(&value, &range);
+                    if n > 2 && cap == 1 {
+                        assert!(matches!(answer, Err(Stop::Exhausted)))
+                    } else {
+                        assert_eq!(matches!(answer, Ok(True)), n == 3)
+                    }
+                    assert_eq!(meter.used, if n == 2 { 1 } else { cap });
+                }
+            }
+        }
+        for high in [true, false] {
+            let bounds = Bounds::new();
+            let mut meter = Meter { used: 0, cap: 3 };
+            let mut run = Run::new(&mut meter, &bounds, false);
+            let range = RangeValues(run.int(3), high.then(|| run.int(5)));
+            let v = run.num(Span(2, 4), Dependency(0, Span(2, 4)));
+            run.empty(&range).unwrap();
+            assert_eq!(run.meter.used, u64::from(high));
+            assert!(matches!(run.member(&v, &range), Ok(Unknown(_))));
+            assert_eq!(meter.used, if high { 3 } else { 1 });
+        }
+    }
+    #[test]
+    fn later_false_comparisons_discard_earlier_unknowns() {
+        let mut meter = Meter { cap: 100, used: 0 };
+        let bounds = Bounds::new();
+        let mut r = Run::new(&mut meter, &bounds, false);
+        let x = r.num(Span(0, 3), Dependency(0, Span(0, 3)));
+        let a = r.int(1);
+        let b = r.int(2);
+        for decisive in [false, true] {
+            let mut premises = vec![Predicate::Equal(x.clone(), a.clone(), vec![])];
+            let mut left = vec![x.clone()];
+            let mut right = vec![a.clone()];
+            if decisive {
+                premises.push(Predicate::Equal(a.clone(), b.clone(), vec![]));
+                left.push(a.clone());
+                right.push(b.clone());
+            }
+            let pred = Predicate::Equal(a.clone(), b.clone(), premises);
+            assert_eq!(matches!(r.truth_test(&pred), Ok(True)), decisive);
+            let (l, h) = (r.list(left, NONE), r.list(right, NONE));
+            assert_eq!(r.equal(&l, &h).unwrap(), decisive.then_some(false));
+        }
+    }
+}

@@ -300,6 +300,17 @@ pub fn meaning(name: &str) -> Option<&'static Record> {
     primitive(name).or_else(|| definitions::REGISTERED.meanings.get(name))
 }
 /// Names select a writer's built-in. On input only the digest grants use.
+pub(super) fn published() -> impl Iterator<Item = (Text, &'static [u8])> {
+    definitions::SOURCE
+        .split("\ndefinition ")
+        .skip(1)
+        .take(27)
+        .map(|d| {
+            let name = d.lines().next().unwrap();
+            (name, definitions::REGISTERED.meanings[name].bytes())
+        })
+}
+
 pub(super) fn registered(id: &Digest) -> bool {
     static IDS: LazyLock<BTreeSet<Digest>> = LazyLock::new(|| {
         PRIMITIVES

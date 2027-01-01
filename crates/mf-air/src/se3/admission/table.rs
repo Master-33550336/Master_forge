@@ -424,22 +424,6 @@ pub(super) fn emit_count(table: &[u8]) -> Result<Option<Expr>> {
     }
     Ok(some(arg(emit, 0)).map(decode::expr))
 }
-pub(super) fn known_count(expr: &Expr, signature: &Signature) -> Result<Option<usize>> {
-    if let Expr::Int(n) = expr {
-        return check_count(*n).map(Some);
-    }
-    // The only varying count in the registry is the split setting. Its
-    // signature and emit read the very same slot. Registration never
-    // substitutes arbitrary unknowns for the declared setting domain.
-    if let Expr::Setting(i) = expr {
-        return signature
-            .settings
-            .get(*i as usize)
-            .map(|_| None)
-            .ok_or_else(invalid);
-    }
-    arity(expr, &[]).map(Some)
-}
 fn check_count(count: i64) -> Result<usize> {
     if count < 1 || count as u64 > wire::limit_named("results") {
         return Err(error("PortMismatch", "count"));
@@ -455,7 +439,10 @@ pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
         operands: vec![],
         declared: Open,
     };
-    let count = eval.eval(e)?.integer()?.ok_or_else(invalid)?;
+    let count = eval
+        .eval(e)?
+        .integer()?
+        .ok_or_else(|| error("PortMismatch", "open count"))?;
     check_count(count)
 }
 

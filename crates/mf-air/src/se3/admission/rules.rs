@@ -40,9 +40,8 @@ impl Environment<'_> {
                 }
                 match self.signature.settings[k] {
                     SettingType::Number(DType::Bool, ..) => Bool,
-                    SettingType::Number(DType::U64, _, None) => return Err(invalid()),
                     SettingType::Number(d, ..) if !d.floating() => Int,
-                    SettingType::Numbers(d) if !d.floating() && d != DType::U64 => list(Int),
+                    SettingType::Numbers(d) if !d.floating() => list(Int),
                     SettingType::Axes => list(Int),
                     SettingType::Length(_) => Int,
                     _ => return Err(invalid()),
@@ -157,12 +156,9 @@ pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
         locals: vec![],
         outputs: false,
     };
-    let repeat = if let [ResultRule::Repeat(_, e)] = sig.results.as_slice() {
+    if let [ResultRule::Repeat(_, e)] = sig.results.as_slice() {
         env.expect(e, Int)?;
-        table::known_count(e, sig)?
-    } else {
-        Some(sig.results.len())
-    };
+    }
     env.operands = sig
         .operands
         .iter()
@@ -237,10 +233,6 @@ pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
                         outputs: false,
                     };
                     counts.expect(&times, Int)?;
-                    let rounds = table::known_count(&times, sig)?;
-                    if matches!((rounds, repeat), (Some(a),Some(b)) if a != b) {
-                        return Err(count());
-                    }
                     env.locals.push(Int)
                 }
                 for argument in items(arg(inst, 1)) {

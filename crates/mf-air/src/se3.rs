@@ -155,8 +155,8 @@ pub use policy::{Codec, Pin};
 mod admission;
 mod decode;
 pub use admission::{
-    Approvals, Input, Node, Program, Region, RegionSummary, read_program, read_regions,
-    read_with_approvals,
+    Approvals, Input, Node, Program, ProofError, ProofReader, Region, RegionSummary, read_program,
+    read_regions, read_with_approvals,
 };
 mod inventory;
 pub use inventory::External;

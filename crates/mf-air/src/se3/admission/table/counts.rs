@@ -187,8 +187,7 @@ fn generated_lists_stop_only_on_reached_paths() {
     let open = [Some(Setting::Length(Dim::Length(0)))];
     let mut state = frame(&[], &[], &open).unwrap();
     assert_eq!(state.eval(&pick(3)), Err(limit()));
-    let sig = decode::signature(field(meaning("core.key/rng_split@1").unwrap().bytes(), 4));
-    assert_eq!(known_count(&bad(), &sig), Err(limit()));
+    assert_eq!(arity(&bad(), &[]), Err(limit()));
 }
 
 #[test]

@@ -1,0 +1,211 @@
+use super::*;
+pub(super) enum Instruction {
+    Let(Expr),
+    Need(Expr),
+    Gives(Expr),
+    Open,
+    Emit(Vec<Argument>),
+}
+pub(super) enum Argument {
+    View(usize, Expr),
+    Scalar(DType, Expr),
+}
+impl Instruction {
+    pub(super) fn decode(inst: &[u8]) -> Self {
+        let a = arg(inst, 0);
+        match tag(inst) {
+            0 => Self::Let(decode::expr(a)),
+            1 => Self::Need(decode::expr(a)),
+            2 => Self::Gives(decode::expr(a)),
+            3 => Self::Open,
+            4 => Self::Emit(
+                items(arg(inst, 1))
+                    .map(|v| {
+                        let x = decode::expr(arg(v, 1));
+                        let t = arg(v, 0);
+                        if tag(v) == 0 {
+                            Argument::View(unsigned(t) as usize, x)
+                        } else {
+                            Argument::Scalar(decode::dtype(t), x)
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+impl Run<'_> {
+    pub(super) fn multiplicity(&mut self, e: Option<&Expr>, fixed: bool) -> Step<Option<Value>> {
+        let Some(e) = e else { return Ok(None) };
+        let v = self.eval(e)?;
+        v.within(Span(1, wire::limit_named("results").into()), count())?;
+        if fixed {
+            v.fixed()?;
+        }
+        Ok(Some(v))
+    }
+    fn agree(&mut self, x: &Value, y: &Value) -> Step<()> {
+        let equal = self.equal(x, y)?;
+        x.dep.or(y.dep).check(equal == Some(true), count())
+    }
+    pub(super) fn counts(&mut self, p: &Plan) -> Step<()> {
+        self.settings(p)?;
+        let repeat = self.multiplicity(p.repeat, false)?;
+        let rounds = self.multiplicity(p.emit.as_ref(), false)?;
+        let n = match repeat {
+            Some(v) if p.data != 0 => v,
+            _ => self.int(p.data as i128),
+        };
+        let yields = if let Some(r) = rounds {
+            self.agree(&n, &r)?;
+            self.int(1)
+        } else {
+            n
+        };
+        if let Some(body) = p.body {
+            let actual = self.int(body as i128);
+            self.agree(&yields, &actual)?;
+        }
+        Ok(())
+    }
+    fn gives(&mut self, v: &Value) -> Step<()> {
+        if !matches!(v.kind, Kind::List(_, _, true)) {
+            for x in v.items()? {
+                self.charge()?;
+                x.within(AXIS, error("NegativeGivenAxis", "gives axis"))?;
+            }
+        }
+        for i in 0..self.results.len() {
+            self.charge()?;
+            if self.equal(v, &self.results[i].clone())? == Some(false) {
+                return Err(Stop::Excluded);
+            }
+        }
+        Ok(())
+    }
+    fn view(&mut self, source: &Value, groups: &Value) -> Step<()> {
+        let list = groups.items()?;
+        let mut shape = vec![];
+        for group in list {
+            let extents = group.items()?.iter().map(|v| &v.digit()[0]);
+            shape.push(self.product(extents, group.dep)?);
+        }
+        self.product(&shape, groups.dep)?;
+        let size = self.product(source.items()?, source.dep)?;
+        let d = source.dep.or(groups.dep);
+        let mut empty = false;
+        let mut uncertain = false;
+        for group in list {
+            for v in group.items()? {
+                self.charge()?;
+                let n = v.digit()[0].span();
+                empty |= n.1 == 0;
+                uncertain |= n.0 == 0;
+            }
+        }
+        if empty {
+            return Ok(());
+        }
+        d.check(!uncertain, invalid())?;
+        let mut upper = 0i128;
+        for group in list {
+            for v in group.items()? {
+                self.charge()?;
+                let [extent, step] = v.digit();
+                upper = upper.saturating_add((extent.span().1 - 1) * step.span().1);
+            }
+        }
+        d.check(upper < size.span().0, invalid())
+    }
+    fn emit(&mut self, args: &[Argument], rounds: Option<&Value>) -> Step<()> {
+        for index in 0..rounds.map_or(1, |v| v.span().0) {
+            if let Some(r) = rounds {
+                self.charge()?;
+                let i = self.num(Span::point(index), r.dep);
+                self.locals.push(i);
+            }
+            for arg in args {
+                self.charge()?;
+                match arg {
+                    Argument::View(i, e) => {
+                        let groups = self.eval(e)?;
+                        self.view(&self.operands[*i].clone(), &groups)?;
+                    }
+                    Argument::Scalar(dtype, e) => {
+                        let v = self.eval(e)?;
+                        self.fit(&v, domain::limits(*dtype))?;
+                    }
+                }
+            }
+            self.charge()?;
+            if rounds.is_some() {
+                self.locals.pop();
+            }
+        }
+        Ok(())
+    }
+    fn direct(&mut self, elementwise: bool) -> Step<()> {
+        self.charge()?;
+        if elementwise {
+            let all = self
+                .operands
+                .iter()
+                .chain(&self.results)
+                .cloned()
+                .collect::<Vec<_>>();
+            for (i, x) in all.iter().enumerate() {
+                for y in &all[i + 1..] {
+                    match self.equal(x, y)? {
+                        Some(true) => (),
+                        Some(false) => return Err(Stop::Excluded),
+                        None => return Err(Stop::Check(x.dep.or(y.dep), invalid())),
+                    }
+                }
+            }
+            for shape in all {
+                self.product(shape.items()?, shape.dep)?;
+            }
+        }
+        self.charge()
+    }
+    pub(super) fn rule(&mut self, p: &Plan) -> Step<()> {
+        let rounds = self.prefix(p)?;
+        let original = self.operands.len();
+        if matches!(p.form, 1 | 2) {
+            self.direct(p.form == 2)?
+        }
+        for inst in &p.instructions {
+            self.charge()?;
+            match inst {
+                Instruction::Let(e) => {
+                    let v = self.eval(e)?;
+                    self.locals.push(v);
+                }
+                Instruction::Need(e) => {
+                    if !self.eval(e)?.decide()? {
+                        return Err(Stop::Excluded);
+                    }
+                }
+                Instruction::Gives(e) => {
+                    let shape = self.eval(e)?;
+                    self.gives(&shape)?;
+                }
+                Instruction::Open => {
+                    let two = self.int(2);
+                    let shape = self.list(vec![two], NONE);
+                    self.operands.push(shape);
+                }
+                Instruction::Emit(args) => self.emit(args, rounds.as_ref())?,
+            }
+        }
+        self.operands.truncate(original);
+        self.locals.clear();
+        if let Some(e) = &p.reduction {
+            self.charge()?;
+            self.eval(e)?
+                .within(AXIS, error("NegativeReductionLength", "reduction length"))?;
+        }
+        Ok(())
+    }
+}

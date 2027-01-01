@@ -174,6 +174,13 @@ fn check_sources(sig: &Signature, registered: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 pub(super) fn definition(m: &[u8]) -> Result<Signature> {
+    checked_definition(m, None, &mut ProofReader::default())
+}
+pub(super) fn checked_definition(
+    m: &[u8],
+    body: Option<usize>,
+    reader: &mut ProofReader,
+) -> Result<Signature> {
     let rule = field(m, 6);
     let meaning_field = field(m, 13);
     let form = tag(rule);
@@ -255,6 +262,7 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
     check_sources(&sig, registered)?;
     boundary.scope.validate(&[])?;
     rules::check(m, &sig)?;
+    proof::check(m, &sig, body, reader)?;
     let mut deps = vec![];
     let mut add = |kind, digest: &[u8]| {
         let value = tuple(&[&boundary::unit(kind), digest]);
@@ -311,23 +319,9 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
     Ok(sig)
 }
 
+#[cfg(test)]
 pub(super) fn body_results(sig: &Signature, n: usize, emit: Option<&Expr>) -> Result<()> {
-    let rounds = emit
-        .map(|e| table::known_count(e, sig))
-        .transpose()?
-        .flatten();
-    let signature = match sig.results.as_slice() {
-        [ResultRule::Repeat(_, expr)] => table::known_count(expr, sig)?,
-        rules => Some(rules.len()),
-    };
-    if emit.is_some() {
-        if n != 1 || matches!((rounds, signature), (Some(a), Some(b)) if a != b) {
-            return Err(count());
-        }
-    } else if signature.is_some_and(|k| k != n) || signature.is_none() && n == 0 {
-        return Err(count());
-    }
-    Ok(())
+    proof::body_results(sig, n, emit)
 }
 
 #[cfg(test)]

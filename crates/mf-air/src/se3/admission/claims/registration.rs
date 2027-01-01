@@ -4,7 +4,7 @@ use boundary::{sum, unit};
 
 use super::field_changed as change;
 
-fn refusal(m: &[u8], earlier: bool, unused: bool) -> (Error, usize) {
+fn exchange_for(m: &[u8], earlier: bool, unused: bool) -> (Vec<u8>, usize) {
     let meaning_record =
         Record::encode(Tag::Meaning, &items(m).skip(1).collect::<Vec<_>>()).unwrap();
     let zero = 0u64.to_le_bytes();
@@ -55,15 +55,19 @@ fn refusal(m: &[u8], earlier: bool, unused: bool) -> (Error, usize) {
             .insert((Tag::Meaning, *records[0].digest()), m);
     }
     let bytes = exchange.encode();
-    let pin = Pin::new(PROFILE, Some(*schema()), Codec::Se3).unwrap();
-    let error = read_regions(&bytes, &[pin], &Approvals::default()).unwrap_err();
-    assert_eq!(read_program(&bytes, &[pin]).unwrap_err(), error);
     let offset = if unused {
         0
     } else {
         let row = records[1].bytes();
         bytes.windows(row.len()).position(|w| w == row).unwrap()
     };
+    (bytes, offset)
+}
+fn refusal(m: &[u8], earlier: bool, unused: bool) -> (Error, usize) {
+    let (bytes, offset) = exchange_for(m, earlier, unused);
+    let pin = Pin::new(PROFILE, Some(*schema()), Codec::Se3).unwrap();
+    let error = read_regions(&bytes, &[pin], &Approvals::default()).unwrap_err();
+    assert_eq!(read_program(&bytes, &[pin]).unwrap_err(), error);
     (error, offset)
 }
 
@@ -123,7 +127,15 @@ fn table(argument: &[u8], count: &[u8]) -> Vec<u8> {
     let gives = sum(2, &[&unit(3)]);
     let emit = sum(4, &[count, &tuple(&[argument])]);
     let t = tuple(&[&1u64.to_le_bytes(), &tuple(&[&gives, &emit])]);
-    change(m, 6, &sum(3, &[&t]))
+    let m = change(m, 6, &sum(3, &[&t]));
+    if tag(argument) == 0 {
+        return m;
+    }
+    // The copy body ties its input and output elements. A scalar argument
+    // therefore requires that very dtype for every signature assignment.
+    let sig = field(&m, 4);
+    let var = change(field(field(sig, 0), 0), 0, &tuple(&[arg(argument, 0)]));
+    change(&m, 4, &change(sig, 0, &tuple(&[&var])))
 }
 
 fn int(k: i64) -> Vec<u8> {
@@ -133,7 +145,12 @@ fn int(k: i64) -> Vec<u8> {
 #[test]
 fn typed_table_without_a_view_reaches_the_row() {
     let arg = sum(1, &[&unit(4), &int(0)]);
-    unsupported_at_row(&table(&arg, &unit(0)));
+    let m = table(&arg, &unit(0));
+    unsupported_at_row(&m);
+    let original = meaning("core.tensor/reshape@1").unwrap().bytes();
+    let unbound = change(&m, 4, field(original, 4));
+    let (e, _) = refusal(&unbound, false, false);
+    assert_eq!((e.name, e.reason), ("DefinitionInvalid", "binders"));
 }
 
 #[test]
@@ -251,5 +268,34 @@ fn arity_needs_a_closed_count() {
     assert_eq!(
         table::arity(&Expr::Setting(0), &[open]),
         Err(error("PortMismatch", "open count"))
+    );
+}
+
+#[test]
+fn local_proof_stops_keep_the_entry_offset_and_prior_checks() {
+    let m = view(2, 2);
+    let (bytes, _) = exchange_for(&m, false, false);
+    let pin = Pin::new(PROFILE, Some(*schema()), Codec::Se3).unwrap();
+    let rights = Approvals::default();
+    let mut reader = ProofReader::default();
+    let (error, _) = refusal(&m, false, false);
+    let offset = bytes.windows(m.len()).position(|w| w == m).unwrap();
+    assert_eq!(error.offset, offset);
+    reader.set_budget(Some(0));
+    assert_eq!(
+        reader.read_regions(&bytes, &[pin], &rights),
+        Err(ProofError::UndecidedWithinBudget { offset })
+    );
+    let (surplus, _) = exchange_for(&m, false, true);
+    assert!(
+        matches!(reader.read_regions(&surplus,&[pin],&rights),Err(ProofError::Format{error,..}) if error.name=="Surplus")
+    );
+    reader.set_budget(None);
+    assert_eq!(
+        reader.read_program(&bytes, &[pin], &rights).unwrap_err(),
+        ProofError::Format {
+            error,
+            passes_with_larger_budget: false
+        }
     );
 }

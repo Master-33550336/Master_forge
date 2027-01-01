@@ -8,6 +8,8 @@ pub(super) mod claims;
 mod numbers;
 mod operation;
 mod ports;
+mod proof;
+pub use proof::{ProofError, ProofReader};
 mod region;
 mod rules;
 mod settings;
@@ -23,6 +25,18 @@ impl From<Refusal> for Error {
             source: Some(Box::new(e)),
         }
     }
+}
+// Multiplicity applies to data, while channel positions still belong to
+// the full signature checked during binding.
+fn data_results(sig: &Signature, copies: usize) -> usize {
+    sig.results
+        .iter()
+        .map(|r| match r {
+            ResultRule::One(p) => usize::from(!matches!(p.ty, Type::Token(_))),
+            ResultRule::Repeat(p, _) if !matches!(p.ty, Type::Token(_)) => copies,
+            _ => 0,
+        })
+        .sum()
 }
 fn count() -> Error {
     error("PortMismatch", "count")
@@ -99,7 +113,15 @@ pub fn read_with_approvals<'a>(
     pins: &[Pin],
     rights: &Approvals,
 ) -> Result<Exchange<'a>> {
-    let (exchange, checked) = check_exchange(bytes, pins, rights)?;
+    program_with_reader(bytes, pins, rights, &mut ProofReader::default())
+}
+fn program_with_reader<'a>(
+    bytes: &'a [u8],
+    pins: &[Pin],
+    rights: &Approvals,
+    reader: &mut ProofReader,
+) -> Result<Exchange<'a>> {
+    let (exchange, checked) = check_exchange(bytes, pins, rights, reader)?;
     let root = exchange.entries[&(Tag::Region, *exchange.root())];
     check_program(&checked[exchange.root()], false).map_err(|e| e.at(Some(bytes), root))?;
     Ok(exchange)
@@ -122,7 +144,15 @@ pub fn read_regions(
     pins: &[Pin],
     rights: &Approvals,
 ) -> Result<BTreeMap<Digest, RegionSummary>> {
-    let (_, checked) = check_exchange(bytes, pins, rights)?;
+    regions_with_reader(bytes, pins, rights, &mut ProofReader::default())
+}
+fn regions_with_reader(
+    bytes: &[u8],
+    pins: &[Pin],
+    rights: &Approvals,
+    reader: &mut ProofReader,
+) -> Result<BTreeMap<Digest, RegionSummary>> {
+    let (_, checked) = check_exchange(bytes, pins, rights, reader)?;
     Ok(checked
         .into_iter()
         .map(|(id, region)| {
@@ -141,12 +171,13 @@ fn check_exchange<'a>(
     bytes: &'a [u8],
     pins: &[Pin],
     rights: &Approvals,
+    reader: &mut ProofReader,
 ) -> Result<(Exchange<'a>, BTreeMap<Digest, region::Summary>)> {
     let exchange = inspect(bytes)?;
     Pin::new(PROFILE, Some(*schema()), Codec::Se3)?.check_lock(pins)?;
     let root = exchange.entries[&(Tag::Region, *exchange.root())];
     let at_root = |e: Error| e.at(Some(bytes), root);
-    let checked = regions(&exchange, true).map_err(at_root)?;
+    let checked = check_regions(&exchange, true, reader).map_err(at_root)?;
     rights.check(&exchange.entries, &checked).map_err(at_root)?;
     Ok((exchange, checked))
 }
@@ -160,12 +191,27 @@ fn check_program(program: &region::Summary, submitted_open: bool) -> Result<()> 
 }
 
 fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, region::Summary>> {
+    check_regions(exchange, program, &mut ProofReader::default())
+}
+
+fn check_regions(
+    exchange: &Exchange<'_>,
+    program: bool,
+    reader: &mut ProofReader,
+) -> Result<BTreeMap<Digest, region::Summary>> {
     let entries = &exchange.entries;
     let mut signatures = BTreeMap::new();
     for (d, m) in records(entries, Tag::Meaning) {
+        let meaning = field(m, 13);
+        let body = (tag(meaning) == 2).then(|| {
+            let region = entries[&(Tag::Region, digest(arg(meaning, 0)))];
+            items(field(region, 7))
+                .filter(|y| tag(field(field(y, 0), 0)) != 2)
+                .count()
+        });
         signatures.insert(
             d,
-            claims::definition(m).map_err(|e| {
+            claims::checked_definition(m, body, reader).map_err(|e| {
                 let at = e
                     .source
                     .as_ref()
@@ -225,19 +271,9 @@ fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, re
                     continue;
                 }
                 let rule = field(m, 6);
-                let count = if tag(rule) == 3 {
-                    table::emit_count(arg(rule, 0))?
-                } else {
-                    None
-                };
                 summary
                     .choices
                     .definition(&signatures[&id], &summary.boundary, rule)?;
-                claims::body_results(
-                    &signatures[&id],
-                    summary.boundary.yields.len(),
-                    count.as_ref(),
-                )?;
             }
         }
         checked.insert(r, summary);

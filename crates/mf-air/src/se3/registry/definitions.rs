@@ -2,7 +2,7 @@
 //! accepted on an untrusted input path.
 use super::*;
 mod body;
-const SOURCE: &str = include_str!("../../../../../schemas/air-se3/definitions-v1.txt");
+pub(super) const SOURCE: &str = include_str!("../../../../../schemas/air-se3/definitions-v1.txt");
 pub(super) struct Registry {
     pub(super) meanings: BTreeMap<Text, Record>,
     pub(super) records: BTreeMap<exchange::Key, Record>,
