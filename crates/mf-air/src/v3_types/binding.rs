@@ -424,17 +424,9 @@ impl Boundary {
         Ok(())
     }
     pub fn bind(&self, args: &[Type], results: &[Type]) -> Result<Checks> {
-        let out = self.bind_ports(args, results, None)?;
+        let out = self.bind_child(args, results, None, None)?;
         out.sources()?;
         Ok(out)
-    }
-    pub(super) fn bind_ports(
-        &self,
-        args: &[Type],
-        results: &[Type],
-        caller: Option<&Scope>,
-    ) -> Result<Checks> {
-        self.bind_child(args, results, caller, None)
     }
     pub(super) fn bind_child(
         &self,
