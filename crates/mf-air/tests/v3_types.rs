@@ -2257,7 +2257,14 @@ fn substituted_body_range_includes_unused_producers() {
             if n == 1 {
                 assert_eq!(result.unwrap_err().reason, "empty range");
             } else {
-                result.unwrap();
+                let checked = result.unwrap();
+                if export {
+                    assert_eq!(checked.run_with_fresh(&[], &[(1, 2)]), Ok(()));
+                    assert_eq!(
+                        checked.run_with_fresh(&[], &[(1, 1)]),
+                        Err(Stop::Fault(Fault::ShapeMismatch))
+                    );
+                }
             }
         }
     }
