@@ -28,6 +28,16 @@ pub fn extent(d: &Dim, lengths: &[i64]) -> Result<Tensor> {
         data: [Number::Int(n.into())].into(),
     })
 }
+fn input(t: &Tensor) -> Result<()> {
+    let dims =
+        t.ty.array()?
+            .1
+            .iter()
+            .map(|&n| Ok(Dim::Literal(n.try_into().map_err(|_| Budget)?)))
+            .collect::<Result<Vec<_>>>()?;
+    Dim::check_product(&dims).map_err(|_| Budget)?;
+    t.check("input")
+}
 fn scalar(t: &Tensor) -> Result<i128> {
     let (_, []) = t.ty.array()? else {
         return Err(ShapeMismatch);
@@ -37,11 +47,10 @@ fn scalar(t: &Tensor) -> Result<i128> {
     };
     Ok(*n)
 }
-/// A guarded prefix for a registered producer. No new operation is
-/// registered in the public profile by this computation.
+/// Slice a concrete tensor. This helper does not bind a symbolic length.
 pub fn prefix(x: &Tensor, k: &Tensor) -> Result<Tensor> {
-    x.check("input")?;
-    k.check("input")?;
+    input(x)?;
+    input(k)?;
     let (Element::I32, [width]) = x.ty.array()? else {
         return Err(ShapeMismatch);
     };
@@ -62,7 +71,7 @@ pub fn arithmetic(name: &str, element: Element, args: &[Tensor]) -> Result<Tenso
         return Err(Unsupported(name.into()));
     }
     for t in args {
-        t.check("input")?;
+        input(t)?;
     }
     let dims = args.first().ok_or(ShapeMismatch)?.ty.array()?.1;
     let mut n = Node::new(name, 0);
@@ -172,21 +181,19 @@ fn matches_port(port: &Port, ty: &Type, lengths: &[i64]) -> Result<()> {
     if p.element != E::Concrete(types::dtype(e)?) || d.len() != axes.len() {
         return Err(ShapeMismatch);
     }
-    let mut concrete = Vec::with_capacity(d.len());
     for (axis, &width) in axes.iter().zip(d) {
-        let n = axis.dim.extent(lengths).map_err(|e| {
-            if e.kind == "ProductTooLarge" {
-                Budget
-            } else {
-                ShapeMismatch
-            }
-        })?;
+        let n = axis.dim.extent(lengths).map_err(|e| stop(e.into()))?;
         if n as u64 != width as u64 {
             return Err(ShapeMismatch);
         }
-        concrete.push(Dim::Literal(n));
     }
-    Dim::check_product(&concrete).map_err(|_| Budget)
+    Ok(())
+}
+fn stop(s: Stop) -> super::Error {
+    match s {
+        Stop::Limit => Budget,
+        Stop::Fault(_) => ShapeMismatch,
+    }
 }
 impl TypedControl<'_> {
     pub fn run(
@@ -209,25 +216,19 @@ impl TypedControl<'_> {
         if self.inputs.len() != args.len() || self.outputs.len() != results.len() {
             return Err(ShapeMismatch);
         }
+        checks.run(lengths).map_err(stop)?;
         for (p, t) in self.inputs.iter().zip(args) {
-            t.check("input")?;
+            input(t)?;
             matches_port(p, &t.ty, lengths)?;
         }
         for (p, t) in self.outputs.iter().zip(results) {
             matches_port(p, t, lengths)?;
         }
-        let stop = |s| match s {
-            Stop::Limit => Budget,
-            Stop::Fault(_) => ShapeMismatch,
-        };
-        checks.run(lengths).map_err(stop)?;
         let mut enter = |i: usize, j, frame: &[Tensor], expected: &[Type]| {
-            checks
-                .children
-                .get(i)
-                .ok_or(InvalidProgram)?
-                .run(lengths)
-                .map_err(stop)?;
+            let child = checks.children.get(i).ok_or(InvalidProgram)?;
+            if control != Control::Call {
+                child.run(lengths).map_err(stop)?;
+            }
             let ys = visit(i, j, frame)?;
             verify(&ys, expected)?;
             Ok(ys)
@@ -321,7 +322,7 @@ impl TypedControl<'_> {
 }
 
 pub fn roll(x: &Tensor, axis: u8, shift: i32) -> Result<Tensor> {
-    x.check("input")?;
+    input(x)?;
     if !(-8388608..=8388607).contains(&shift) {
         return Err(SettingInvalid);
     }
@@ -331,7 +332,7 @@ pub fn roll(x: &Tensor, axis: u8, shift: i32) -> Result<Tensor> {
 }
 /// Keep the selected axes as a list. The older mask cannot name axis 32.
 pub fn reduce_max(x: &Tensor, axes: &[u8]) -> Result<Tensor> {
-    x.check("input")?;
+    input(x)?;
     let (e, shape) = x.ty.array()?;
     if !super::numbers::floating(e) {
         return Err(ShapeMismatch);

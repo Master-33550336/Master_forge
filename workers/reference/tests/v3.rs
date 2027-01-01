@@ -474,3 +474,218 @@ fn prefix_runs_for_unused_results_at_the_first_failing_visit() {
     .unwrap();
     assert_eq!(&*ys[0].data, &[Number::Int(8), Number::Int(5)]);
 }
+
+#[test]
+fn direct_tensor_operations_recheck_zero_shapes() {
+    let shape = [0, 65536, 65536, 65536, 65536];
+    let a = ints(&shape, &[]);
+    let b = Tensor::floats(shape.to_vec(), []);
+    for result in [
+        arithmetic("neg", Element::I32, std::slice::from_ref(&a)),
+        roll(&a, 1, 0),
+        reduce_max(&b, &[1]),
+    ] {
+        assert_eq!(result.unwrap_err(), Error::Budget);
+    }
+}
+#[test]
+fn zero_visits_do_not_remove_the_cut_axis_from_product_checks() {
+    let mut seq = ty(&[0, 2]);
+    if let Port::Tensor(_, axes) = &mut seq {
+        axes[0].dim = Dim::Scale(0, Box::new(Dim::Length(0)));
+    }
+    let ports = [seq];
+    let op = TypedControl {
+        op: Control::Map { sliced: 1, axis: 0 },
+        inputs: &ports,
+        outputs: &ports,
+        children: &[child(vec![ty(&[2])], vec![ty(&[2])])],
+    };
+    let a = ints(&[0, 2], &[]);
+    assert_eq!(
+        op.run(
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&a.ty),
+            &[i64::MAX],
+            |_, _, _| panic!("empty")
+        )
+        .unwrap_err(),
+        Error::Budget
+    );
+}
+
+fn vector(d: Dim) -> Port {
+    let mut v = ty(&[1]);
+    if let Port::Tensor(_, axes) = &mut v {
+        axes[0].dim = d;
+    }
+    v
+}
+fn range(high: i64) -> mf_air::inspection::v3_types::Range {
+    mf_air::inspection::v3_types::Range {
+        low: Dim::Literal(0),
+        high: Some(Dim::Literal(high)),
+    }
+}
+
+#[test]
+fn open_yields_check_the_bound_length_before_the_callback() {
+    use mf_air::inspection::v3_types::{Length, Scope};
+    let outputs = [vector(Dim::Length(0)), vector(Dim::Length(0))];
+    let caller = Scope {
+        lengths: vec![Length::Open(None)],
+        ..Default::default()
+    };
+    for second in [Length::Open(None), Length::Fresh(range(4))] {
+        let mut b = child(vec![], vec![vector(Dim::Length(0)), vector(Dim::Length(1))]);
+        b.scope.lengths = vec![Length::Open(Some(range(2))), second.clone()];
+        let children = [b];
+        let call = TypedControl {
+            op: Control::Call,
+            inputs: &[],
+            outputs: &outputs,
+            children: &children,
+        };
+        let checked = Control::Call.check_row(&[], &outputs, &children, None, &caller);
+        for n in [2, 3] {
+            let expected = vec![Type::Array(Element::I32, vec![n as usize]); 2];
+            let mut visits = 0;
+            let r = call.run(&[], &expected, &[n], |_, _, _| {
+                visits += 1;
+                Err(Error::IntegerOverflow)
+            });
+            let allowed = n == 2 && matches!(second, Length::Open(_));
+            assert_eq!(
+                r.unwrap_err(),
+                if allowed {
+                    Error::IntegerOverflow
+                } else {
+                    Error::ShapeMismatch
+                }
+            );
+            assert_eq!(visits, usize::from(allowed));
+            if matches!(second, Length::Open(_)) {
+                assert_eq!(checked.as_ref().unwrap().run(&[n]).is_ok(), allowed);
+            } else {
+                assert_eq!(checked.as_ref().unwrap_err().reason, "unbound length");
+            }
+        }
+    }
+}
+
+#[test]
+fn fresh_outputs_stop_before_any_callback_or_supplied_expectation() {
+    use mf_air::inspection::v3_types::Length;
+    let m = Dim::Length(0);
+    let q = Dim::Length(1);
+    let three = Dim::Literal(3);
+    let mut b = child(vec![], vec![vector(m.clone()); 2]);
+    b.scope.lengths.push(Length::Fresh(range(3)));
+    let mut visits = 0;
+    for pair in [
+        [m.clone(), m.clone()],
+        [three.clone(), three.clone()],
+        [m.clone(), three.clone()],
+        [three.clone(), m.clone()],
+        [m.clone(), q.clone()],
+        [q.clone(), m.clone()],
+    ] {
+        let outputs = pair.clone().map(vector);
+        let call = TypedControl {
+            op: Control::Call,
+            inputs: &[],
+            outputs: &outputs,
+            children: std::slice::from_ref(&b),
+        };
+        for n in [2, 3, 4] {
+            let expected = pair
+                .clone()
+                .map(|d| Type::Array(Element::I32, vec![if d == three { 3 } else { n }]));
+            for lengths in [&[][..], &[n as i64; 2][..]] {
+                let r = call.run(&[], &expected, lengths, |_, _, _| {
+                    visits += 1;
+                    Ok(vec![ints(&[n], &vec![1; n]); 2])
+                });
+                assert_eq!(r.unwrap_err(), Error::ShapeMismatch);
+            }
+            let r = run_control(
+                Control::Call,
+                &[],
+                &expected,
+                std::slice::from_ref(&b),
+                |_, _, _| {
+                    visits += 1;
+                    Err(Error::IntegerOverflow)
+                },
+            );
+            assert_eq!(r.unwrap_err(), Error::ShapeMismatch);
+        }
+    }
+    b.scope.lengths.push(Length::Fresh(range(4)));
+    b.yields[1] = vector(q);
+    let call = TypedControl {
+        op: Control::Call,
+        inputs: &[],
+        outputs: &[vector(m.clone()), vector(m.clone())],
+        children: std::slice::from_ref(&b),
+    };
+    let r = call.run(
+        &[],
+        &vec![Type::Array(Element::I32, vec![2]); 2],
+        &[2],
+        |_, _, _| {
+            visits += 1;
+            Ok(vec![ints(&[2], &[1, 2]); 2])
+        },
+    );
+    assert_eq!(r.unwrap_err(), Error::ShapeMismatch);
+    assert_eq!(visits, 0);
+}
+
+#[test]
+fn private_fresh_slots_are_refused_even_in_an_unselected_arm() {
+    use mf_air::inspection::v3_types::{Constraint, Length};
+    let mut b = child(vec![], vec![ty(&[])]);
+    b.scope.lengths.push(Length::Fresh(range(4)));
+    b.scope
+        .constraints
+        .push(Constraint::Equal(Dim::Length(0), Dim::Literal(2)));
+    let branches = [child(vec![], vec![ty(&[])]), b];
+    for i in [0, 1] {
+        let r = run_control(
+            Control::Switch,
+            &[ints(&[], &[i])],
+            &[Type::Array(Element::I32, vec![])],
+            &branches,
+            |_, _, _| panic!("unavailable child visited"),
+        );
+        assert_eq!(r.unwrap_err(), Error::ShapeMismatch);
+    }
+}
+
+#[test]
+fn a_fresh_expression_or_bare_yield_cannot_run() {
+    use mf_air::inspection::v3_types::Length;
+    for dim in [
+        Dim::Length(0),
+        Dim::Add(Box::new(Dim::Length(0)), Box::new(Dim::Literal(1))),
+    ] {
+        let mut b = child(vec![], vec![vector(dim)]);
+        b.scope.lengths.push(Length::Fresh(range(4)));
+        let call = TypedControl {
+            op: Control::Call,
+            inputs: &[],
+            outputs: &[ty(&[3])],
+            children: &[b],
+        };
+        for lengths in [&[][..], &[3][..], &[9][..]] {
+            let r = call.run(
+                &[],
+                &[Type::Array(Element::I32, vec![3])],
+                lengths,
+                |_, _, _| panic!("unavailable producer visited"),
+            );
+            assert_eq!(r.unwrap_err(), Error::ShapeMismatch);
+        }
+    }
+}

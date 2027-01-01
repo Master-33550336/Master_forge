@@ -3,14 +3,21 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+// Reserve symbols above the 65,536 caller slots for unresolved child
+// lengths during port comparison. They never survive source admission.
+const LOCAL: u64 = 65536;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
     pub bindings: Vec<Dim>,
     pub guards: Vec<(Constraint, Fault)>,
     /// Entry guards run only on visits to this child.
     pub children: Vec<Checks>,
-    pub fresh: Vec<(u64, u64)>,
+    pub(super) call: bool,
     pub(super) stops: bool,
+    pub(super) constants: super::control::Constants,
+    pub(super) required: Vec<Dim>,
+    pub(super) source_error: Option<Refusal>,
     // A product limit never creates a strict edge.
     shapes: Vec<Vec<Dim>>,
 }
@@ -22,8 +29,31 @@ impl Checks {
         for shape in &self.shapes {
             Dim::specialise(shape, lengths)?;
         }
-        for (c, fault) in &self.guards {
-            c.enforce(lengths, *fault)?;
+        for (constraint, fault) in &self.guards {
+            constraint.enforce(lengths, *fault)?;
+        }
+        // A call always visits its child. Other controls check each
+        // selected child when entering it.
+        if self.call {
+            self.children.first().ok_or(COUNT)?.run(lengths)?;
+        }
+        Ok(())
+    }
+    pub(super) fn scope_limits(scope: &Scope) -> Result<Self> {
+        let mut checks = Self::default();
+        for length in &scope.lengths {
+            if let Length::Open(Some(r)) = length {
+                r.keep_products(&mut checks)?;
+            }
+        }
+        for c in &scope.constraints {
+            c.keep_products(&mut checks)?;
+        }
+        Ok(checks)
+    }
+    pub(super) fn sources(&self) -> Result<()> {
+        if let Some(e) = &self.source_error {
+            return Err(e.clone());
         }
         Ok(())
     }
@@ -35,10 +65,22 @@ impl Checks {
         Ok(())
     }
     pub(super) fn predicate(&mut self, c: Constraint) -> Result<()> {
+        c.keep_products(self)?;
         match c.compare()? {
             Comparison::True => (),
             Comparison::False => return Err(SHAPE),
             Comparison::Unknown => self.guards.push((c, Fault::ShapeMismatch)),
+        }
+        Ok(())
+    }
+    pub(super) fn ports(&mut self, ports: &[Type]) -> Result<()> {
+        for t in ports {
+            match t {
+                Type::Tensor(..) => self.shape(&t.shape()?)?,
+                Type::State(x) => self.ports(std::slice::from_ref(x.as_ref()))?,
+                Type::Tuple(ts) => self.ports(ts)?,
+                _ => (),
+            }
         }
         Ok(())
     }
@@ -285,12 +327,13 @@ impl Boundary {
     /// are checked here. Assumptions are checked at child invocations.
     pub fn entry_checks(&self) -> Result<Checks> {
         self.check_root()?;
-        let mut checks = Checks::default();
+        let mut checks = Checks::scope_limits(&self.scope)?;
         for (i, length) in self.scope.lengths.iter().enumerate() {
             if let Length::Open(Some(range)) = length {
                 checks.predicate(Constraint::Within(Dim::Length(i as u64), range.clone()))?;
             }
         }
+        checks.ports(&self.parameters)?;
         for c in &self.entry {
             checks.predicate(c.clone())?;
         }
@@ -298,6 +341,7 @@ impl Boundary {
     }
     pub fn check_root(&self) -> Result<()> {
         self.scope.validate(&self.entry)?;
+        self.scope.require_open()?;
         let mut supplied = BTreeSet::new();
         for ty in &self.parameters {
             ty.walk_axes(|_, x| {
@@ -307,70 +351,75 @@ impl Boundary {
                 Ok(())
             })?;
         }
-        for (i, l) in self.scope.lengths.iter().enumerate() {
-            if !matches!(l, Length::Fresh(_)) && !supplied.contains(&(i as u64)) {
+        for i in 0..self.scope.lengths.len() {
+            if !supplied.contains(&(i as u64)) {
                 return Err(UNBOUND.at(i as u64, &[]));
             }
         }
         Ok(())
     }
     pub fn bind(&self, args: &[Type], results: &[Type]) -> Result<Checks> {
+        let out = self.bind_ports(args, results)?;
+        out.sources()?;
+        Ok(out)
+    }
+    pub(super) fn bind_ports(&self, args: &[Type], results: &[Type]) -> Result<Checks> {
         if self.parameters.len() != args.len() || self.yields.len() != results.len() {
             return Err(COUNT);
         }
         self.scope.validate(&self.entry)?;
+        self.scope.require_open()?;
         let pairs = self
             .parameters
             .iter()
             .zip(args)
             .chain(self.yields.iter().zip(results));
         let mut bound = vec![None; self.scope.lengths.len()];
-        let mut owners = BTreeMap::new();
         let mut out = Checks::default();
-        for (formal, actual) in pairs.clone() {
+        for (i, (formal, actual)) in pairs.clone().enumerate() {
+            actual.walk_axes(|_, d| {
+                let variables = d.variables()?;
+                if variables.iter().any(|&n| n >= LOCAL) {
+                    return Err(DANGLING);
+                }
+                Ok(())
+            })?;
             formal.walk_axes(|path, x| {
-                if let Dim::Length(k) = x {
-                    let slot = bound.get_mut(index(*k)?).ok_or(DANGLING)?;
-                    if slot.is_none() {
-                        let d = actual.axis(path).map_err(|_| SHAPE)?;
-                        if matches!(self.scope.lengths[index(*k)?], Length::Fresh(_)) {
-                            let Dim::Length(n) = d else {
-                                return Err(MULTIPLE);
-                            };
-                            if owners.insert(*n, *k).is_some() {
-                                return Err(MULTIPLE.at(*n, &[]));
-                            }
-                            out.fresh.push((*k, *n));
-                        }
-                        *slot = Some(d.clone());
+                for k in x.variables()? {
+                    let slot = bound.get_mut(index(k)?).ok_or(DANGLING)?;
+                    if !matches!(x, Dim::Length(_)) || slot.is_some() {
+                        continue;
                     }
+                    // Constructor and rank failures belong to the ordered
+                    // port pass below, before missing sources.
+                    let Ok(d) = actual.axis(path) else { continue };
+                    if i >= args.len() {
+                        out.required.push(d.clone());
+                    }
+                    *slot = Some(d.clone());
                 }
                 Ok(())
             })?;
         }
-        for (k, d) in bound.into_iter().enumerate() {
-            let k = k as u64;
-            match d {
-                Some(d) => out.bindings.push(d),
-                None if matches!(self.scope.lengths[index(k)?], Length::Fresh(_)) => {
-                    out.bindings.push(Dim::Length(k))
+        for (i, d) in bound.into_iter().enumerate() {
+            let k = i as u64;
+            let value = match d {
+                Some(x) => x,
+                None => {
+                    out.source_error.get_or_insert(UNBOUND.at(k, &[]));
+                    Dim::Length(LOCAL + k)
                 }
-                None => return Err(UNBOUND.at(k, &[])),
-            }
+            };
+            out.bindings.push(value);
         }
         let mut matcher = Match::default();
         for (x, y) in pairs {
             matcher.pair(x, y, &mut out)?;
         }
-        for (i, l) in self.scope.lengths.iter().enumerate() {
-            if let Length::Open(Some(r)) = l {
+        for (i, length) in self.scope.lengths.iter().enumerate() {
+            if let Length::Open(Some(r)) = length {
                 let range = r.replace(&|k| out.substitute(k))?;
                 out.predicate(Constraint::Within(out.bindings[i].clone(), range))?;
-            } else if let Length::Fresh(r) = l {
-                // Refuse an empty range at this use. The producer, not the
-                // caller, checks the actual value on each visit.
-                r.replace(&|k| out.substitute(k))?.check()?;
-                out.stops = true;
             }
         }
         for c in self.entry.iter().chain(&self.scope.constraints) {
@@ -452,8 +501,8 @@ impl Signature {
         }
         Ok(pairs)
     }
-    /// Settings have had defaults applied. The caller exposes only lengths
-    /// already in scope and those made at this row.
+    /// Settings have had defaults applied. The source ledger checks
+    /// the row after its operation-specific rules.
     pub fn bind(
         &self,
         args: &[Type],
@@ -471,50 +520,22 @@ impl Signature {
         caller: &Scope,
         entry: &[Constraint],
     ) -> Result<Checks> {
-        self.resolve(args, results, settings, caller, entry, None)
-    }
-    pub fn bind_body(
-        &self,
-        args: &[Type],
-        results: &[Type],
-        settings: &[Option<Setting>],
-        caller: &Scope,
-        body: &RowSources,
-    ) -> Result<Checks> {
-        self.bind_body_with_entry(args, results, settings, caller, &[], body)
-    }
-    pub fn bind_body_with_entry(
-        &self,
-        args: &[Type],
-        results: &[Type],
-        settings: &[Option<Setting>],
-        caller: &Scope,
-        entry: &[Constraint],
-        body: &RowSources,
-    ) -> Result<Checks> {
-        body.finish()?;
-        self.resolve(args, results, settings, caller, entry, Some(body))
-    }
-    fn resolve(
-        &self,
-        args: &[Type],
-        results: &[Type],
-        settings: &[Option<Setting>],
-        caller: &Scope,
-        entry: &[Constraint],
-        body: Option<&RowSources>,
-    ) -> Result<Checks> {
         let mut out = Checks::default();
-        let mut produced = BTreeSet::new();
-        let mut declared = Scope {
+        // No v1 definition registers a producer. Reject unavailable
+        // sources before multiple sources or any range substitution.
+        for (k, sites) in self.lengths.iter().enumerate() {
+            if sites.is_empty() || sites.iter().any(|site| matches!(site, Source::Fresh(_))) {
+                return Err(UNBOUND.at(k as u64, sites));
+            }
+        }
+        let declared = Scope {
             lengths: vec![Length::Open(None); self.lengths.len()],
             constraints: self.constraints.clone(),
         };
-        let mut owners = BTreeSet::new();
         for (i, sites) in self.lengths.iter().enumerate() {
             let k = i as u64;
             let [site] = sites.as_slice() else {
-                return Err(if sites.is_empty() { UNBOUND } else { MULTIPLE }.at(k, sites));
+                return Err(MULTIPLE.at(k, sites));
             };
             let err = || UNBOUND.at(k, sites);
             let value = match site {
@@ -550,53 +571,11 @@ impl Signature {
                     };
                     d.clone()
                 }
-                Source::Fresh(producer) => {
-                    if let Fresh::Row { row, result, path } = producer {
-                        let n = body
-                            .and_then(|b| b.producer(*row, *result, path))
-                            .ok_or_else(err)?;
-                        if !produced.insert(n) {
-                            return Err(MULTIPLE.at(k, sites));
-                        }
-                        out.stops = true;
-                    }
-                    if let Fresh::Builtin {
-                        computation,
-                        inputs,
-                        range,
-                        ..
-                    } = producer
-                    {
-                        if computation.is_empty() || inputs.iter().any(|n| *n >= args.len() as u64)
-                        {
-                            return Err(err());
-                        }
-                        declared.lengths[i] = Length::Fresh(range.clone());
-                    }
-                    let mut selected = None;
-                    for (rule, actual) in self.results.iter().zip(results) {
-                        if let Some(p) = rule.first() {
-                            p.ty.walk_axes(|path, x| {
-                                if x == &Dim::Length(k) && selected.is_none() {
-                                    selected = Some(actual.axis(path)?.clone());
-                                }
-                                Ok(())
-                            })?;
-                        }
-                    }
-                    let Some(Dim::Length(n)) = selected else {
-                        return Err(err());
-                    };
-                    if !matches!(caller.lengths.get(index(n)?), Some(Length::Fresh(_))) {
-                        return Err(err());
-                    }
-                    if !owners.insert(n) {
-                        return Err(MULTIPLE.at(k, sites));
-                    }
-                    out.fresh.push((k, n));
-                    Dim::Length(n)
-                }
+                Source::Fresh(_) => return Err(err()),
             };
+            if matches!(site, Source::Result { .. }) {
+                out.required.push(value.clone());
+            }
             for n in value.variables()? {
                 if n >= caller.lengths.len() as u64 {
                     return Err(err());
@@ -604,7 +583,7 @@ impl Signature {
             }
             out.bindings.push(value);
         }
-        declared.validate(&[])?;
+        declared.validate_scope(&[])?;
         if self.settings.len() != settings.len() {
             return Err(COUNT);
         }
@@ -614,6 +593,8 @@ impl Signature {
             ..Default::default()
         };
         matcher.precisions(&pairs)?;
+        out.ports(args)?;
+        out.ports(results)?;
         for (x, y) in pairs {
             x.walk_axes(|_, d| declared.check_shape(std::slice::from_ref(d)))?;
             y.walk_axes(|_, d| caller.check_axes(std::slice::from_ref(d), entry))?;
@@ -622,6 +603,7 @@ impl Signature {
         for (ty, v) in self.settings.iter().zip(settings) {
             if let (SettingType::Length(k), Some(Setting::Length(x))) = (ty, v) {
                 caller.check_axes(std::slice::from_ref(x), entry)?;
+                out.shape(std::slice::from_ref(x))?;
                 out.sign(x)?;
                 matcher.seen.record(*k, &out.substitute(*k)?, x, &mut out)?;
             }
@@ -632,36 +614,28 @@ impl Signature {
         for c in &self.constraints {
             out.predicate(c.replace(&|k| out.substitute(k), 1)?)?;
         }
-        let mut guards = BTreeMap::new();
-        for &(k, n) in &out.fresh {
-            if let Source::Fresh(Fresh::Builtin {
-                range, fault, site, ..
-            }) = &self.lengths[index(k)?][0]
-            {
-                let range = range.replace(&|v| out.substitute(v))?;
-                if range.low.variables()?.contains(&n)
-                    || range
-                        .high
-                        .as_ref()
-                        .is_some_and(|x| x.variables().is_ok_and(|xs| xs.contains(&n)))
-                {
-                    return Err(UNBOUND.at(k, &self.lengths[index(k)?]));
-                }
-                range.check()?;
-                if guards
-                    .insert(*site, (Constraint::Within(Dim::Length(n), range), *fault))
-                    .is_some()
-                {
-                    return Err(UNBOUND.at(k, &self.lengths[index(k)?]));
-                }
-            }
-        }
-        for (i, (site, guard)) in guards.into_iter().enumerate() {
-            if i as u64 != site {
-                return Err(UNBOUND);
-            }
-            out.guards.push(guard);
-        }
         Ok(out)
+    }
+    pub fn bind_body(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        settings: &[Option<Setting>],
+        caller: &Scope,
+        body: &RowSources,
+    ) -> Result<Checks> {
+        self.bind_body_with_entry(args, results, settings, caller, &[], body)
+    }
+    pub fn bind_body_with_entry(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        settings: &[Option<Setting>],
+        caller: &Scope,
+        entry: &[Constraint],
+        body: &RowSources,
+    ) -> Result<Checks> {
+        body.finish()?;
+        self.bind_with_entry(args, results, settings, caller, entry)
     }
 }

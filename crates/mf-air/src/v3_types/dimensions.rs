@@ -102,7 +102,7 @@ impl Dim {
     pub fn compare(&self, other: &Self) -> Result<Comparison> {
         Ok(self.value(1)?.compare(&other.value(1)?))
     }
-    pub(super) fn specialise(shape: &[Dim], lengths: &[i64]) -> std::result::Result<(), Stop> {
+    pub fn specialise(shape: &[Dim], lengths: &[i64]) -> std::result::Result<(), Stop> {
         let concrete = shape
             .iter()
             .map(|x| x.at(lengths))
@@ -165,6 +165,17 @@ impl Dim {
             todo.extend(x.children().map(|c| (c, d + 1)));
         }
         Ok(out)
+    }
+    // Keep each original product, including products inside sums or
+    // quotients. A sum by itself is not an element count.
+    pub(super) fn keep_products(&self, checks: &mut Checks) -> Result<()> {
+        if matches!(self, Self::Scale(..) | Self::Product(..)) {
+            return checks.shape(std::slice::from_ref(self));
+        }
+        for child in self.children() {
+            child.keep_products(checks)?;
+        }
+        Ok(())
     }
     pub(super) fn negative(&self) -> bool {
         matches!(self,Self::Literal(n)|Self::Scale(n,_) if *n<0)
@@ -237,7 +248,13 @@ impl Comparison {
     }
 }
 impl Range {
-    fn ends(&self) -> Vec<&Dim> {
+    pub(super) fn keep_products(&self, checks: &mut Checks) -> Result<()> {
+        for d in self.ends() {
+            d.keep_products(checks)?;
+        }
+        Ok(())
+    }
+    pub(super) fn ends(&self) -> Vec<&Dim> {
         std::iter::once(&self.low).chain(&self.high).collect()
     }
     pub(super) fn check(&self) -> Result<()> {
@@ -292,6 +309,17 @@ impl Constraint {
                     .collect::<Result<_>>()?,
             },
         })
+    }
+    pub(super) fn keep_products(&self, checks: &mut Checks) -> Result<()> {
+        for d in self.sides() {
+            d.keep_products(checks)?;
+        }
+        if let Self::Conditioned { premises, .. } = self {
+            for p in premises {
+                p.keep_products(checks)?;
+            }
+        }
+        Ok(())
     }
     pub fn compare(&self) -> Result<Comparison> {
         self.answer(1)
@@ -465,7 +493,15 @@ impl Scope {
         }
         Ok(())
     }
+    /// Scope declarations may rely on entry bounds. The reader checks
+    /// the predicates themselves at the interface, after starts and resets.
+    pub(crate) fn validate_scope(&self, entry: &[Constraint]) -> Result<()> {
+        self.validate_sets(entry, &[])
+    }
     pub fn validate(&self, entry: &[Constraint]) -> Result<()> {
+        self.validate_sets(entry, entry)
+    }
+    fn validate_sets(&self, entry: &[Constraint], predicates: &[Constraint]) -> Result<()> {
         if self.lengths.len() > 65536 || self.constraints.len() > 65536 || entry.len() > 65536 {
             return Err(LIMIT);
         }
@@ -492,7 +528,7 @@ impl Scope {
                 }
             }
         }
-        for (set, given) in [(self.constraints.as_slice(), false), (entry, true)] {
+        for (set, given) in [(self.constraints.as_slice(), false), (predicates, true)] {
             for c in set {
                 self.predicate(c, given, &bounded, 1)?;
             }
@@ -562,5 +598,41 @@ impl Scope {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scope_uses_entry_bounds_but_reports_bad_starts_before_bad_predicates() {
+        use Dim::{Length as Var, Literal, Product};
+        let scope = Scope {
+            lengths: vec![
+                Length::Open(None),
+                Length::Open(Some(Range {
+                    low: Literal(0),
+                    high: Some(Literal(4)),
+                })),
+            ],
+            constraints: vec![Constraint::Divisible(
+                Product(Box::new(Var(0)), Box::new(Var(1))),
+                2,
+            )],
+        };
+        let entry = [
+            Constraint::Equal(Var(0), Var(1)),
+            Constraint::Divisible(Var(0), 0),
+        ];
+        // The reader checks starts between the scope and the interface.
+        let region = |starts: Result<()>| {
+            scope.validate_scope(&entry)?;
+            starts?;
+            scope.validate(&entry)
+        };
+        assert_eq!(scope.validate_scope(&[]), Err(SHAPE));
+        assert_eq!(scope.validate(&entry[..1]), Ok(()));
+        assert_eq!(region(Err(STATE)), Err(STATE));
+        assert_eq!(region(Ok(())), Err(SHAPE));
     }
 }

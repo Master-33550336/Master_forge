@@ -23,12 +23,14 @@ pub enum Outcome {
 pub struct Decision {
     pub outcome: Outcome,
     pub guard: Option<Constraint>,
+    limits: Checks,
     compared: [Dim; 2],
 }
 impl Decision {
     pub fn run(&self, lengths: &[i64]) -> std::result::Result<(), Stop> {
-        for dim in &self.compared {
-            Dim::specialise(std::slice::from_ref(dim), lengths)?;
+        self.limits.run(lengths)?;
+        for d in &self.compared {
+            Dim::specialise(std::slice::from_ref(d), lengths)?;
         }
         if self.outcome == Outcome::Inconsistent {
             return Err(Stop::Fault(Fault::ShapeMismatch));
@@ -70,20 +72,26 @@ impl Scope {
         entry: &[Constraint],
     ) -> Result<Decision> {
         self.validate(entry)?;
+        self.require_open()?;
         self.check_axes(std::slice::from_ref(a), entry)?;
         self.check_axes(std::slice::from_ref(b), entry)?;
         let comparison = a.compare(b)?;
-        let guard =
-            (comparison == Comparison::Unknown).then(|| Constraint::Equal(a.clone(), b.clone()));
         let outcome = match comparison {
             Comparison::False => Outcome::Inconsistent,
             _ => self
                 .prove(a, b, budget, entry)?
                 .unwrap_or(Outcome::Unknown(Unknown::SolverUnknown)),
         };
+        let guard = (comparison == Comparison::Unknown || matches!(outcome, Outcome::Unknown(_)))
+            .then(|| Constraint::Equal(a.clone(), b.clone()));
+        let mut limits = Checks::scope_limits(self)?;
+        for c in entry {
+            c.keep_products(&mut limits)?;
+        }
         Ok(Decision {
             outcome,
             guard,
+            limits,
             compared: [a.clone(), b.clone()],
         })
     }
@@ -101,7 +109,7 @@ impl Scope {
         // does not change the check at entry or any stored comparison.
         assumptions.extend_from_slice(entry);
         for (i, length) in self.lengths.iter().enumerate() {
-            if let Length::Open(Some(r)) | Length::Fresh(r) = length {
+            if let Length::Open(Some(r)) = length {
                 assumptions.push(Within(Dim::Length(i as u64), r.clone()));
             }
         }
@@ -178,6 +186,13 @@ impl Scope {
             return Ok(Some(Implied(assumptions)));
         }
         if !direct && !supported {
+            return Ok(None);
+        }
+        // Sizes has a lower bound of zero. Applying it to a signed
+        // equation can quietly throw away satisfying assignments.
+        if equations.iter().any(|(x, y)| x.negative() || y.negative())
+            || (!direct && (a.negative() || b.negative()))
+        {
             return Ok(None);
         }
         let (left, right) = if direct {

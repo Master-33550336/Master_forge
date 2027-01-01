@@ -83,6 +83,15 @@ impl Entry {
 /// of addresses and payloads. Recheck access and dependencies at each read.
 pub trait Authority {
     fn verified(&self, revision: &Revision, entries: &[Entry]) -> bool;
+    /// Load the checked first parent and decode its manifest attachments.
+    /// Only a verified parentless revision may return Ok(None). An unreadable
+    /// parent must fail closed, even if the current table is empty.
+    fn load_first_parent(
+        &self,
+        _revision: &Revision,
+    ) -> Result<Option<(Revision, Vec<Entry>)>, crate::Error> {
+        Err(REFUSED)
+    }
     fn allows(&self, revision: &Revision, address: &Address, kind: Kind) -> bool;
     fn applies(&self, revision: &Revision, entry: &Entry) -> bool;
     fn maps(&self, parent: &Revision, old: &Address, child: &Revision, new: &Address) -> bool;
@@ -105,7 +114,8 @@ pub struct Snapshot<'a> {
     authority: &'a dyn Authority,
     revision: Revision,
     entries: Vec<Entry>,
-    detached: Vec<(Address, Kind, String)>,
+    parent: Option<Revision>,
+    detached: Vec<Entry>,
 }
 const REFUSED: crate::Error =
     crate::Error::Invalid("verify the revision, attachment objects, addresses and current rights");
@@ -118,11 +128,29 @@ impl<'a> Snapshot<'a> {
         if !authority.verified(&revision, &entries) {
             return Err(REFUSED);
         }
+        let mut parent = None;
+        let mut detached = vec![];
+        if let Some((first, previous)) = authority.load_first_parent(&revision)? {
+            if first.project != revision.project
+                || first.manifest == revision.manifest
+                || !authority.verified(&first, &previous)
+            {
+                return Err(REFUSED);
+            }
+            let live: std::collections::BTreeSet<_> =
+                entries.iter().map(|e| (&e.address, e.kind)).collect();
+            detached = previous
+                .into_iter()
+                .filter(|e| !live.contains(&(&e.address, e.kind)))
+                .collect();
+            parent = Some(first);
+        }
         Ok(Self {
             authority,
             revision,
             entries,
-            detached: vec![],
+            parent,
+            detached,
         })
     }
     pub fn revision(&self) -> &Revision {
@@ -149,23 +177,28 @@ impl<'a> Snapshot<'a> {
         let lost: Vec<_> = self
             .detached
             .iter()
-            .filter(|(a, k, _)| *k == kind && address.matches(a))
+            .filter(|e| e.kind == kind && address.matches(&e.address))
             .collect();
         if hits
             .iter()
             .any(|e| !allowed(&e.address) || !self.authority.applies(revision, e))
-            || lost.iter().any(|(a, _, _)| !allowed(a))
+            || lost.iter().any(|e| {
+                !allowed(&e.address)
+                    || !self.parent.as_ref().is_some_and(|p| {
+                        self.authority.allows(p, &e.address, kind) && self.authority.applies(p, e)
+                    })
+            })
         {
             return Answer::Refused(vec![]);
         }
         match (hits.as_slice(), lost.as_slice()) {
             ([], []) => Answer::Absent,
-            ([], [(_, _, reason)]) => Answer::Detached(reason),
+            ([], [_]) => Answer::Detached("removed"),
             ([e], []) => e.value::<T>().map_or(Answer::Unsupported, Answer::Value),
             _ => Answer::Refused(
                 hits.iter()
                     .map(|e| e.address.clone())
-                    .chain(lost.iter().map(|x| x.0.clone()))
+                    .chain(lost.iter().map(|x| x.address.clone()))
                     .collect(),
             ),
         }
@@ -185,17 +218,18 @@ impl<'a> Snapshot<'a> {
         {
             return Err(REFUSED);
         }
-        let mut detached = self.detached.clone();
+        let mut targets = std::collections::BTreeSet::new();
+        let mut removed = vec![];
         for (e, edit) in self.entries.iter().zip(edits) {
             if !self.authority.allows(old, &e.address, e.kind) {
                 return Err(REFUSED);
             }
             let target = match edit {
                 Edit::Detach(reason) => {
-                    if reason.is_empty() {
+                    if reason != "removed" {
                         return Err(REFUSED);
                     }
-                    detached.push((e.address.clone(), e.kind, reason));
+                    removed.push(e);
                     continue;
                 }
                 Edit::Keep(a) => {
@@ -218,7 +252,9 @@ impl<'a> Snapshot<'a> {
                     a
                 }
             };
-            if !self.authority.maps(old, &e.address, &revision, &target) {
+            if !self.authority.maps(old, &e.address, &revision, &target)
+                || !targets.insert((target, e.kind))
+            {
                 return Err(REFUSED);
             }
         }
@@ -231,9 +267,19 @@ impl<'a> Snapshot<'a> {
                 return Err(REFUSED);
             }
         }
-        detached.retain(|(a, k, _)| !unique.contains(&(a, *k)));
-        let mut child = Self::open(self.authority, revision, added)?;
-        child.detached = detached;
+        let child = Self::open(self.authority, revision, added)?;
+        if child.parent.as_ref() != Some(old)
+            || removed.iter().any(|old_entry| {
+                !child.detached.iter().any(|e| {
+                    e.address == old_entry.address
+                        && e.kind == old_entry.kind
+                        && e.object == old_entry.object
+                        && e.schema == old_entry.schema
+                })
+            })
+        {
+            return Err(REFUSED);
+        }
         Ok(child)
     }
 }
