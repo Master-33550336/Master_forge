@@ -1,0 +1,158 @@
+use mf_air::se3::{self, Input::*, Node, Region};
+use mf_air::v3_types::*;
+
+fn tensor(dims: &[i64]) -> Port {
+    Port {
+        ty: Type::Tensor(
+            Precision {
+                element: Element::Concrete(DType::F32),
+                floor: None,
+                unit: None,
+            },
+            dims.iter()
+                .map(|&n| Axis {
+                    dim: Dim::Literal(n),
+                    role: AxisRole::None,
+                })
+                .collect(),
+        ),
+        role: Role::Value,
+        name: None,
+    }
+}
+
+// The library scan has one zero-initialized carry. Its body yields x first,
+// then the result of three separate arithmetic operations on x and old lag.
+fn two_tap(len: i64, width: usize) -> se3::Program {
+    let vector = tensor(&[width as i64]);
+    let series = tensor(&[len, width as i64]);
+    let constant = |word: f32| Node {
+        operation: "core.tensor/const@1".into(),
+        attributes: Attributes {
+            settings: vec![Some(Setting::Literal(word.to_le_bytes().repeat(width)))],
+            instance: None,
+        },
+        results: vec![vector.clone()],
+        ..Default::default()
+    };
+    let binary = |name: &str, a, b| Node {
+        operation: name.into(),
+        inputs: vec![a, b],
+        results: vec![vector.clone()],
+        ..Default::default()
+    };
+    let interface = Interface {
+        observations: vec![Observation::Completion; 2],
+        entry: vec![],
+    };
+    let body = Region {
+        parameters: vec![vector.clone(), vector.clone()],
+        rows: vec![
+            constant(3.0),
+            binary("core.tensor/mul@1", Result(0, 0), Parameter(1)),
+            binary("core.tensor/add@1", Result(1, 0), Parameter(0)),
+            constant(4.0),
+            binary("core.tensor/div@1", Result(2, 0), Result(3, 0)),
+        ],
+        yields: vec![
+            (vector.clone(), Parameter(1)),
+            (vector.clone(), Result(4, 0)),
+        ],
+        interface: interface.clone(),
+        ..Default::default()
+    };
+    let one = Some(Setting::Number(DType::U64, 1u64.to_le_bytes().to_vec()));
+    let scan = Node {
+        operation: "core.ctrl/scan@1".into(),
+        inputs: vec![Result(0, 0), Parameter(0)],
+        children: vec![0],
+        attributes: Attributes {
+            settings: vec![
+                one.clone(),
+                one,
+                Some(Setting::Number(DType::U8, vec![0])),
+                Some(Setting::Number(DType::Bool, vec![0])),
+            ],
+            instance: None,
+        },
+        results: vec![vector.clone(), series.clone()],
+    };
+    let root = Region {
+        parameters: vec![series.clone()],
+        rows: vec![constant(0.0), scan],
+        yields: vec![(vector, Result(1, 0)), (series, Result(1, 1))],
+        interface,
+        ..Default::default()
+    };
+    se3::Program {
+        regions: vec![body, root],
+    }
+}
+
+#[test]
+fn checked_scan_and_wrong_carry() {
+    let pin = se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap();
+    for len in [0, 3] {
+        let mut design = two_tap(len, 4);
+        let pins = std::slice::from_ref(&pin);
+        let bytes = design.encode(pins, &Default::default()).unwrap();
+        se3::read_program(&bytes, pins).unwrap();
+        design.regions[0].parameters[0] = tensor(&[5]);
+        assert!(design.encode(pins, &Default::default()).is_err());
+    }
+}
+
+#[test]
+fn serial_scalar_scan() {
+    for (len, width) in [(3, 4), (0, 4), (7, 5)] {
+        let design = two_tap(len, width);
+        let plan = super::plan(&design).unwrap();
+        assert_eq!(plan.rounds(), len as usize);
+        assert_eq!(plan.width(), width);
+        assert_eq!(plan.arithmetic(), ["mul", "add", "div"]);
+        assert_eq!(plan.carry(), 1);
+        let mut bad = design.clone();
+        bad.regions[0].parameters[0] = tensor(&[6]);
+        assert!(super::plan(&bad).is_err());
+    }
+}
+
+#[test]
+fn ordered_operands_and_successor() {
+    use super::scan::Step::{Binary, Literal};
+    let design = two_tap(3, 4);
+    let scan = super::plan(&design).unwrap();
+    assert_eq!(scan.initial, [0; 16]);
+    assert!(!scan.reverse);
+    assert_eq!(scan.output, 6);
+    let [
+        Literal(a),
+        Binary("mul", 2, 1),
+        Binary("add", 3, 0),
+        Literal(b),
+        Binary("div", 4, 5),
+    ] = scan.steps.as_slice()
+    else {
+        panic!("incorrect operation or operand order")
+    };
+    assert_eq!(*a, 3_f32.to_le_bytes().repeat(4));
+    assert_eq!(*b, 4_f32.to_le_bytes().repeat(4));
+
+    let mut revised = design.clone();
+    revised.regions[0].rows[1].inputs.reverse();
+    revised.regions[1].rows[1].attributes.settings[3] = Some(Setting::Number(DType::Bool, vec![1]));
+    let other = super::plan(&revised).unwrap();
+    assert!(other.reverse);
+    assert_ne!(other.root, scan.root);
+    assert!(matches!(other.steps[1], Binary("mul", 1, 2)));
+}
+
+#[test]
+fn unsupported_body_names_its_first_operation() {
+    let mut design = two_tap(3, 4);
+    let row = &mut design.regions[0].rows[1];
+    row.operation = "core.tensor/square@1".into();
+    row.inputs.truncate(1);
+    assert!(matches!(super::plan(&design),
+        Err(super::ScanError::Unsupported(name)) if name == "core.tensor/square@1"));
+}
