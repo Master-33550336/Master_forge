@@ -5600,7 +5600,7 @@ mod intents {
             panic!()
         };
         assert!(before.objects.is_empty());
-        stage(&mut b, b"new");
+        stage(&mut b, &[43]);
         drop(b);
         let mut b = d.open();
         let View::Resync(r) = b.view(c, query(0)).unwrap() else {
@@ -5611,7 +5611,7 @@ mod intents {
             r.snapshot.objects,
             [*ObjectType::BLOB.id_of(&[42]).as_bytes()]
         );
-        stage(&mut b, b"new");
+        stage(&mut b, &[43]);
         stage(&mut b, b"other");
         assert_eq!(b.view(c, query(1)), Ok(View::Page(r.snapshot)));
         let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
