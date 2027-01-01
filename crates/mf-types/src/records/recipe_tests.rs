@@ -253,3 +253,67 @@ fn restricted_shard_and_dedup_totals_are_checked() {
         );
     }
 }
+
+#[test]
+fn manifest_spec_requires_a_valid_explicit_tolerance() {
+    let mut spec = ManifestSpec {
+        sources: NonEmpty(vec![DataSource {
+            revision: [1; 32],
+            split: "train".into(),
+            content: [2; 32],
+            licence: Some([3; 32]),
+            purposes: Set(vec!["training".into()]),
+            locality: [4; 32],
+        }]),
+        transforms: vec![],
+        framing: [5; 32],
+        ordered_schema: [6; 32],
+        normalization: [7; 32],
+        supplied_order: [8; 32],
+        tolerance: Fraction {
+            numerator: 0,
+            denominator: 1,
+        },
+    };
+    let bytes = spec.encode(1024, 16).unwrap();
+    assert_eq!(ManifestSpec::decode(&bytes, 1024, 16), Ok(spec.clone()));
+    for (numerator, denominator) in [(0, 0), (2, 1)] {
+        spec.tolerance = Fraction {
+            numerator,
+            denominator,
+        };
+        assert_eq!(spec.encode(1024, 16), Err(Reason::Malformed));
+        let mut invalid = bytes.clone();
+        let n = invalid.len();
+        invalid[n - 24..n - 16].copy_from_slice(&numerator.to_le_bytes());
+        invalid[n - 8..].copy_from_slice(&denominator.to_le_bytes());
+        assert_eq!(
+            ManifestSpec::decode(&invalid, 1024, 16),
+            Err(Reason::Malformed)
+        );
+    }
+    spec.tolerance = Fraction {
+        numerator: u64::MAX,
+        denominator: u64::MAX,
+    };
+    assert!(spec.encode(1024, 16).is_ok());
+}
+
+#[test]
+fn reasons_are_closed_per_disposition() {
+    for (reason, rejected, quarantined) in [
+        ("schema_reference", true, false),
+        ("dtype", true, false),
+        ("shape", true, false),
+        ("field_count", true, true),
+        ("invalid_layout", false, true),
+        ("invalid_utf8", false, true),
+        ("invalid_decimal", false, true),
+        ("non_finite", false, true),
+        ("", false, false),
+        ("SHAPE", false, false),
+    ] {
+        assert_eq!(Disposition::Rejected.allows_reason(reason), rejected);
+        assert_eq!(Disposition::Quarantined.allows_reason(reason), quarantined);
+    }
+}
