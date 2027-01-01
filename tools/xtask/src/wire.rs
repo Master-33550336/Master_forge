@@ -18,12 +18,24 @@ pub fn run(root: &Path, write: bool) -> io::Result<()> {
     fs::create_dir_all(&temp)?;
     let result = (|| {
         prost_build::Config::new()
-            .protoc_executable(tool)
+            .protoc_executable(&tool)
             .out_dir(&temp)
             .file_descriptor_set_path(temp.join("schema.bin"))
             .skip_source_info()
             .compile_protos(&[src.join("contract.proto")], &[&src])?;
-        for name in ["forge.v1.rs", "schema.bin"] {
+        // Generate the service separately. The message descriptor and source
+        // remain solely a function of contract.proto.
+        let service = tonic_prost_build::configure()
+            .build_transport(false)
+            .codec_path("crate::service::FrameCodec")
+            .service_generator();
+        prost_build::Config::new()
+            .protoc_executable(tool)
+            .out_dir(&temp)
+            .extern_path(".forge.v1", "crate")
+            .service_generator(service)
+            .compile_protos(&[src.join("service.proto")], &[&src])?;
+        for name in ["forge.v1.rs", "schema.bin", "forge.service.v1.rs"] {
             let file = src.join("generated").join(name);
             let generated = fs::read(temp.join(name))?;
             if write {

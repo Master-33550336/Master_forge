@@ -12,3 +12,13 @@ mf-wire.workspace = true
 mf-air.workspace = true
 mf-check.workspace = true
 mf-platform.workspace = true
+
+# Local control service.
+[target.'cfg(unix)'.dependencies]
+tonic = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["signal"] }
+tokio-stream.workspace = true
+
+[[bin]]
+name = "mf-daemon"
+path = "src/root/main.rs"
