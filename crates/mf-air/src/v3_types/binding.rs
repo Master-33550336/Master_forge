@@ -669,7 +669,7 @@ impl Signature {
         body: &RowSources,
     ) -> Result<Checks> {
         body.finish()?;
-        let out = self.resolve(
+        let mut out = self.resolve(
             args,
             results,
             settings,
@@ -679,6 +679,37 @@ impl Signature {
         )?;
         body.producers
             .check_ranges(body.scope, &|k| out.substitute(k))?;
+        // Explicit returns can bypass the body visit. Check the declared
+        // ranges for every alias that is available at this boundary.
+        let exports: BTreeMap<_, _> = out
+            .producers
+            .iter()
+            .filter_map(|(k, p)| match p {
+                Producer::Body { row, binder } => Some(((*row, *binder), *k)),
+                _ => None,
+            })
+            .collect();
+        let slots: BTreeMap<_, _> = body
+            .producers
+            .slots()
+            .filter_map(|(k, site)| Some((k, *exports.get(&site)?)))
+            .collect();
+        for (&slot, &k) in &slots {
+            let Length::Fresh(range) = &body.scope.lengths[index(slot)?] else {
+                return Err(UNBOUND);
+            };
+            let bound = range.replace(&|n| match body.scope.lengths.get(index(n)?) {
+                Some(Length::Fresh(_)) => {
+                    slots.get(&n).map(|v| Dim::Length(LOCAL + v)).ok_or(UNBOUND)
+                }
+                _ => out.substitute(n),
+            });
+            match bound {
+                // A private dependency is checked inside the body.
+                Err(e) if e == UNBOUND => (),
+                other => out.range_guard(LOCAL + k, &other?)?,
+            }
+        }
         Ok(out)
     }
     pub(crate) fn resolve(

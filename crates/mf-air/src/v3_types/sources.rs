@@ -205,6 +205,11 @@ pub(crate) struct Producers {
     pub(super) order: BTreeMap<(u64, u64), (u64, usize)>,
 }
 impl Producers {
+    pub(super) fn slots(&self) -> impl Iterator<Item = (u64, (u64, u64))> + '_ {
+        self.sites
+            .iter()
+            .map(|(&(row, _, _), &(binder, k))| (k, (row, binder)))
+    }
     pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<(u64, u64)> {
         self.sites
             .get(&(row, result, path.to_vec()))
