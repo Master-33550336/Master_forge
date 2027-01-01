@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{UnixListener, UnixStream},
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::Sleep,
+    time::{Duration, Instant, Sleep},
 };
 use tokio_stream::{Stream, StreamExt, wrappers::UnixListenerStream};
 use tonic::transport::server::Connected;
@@ -65,7 +65,8 @@ pub(super) fn listen(
             stream,
             session: Arc::default(),
             _permit: permit,
-            hello: Box::pin(tokio::time::sleep(limits.deadline())),
+            deadline: Box::pin(tokio::time::sleep(limits.deadline())),
+            timeout: limits.deadline(),
         })
     });
     Ok((endpoint, connections))
@@ -75,7 +76,8 @@ pub(super) struct Connection {
     stream: UnixStream,
     session: Arc<Session>,
     _permit: OwnedSemaphorePermit,
-    hello: Pin<Box<Sleep>>,
+    deadline: Pin<Box<Sleep>>,
+    timeout: Duration,
 }
 
 impl Connected for Connection {
@@ -91,7 +93,7 @@ impl AsyncRead for Connection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.session.nonce.get().is_none() && self.hello.as_mut().poll(cx).is_ready() {
+        if self.deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
         Pin::new(&mut self.stream).poll_read(cx, buf)
@@ -104,7 +106,17 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        // Until Negotiate succeeds the deadline is absolute. After that,
+        // only outbound progress extends it. Partial reads cannot hold a slot.
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) && self.session.nonce.get().is_some() {
+            let next = Instant::now() + self.timeout;
+            self.deadline.as_mut().reset(next);
+        }
+        result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_flush(cx)
@@ -118,6 +130,51 @@ impl AsyncWrite for Connection {
 mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, symlink};
+
+    #[test]
+    fn silent_peers_expire_even_after_negotiation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = Path::new("../../target").join(format!("idle-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let limits = Limits {
+                clients: 1,
+                ..Limits::default()
+            };
+            let (endpoint, mut incoming) = listen(&root, limits).unwrap();
+            for negotiated in [true, false] {
+                let _peer = UnixStream::connect(&endpoint.path).await.unwrap();
+                let mut connection = incoming.next().await.unwrap().unwrap();
+                if negotiated {
+                    connection.session.start().unwrap();
+                }
+                let _excess = UnixStream::connect(&endpoint.path).await.unwrap();
+                let excess = incoming.next().await;
+                assert!(matches!(excess, Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock));
+                let expired = Instant::now() - limits.deadline();
+                connection.deadline.as_mut().reset(expired);
+                connection.deadline.as_mut().await;
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                let mut byte = [0];
+                let mut buf = ReadBuf::new(&mut byte);
+                let read = Pin::new(&mut connection).poll_read(&mut cx, &mut buf);
+                assert!(
+                    matches!(read, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut),
+                    "negotiated={negotiated}"
+                );
+                let write = Pin::new(&mut connection).poll_write(&mut cx, &byte);
+                assert!(
+                    matches!(write, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut)
+                );
+            }
+            drop(incoming);
+            drop(endpoint);
+            fs::remove_dir(root).unwrap();
+        });
+    }
 
     #[test]
     fn listener_requires_private_directory_and_exclusive_socket() {

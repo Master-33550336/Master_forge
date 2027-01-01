@@ -110,8 +110,9 @@ impl Control for Service {
         })
     }
 
-    // JOIN: opening project bindings and view cursors. Do not advertise
-    // operations before the writer can authorize and record them.
+    // JOIN: ComparisonRequest@1 supplies the object for comparison commands.
+    // JOIN: decision 284 commit_intent. Keep Submit off until the writer
+    // can authorize, commit and replay the receipt for this request.
     fn submit<'s, 'a>(&'s self, request: Request<Frame>) -> Reply<'a>
     where
         's: 'a,
@@ -119,6 +120,7 @@ impl Control for Service {
     {
         unavailable(request)
     }
+    // JOIN: opening project bindings and view cursors.
     type WatchStream = tokio_stream::Empty<Result<Frame, Status>>;
     fn watch<'s, 'a>(&'s self, request: Request<Frame>) -> Reply<'a, Self::WatchStream>
     where
