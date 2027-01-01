@@ -850,3 +850,71 @@ fn record_scope_and_generation() {
             .is_err()
     );
 }
+
+#[test]
+fn first_parent_is_verified_on_reopen() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let other = ProjectId::from_raw(12);
+    store.create_project(other).unwrap();
+    let mut prior = Head::EMPTY;
+    let mut revisions = Vec::new();
+    let mut manifests = Vec::new();
+    let mut ids = Vec::new();
+    for generation in 0..3 {
+        let (mut a, mut m) = candidate(generation, ids.last().copied());
+        if generation == 1 {
+            let names = a.put(ObjectType::BLOB, b"parent names".to_vec()).unwrap();
+            m.attachments.insert(0, (0, names));
+        }
+        if generation == 2 {
+            // First parent has the names. The other parent and the child do not.
+            m.parents.push(ids[0]);
+        }
+        prior = store
+            .publish_record(
+                record::Publication {
+                    project: PROJECT,
+                    expected: prior,
+                    request: RequestId::from_raw(71 + u128::from(generation)),
+                    license: "fixture",
+                    manifest: &m,
+                },
+                &a,
+                &record::AddFixture,
+            )
+            .unwrap();
+        revisions.push(prior.revision.unwrap());
+        ids.push(ObjectType::MANIFEST.id_of(&m.encode().unwrap()));
+        manifests.push(m);
+    }
+    drop(store);
+    let store = open(&root);
+    let read = |project, revision| {
+        store.load_first_parent(
+            project,
+            revision,
+            &mut record::Uses::default(),
+            &record::AddFixture,
+        )
+    };
+    assert!(read(PROJECT, revisions[0]).unwrap().is_none());
+    assert!(read(other, revisions[2]).is_err());
+    for i in [2, 1] {
+        let parent = read(PROJECT, revisions[i]).unwrap().unwrap();
+        assert_eq!(parent.manifest, manifests[i - 1]);
+        assert_eq!(
+            parent.regions[&parent.manifest.record].root,
+            parent.manifest.root
+        );
+    }
+    let names = store.files.path(manifests[1].attachments[0].1);
+    let backup = root.0.join("saved-names");
+    fs::rename(&names, &backup).unwrap();
+    assert!(read(PROJECT, revisions[2]).is_err());
+    fs::rename(&backup, &names).unwrap();
+    assert!(read(PROJECT, revisions[2]).unwrap().is_some());
+    fs::remove_file(store.files.path(ids[1])).unwrap();
+    assert!(read(PROJECT, revisions[2]).is_err());
+}
