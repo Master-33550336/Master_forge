@@ -448,17 +448,21 @@ impl Scope {
         Ok(done)
     }
     fn references(&self, dims: &[&Dim], entry: bool) -> Result<()> {
-        let mut fresh = false;
+        let mut fresh = None;
         for x in dims {
             for k in x.variables()? {
-                fresh |= matches!(
-                    self.lengths.get(index(k)?).ok_or(DANGLING)?,
-                    Length::Fresh(_)
-                );
+                let length = self
+                    .lengths
+                    .get(index(k)?)
+                    .ok_or_else(|| DANGLING.at(k, &[]))?;
+                if entry && matches!(length, Length::Fresh(_)) {
+                    // A dangling reference anywhere in this check takes priority.
+                    fresh.get_or_insert(k);
+                }
             }
         }
-        if entry && fresh {
-            return Err(UNBOUND);
+        if let Some(k) = fresh {
+            return Err(UNBOUND.at(k, &[]));
         }
         if dims.iter().any(|x| x.bad_divisor()) {
             return Err(SHAPE);
