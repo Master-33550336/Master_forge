@@ -58,7 +58,7 @@ type Edge = (ObjectId, Kind);
 struct Tree {
     count: usize,
     top: Option<(ObjectId, usize, u64)>,
-    empty: u64,
+    empty: u8,
 }
 impl Tree {
     fn parse(
@@ -68,14 +68,14 @@ impl Tree {
         edges: &mut Vec<Edge>,
     ) -> Result<Self> {
         let count = r.count(limit)?;
-        let level = r.n()?;
         if count == 0 {
             return Ok(Self {
                 count,
                 top: None,
-                empty: level,
+                empty: r.byte()?,
             });
         }
+        let level = r.n()?;
         if level > 8 {
             return Err(Error::Limit);
         }
