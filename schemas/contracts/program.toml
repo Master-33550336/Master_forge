@@ -1,0 +1,29 @@
+version = 1
+
+[record]
+Program = "schedule_id:digest arithmetic:Arithmetic placement:Placement maps:ProgramMaps"
+ProgramDispatch = """
+program:ProgramRef package:digest load:digest device:digest request:digest
+shapes:*Shape variant:digest path_evidence:digest attempt:u64 fence:u64"""
+
+[tuple]
+ProgramRef = "schedule_id:digest program_id:digest"
+Placement = """
+buffers:*PhysicalBuffer transfers:*digest fences:*digest tasks:*digest
+target:digest support:*digest providers:*digest"""
+PhysicalBuffer = """
+id:u64 format:text offset:u64 strides:*i64 lifetime:digest capacity:u64
+alignment:u64 readers:*u64 alias_rights:digest ownership:digest"""
+ProgramMaps = """
+source_closure:+digest entry:digest variant:digest observer:digest sites:*digest
+cuts:*ProgramCut live_maps:*digest transfer_maps:*digest invariants:*digest
+premises:*digest measures:*digest construction_rules:*digest"""
+ProgramCut = "kind:CutKind source:digest target:digest relation:digest"
+
+[sum]
+CutKind = "Entry Branch Join LoopHead Call PossibleFault Effect Commit Exit"
+
+# Placement preserves every logical word. Program has no self ID, verdict,
+# executable hash or attempt. A dispatch separately binds the verified load.
+# Check both directions of every map, including eliminated occurrences and
+# added instructions. Revalidate the load after any placement or map change.

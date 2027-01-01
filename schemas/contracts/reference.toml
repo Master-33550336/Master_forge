@@ -1,0 +1,69 @@
+version = 1
+
+[record]
+ReferenceRequest = """
+subject:digest profile:text revision:digest closure:digest entry:digest
+protocol:digest workload:digest policy:ReferencePolicy declarations:*digest
+checks:*digest inputs:*digest parameters:*digest mask:?digest randomness:Randomness
+start_reset:digest modes:+ReferenceMode target:digest device:digest grants:%handle
+limits:digest"""
+ReferenceCapture = """
+request:digest call:ReferenceCall values:*CapturedValue gradients:*GradientLink
+states:*StateLink events:*ReferenceEvent last_committed_prefix:digest end:ReferenceEnd
+attachments:*OutputAttachment"""
+ReferenceGroup = "group:digest dispatch:digest program_id:digest captures:+digest"
+
+[sum]
+ReferencePolicy = "TrialPlan:digest FinalPolicy:PolicySource"
+Randomness = "None Seed:u64 Key:digest"
+ReferenceMode = "F64Source:digest NativeReplay:NativeArithmetic Nudged:NudgedTrial"
+ValueRole = "Output State Carry Key Effect Gradient"
+RawValue = "Words:bytes Range:ByteRange"
+NonfiniteClass = "NaN PositiveInfinity NegativeInfinity"
+Differentiated = "Input:u64 Parameter:u64"
+StateCause = "Start:digest Reset:digest Fork:PriorCall Prior:PriorCall"
+ReferenceEnd = "Done SourceFault:SourceFault BudgetStop Uncertain OperationalRefusal:text WorkerFailure:text"
+ReplayAttachment = "Absent Inapplicable:text Present:ReplayData"
+BoundAttachment = "Absent Inapplicable:text Present:BoundData"
+
+[tuple]
+PolicySource = "policy:digest source:digest"
+NativeArithmetic = "schedule_id:digest arithmetic:digest"
+NudgedTrial = "source_closure:digest trial:u64 rule_id:text rule_version:u64 seed:u64 size:f64"
+ReferenceCall = """
+group:digest mode:ReferenceMode evaluator:digest closure:digest worker:digest
+run:digest attempt:u64 fence:u64 sequence:u64 repetition:u64 predecessor:digest
+before_cut:digest after_cut:?digest original_shape:*u64 path:digest completion:?digest"""
+CapturedValue = """
+site:digest port:u64 path:*u64 external_name:text role:ValueRole declared_type:digest
+element_format:text shape:*u64 layout:digest strides:*i64 mask:?RawValue
+words:RawValue nonfinite:*Nonfinite"""
+ByteRange = "object:digest offset:u64 length:u64"
+Nonfinite = "class:NonfiniteClass index:u64"
+GradientLink = """
+wrt:Differentiated result_port:u64 learning_root:digest rule:digest boundary:digest
+primal_call:digest primal_visit:digest backward_program:digest backward_visit:digest
+seed_cotangent:digest alias_group:u64 saved_versions:*u64 accumulation_rule:digest
+contributors:*digest accumulator_format:text nonsmooth_signal:?digest mode:digest"""
+StateLink = "name:text role:ValueRole schema:digest slot:u64 cause:StateCause successor:?Successor"
+PriorCall = "run:digest attempt:u64 call:digest version:u64 value:digest"
+Successor = "version:u64 value:digest producing_call:digest"
+ReferenceEvent = "visit:digest channel:text position:u64 strict_position:u64 event:digest"
+SourceFault = "name:text site:digest visit:digest"
+OutputAttachment = "output:text replay:ReplayAttachment bound:BoundAttachment"
+ReplayData = "schedule_id:digest native_inputs:*digest predecessor:digest arithmetic:digest words:*RawValue events:*ReferenceEvent"
+BoundData = """
+method:digest schedule_id:digest source_group:digest mask:?RawValue
+stored_reference:digest units:text hypotheses:*HypothesisCheck radii:*f64"""
+HypothesisCheck = "hypothesis:digest checked:bool"
+
+# One capture per requested mode, linked to the existing worker Capture and
+# Report by attempt and sequence. Preserve gap-free counters, keep ExecReport
+# separate. Never import candidate words or paths into a reference walk.
+# F64Source binds the source closure. NativeReplay reads only the checked
+# arithmetic and frozen call. The outer group binds the actual dispatch.
+# Include every declared value in order, empty tensors and unchanged states
+# too. Preserve masked words, native integer and key data and exact bits.
+# No successor from a failed draft. Only Done with full coverage is eligible.
+# Replay needs an independent path without opaque dependencies. Check each
+# bound hypothesis and one finite outward radius per original flat value.

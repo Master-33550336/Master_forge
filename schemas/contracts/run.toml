@@ -1,0 +1,47 @@
+version = 1
+
+[record]
+RunPlan = """
+subject:digest profile:text schema:digest serving_descriptor:digest
+graph_signatures:*digest revision:digest guards:*digest workload:digest
+policy:PolicyBinding compile_plan:digest executable_closure:digest
+observers:+Observer partition:Partition groups:+ObservationGroup
+slots:+RunSlot lane_map:digest resets:*ResetRule predecessor_rule:digest
+reference_reuse:Reuse choice:RunChoice permission:RunPermission judge:Revision"""
+RunInvocation = """
+plan:digest expansion:?digest role:RunRole slot:u64 execution:digest
+attempt:u64 epoch:u64 grant_epoch:u64 predecessor:digest"""
+RunKey = """
+weights_sha256:digest artifact_sha256:digest reference_execution:digest
+engine:text engine_version:text provider:text configuration:digest
+probe_workload:digest policy:PolicyBinding judge:Revision hardware:digest
+subject:digest workload:digest attempt:u64 epoch:u64 seeds:*u64 input:digest
+reference:digest carry:digest provenance:digest"""
+
+[sum]
+Revision = "J1:digest J2:digest J3:digest"
+Partition = "Declared ReferenceExpansion:ExpansionRule"
+Reuse = "Never IdenticalDeterministic:digest"
+RunRole = "Reference Candidate"
+PermissionDomain = "Production Qualification"
+
+[tuple]
+PolicyBinding = "id:text version:u64 hash:digest"
+Observer = "output:text kind:text declaration:digest checks:+RequestedCheck"
+RequestedCheck = "name:text scopes:%text required:bool"
+ExpansionRule = "source_rule:digest max_slots:u64"
+ObservationGroup = "group:u64 members:+u64 co_execution:+u64"
+RunSlot = "slot:u64 group:u64 role:RunRole stream:u64 lane:u64 position:u64 seed:u64 reset:?u64"
+ResetRule = "lane:u64 position:u64 initializer:digest"
+RunChoice = "attempt_selection:digest route:digest fallback_rule:digest instrumentation:digest"
+RunPermission = "domain:PermissionDomain grant:handle generation:u64 limits:digest"
+
+# Freeze all members, including singletons. Members index observers and
+# co_execution lists slot IDs. Check exact partition, order, lane history and
+# resets. A bounded expansion requires verified reference expansion before
+# candidate issue. Assign each invocation before observing it. Invalidate
+# the whole comparison epoch on retry. No cross-lane predecessor substitution.
+# Revision carries the build digest. Use the lowest revision covering the
+# entire group, including neighbours. boolean with bool@1 requires J2 or J3.
+# Row production requires J3. Keep cut manifests outside the logical key.
+# The permission names the issuing grant. Recheck at use, never trust a flag.

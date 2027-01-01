@@ -1,0 +1,23 @@
+version = 1
+
+[record]
+ProofReceipt = """
+theorem:text statement_key:digest axioms:%text kernels_accepted:%digest toolchain:digest
+claim:digest challenge:digest solution:digest definition_closure:digest
+checked_artifacts:*digest terms:digest logs:digest axiom_audit:digest scope:ProofScope"""
+JudgeRequest = "challenge:digest solution:digest configuration:digest budget:digest"
+JudgeResult = "result:Judgment"
+
+[literal]
+ProofScope = "the exact statement about the ideal model; never a claim about float32 execution"
+
+[tuple]
+GateRejection = "layer:ProofLayer reason:text"
+
+[sum]
+ProofLayer = "Build Axioms Replay Comparator Paranoid"
+Judgment = "Receipt:ProofReceipt Rejected:GateRejection Inconclusive:text"
+
+# Evidence.receipt names the stored proof. Bind the exact statement, including
+# polarity, and compare independently with the trusted challenge. Check the
+# current gate separately on every use. A rejection is never a negation proof.

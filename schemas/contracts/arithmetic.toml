@@ -1,0 +1,42 @@
+version = 1
+
+# Only logical arithmetic enters the schedule. Include all choices that can
+# affect words, addressing semantics, control, faults or observable order.
+[record]
+Arithmetic = """
+domain:digest inputs:*LogicalSlot results:*LogicalSlot instructions:*Instruction
+selection_rule:digest fault_order:digest effect_order:digest commit_order:digest
+stop_order:digest implementation_modes:*digest options:digest"""
+
+[sum]
+LengthRule = "Fixed:u64 Bound:digest"
+Instruction = "Interpreted:Interpreted Opaque:OpaqueCall"
+OperationForm = """
+Read View Primitive Sequence Call Conditional Switch Loop Map Scan Reduction
+State Key Effect Fault Return Transfer Allocate Release Fence"""
+Disclosure = "Disclosed:digest Undisclosed"
+
+[tuple]
+LogicalSlot = "slot:u64 version:u64 type_id:digest shape:*LengthRule format:text"
+LogicalOperand = "slot:u64 version:u64 index_map:digest format:text"
+Interpreted = """
+form:OperationForm operation:digest semantics:digest version:text
+inputs:*LogicalOperand results:*LogicalSlot domain:digest loop_order:*u64
+reduction_order:*u64 accumulators:*text conversions:*digest fusion:?digest
+rounding:digest subnormals:digest nan:digest sign:digest payload:digest
+masks:*digest seed_rule:digest key_rule:digest guards:*digest arms:*digest
+predecessors:*u64 faults:digest effects:digest commits:digest stops:digest
+mode:digest options:digest"""
+OpaqueCall = """
+name:text implementation_hash:digest qualified_version:text closure:digest
+settings:digest abi:digest site:digest order:u64 inputs:*LogicalOperand
+results:*LogicalSlot formula:Disclosure rounding_points:Disclosure
+result_interface:digest fault_interface:digest frame:digest effects:digest
+information_flow:digest replay_class:text contract:?digest assumptions:?digest
+internals:Disclosure reduction_order:Disclosure"""
+
+# Index maps include offsets, strides, legal overlap and all shape rules.
+# Keep loop steps, carried versions, entry tests, exits, branch order,
+# predecessors and joins explicit in the referenced instruction domains.
+# Opaque calls are terminals. No exact replay through an opaque dependency.
+# A fallback changing the arithmetic needs its own precommitted schedule.

@@ -1,0 +1,36 @@
+version = 1
+
+[record]
+ImportRequest = "source:ImportInput toolchain:digest"
+ImportResult = "outcome:ImportOutcome"
+
+[sum]
+ImportInput = "Torch:TraceInput Jaxpr:TraceInput Onnx:bytes StableHlo:bytes Package:bytes"
+ImportOutcome = "Denied:ImportReason Unreadable:ImportReason ClaimOnly:digest Inspected:Inspection Captured:CapturedImport"
+ImportOrigin = "AuthorizedSource:digest SubmittedBuilder:digest"
+ImportDepth = "Package:PackageInterface Graph:digest ValidatedRoot:OrderedRoot"
+Differentiable = "Denied:ImportReason BuiltIn:DerivativePorts Empirical:EmpiricalGradient"
+
+[tuple]
+TraceInput = "source:digest example:digest dims:digest"
+ImportReason = "kind:text detail:text"
+Inspection = "coverage:digest holes:*ImportHole reasons:*ImportReason"
+ImportHole = "site:digest reason:ImportReason"
+CapturedImport = """
+depth_achieved:ImportDepth origin:ImportOrigin coverage:digest provenance:digest
+capabilities:Capabilities opaque_boundaries:*OpaqueBoundary holes:*ImportHole
+guards:*digest reasons:*ImportReason original_executable:bool"""
+PackageInterface = "package:digest interface:digest"
+OrderedRoot = "profile:text schema:digest root:digest"
+Capabilities = "forward:bool differentiable:Differentiable verified:false"
+DerivativePorts = "wrt:*u64 outputs:*u64"
+EmpiricalGradient = "probe:digest scope:digest receipt:GradientReceipt"
+GradientReceipt = "artifact:digest dtypes:*text device:digest workload:digest"
+OpaqueBoundary = "entrypoint:text abi:digest contract:?digest"
+
+# ClaimOnly carries the authorized source and reports depth 0.
+# Package, Graph and ValidatedRoot mean depths 1, 2 and 3 respectively.
+# The tag itself is zero based. Keep independently validated lower coverage.
+# Neither inspection nor denial supplies a root. A builder may skip export.
+# Require disjoint storage for the empirical scope and exact workload layouts.
+# No property proof or original execution follows from import success.
