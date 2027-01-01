@@ -1,6 +1,8 @@
 //! Only the composition root creates project grants. The handler borrows
 //! the command for one attempt and cannot get a broker or a reusable grant.
 mod operations;
+#[cfg(test)]
+mod restart;
 use super::random;
 use mf_platform::{
     authority::{Actor, Call, Constraint, Factor, Permit, Policy, Right},
@@ -203,6 +205,15 @@ mod tests {
     }
 
     fn fixture(root: &Path, owner: Peer, key: [u8; 32], create: bool) -> Project {
+        try_fixture(root, owner, key, create).unwrap()
+    }
+
+    pub(super) fn try_fixture(
+        root: &Path,
+        owner: Peer,
+        key: [u8; 32],
+        create: bool,
+    ) -> Result<Project> {
         if create {
             for dir in ["catalog", "control", "project", "backup"] {
                 fs::create_dir(root.join(dir)).unwrap();
@@ -233,8 +244,7 @@ mod tests {
                 store_id: 1,
                 generation: 1,
             },
-        )
-        .unwrap();
+        )?;
         let policy = Policy {
             factors: Factor::ALL
                 .into_iter()
@@ -251,7 +261,7 @@ mod tests {
             campaign: false,
             revision: 1,
         };
-        Project::after_consent(broker, id, owner, policy, 100_000, 1 << 20, 1).unwrap()
+        Project::after_consent(broker, id, owner, policy, 100_000, 1 << 20, 1)
     }
 
     #[test]
@@ -583,12 +593,12 @@ mod tests {
         use mf_types::{Amount, Intent, ObjectType, RequestId, RevisionId};
         let root = Path::new("../../target").join(format!("reopen-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let key = random().unwrap();
+        let installation = restart::Installation::new();
         let peer = Peer {
             principal: 1,
             session: 3,
         };
-        let mut p = fixture(&root, peer, key, true);
+        let mut p = installation.open(&root, peer, true).unwrap();
         let bytes = b"checked artifact";
         let id = p.id;
         let intent = Intent {
@@ -625,7 +635,11 @@ mod tests {
             .unwrap();
         drop(p);
         let peer = Peer { session: 4, ..peer };
-        let mut p = fixture(&root, peer, key, false);
+        assert!(matches!(
+            restart::Installation::new().open(&root, peer, false),
+            Err(Error::RecoveryOnly)
+        ));
+        let mut p = installation.open(&root, peer, false).unwrap();
         let retry = p
             .dispatch(
                 peer,
