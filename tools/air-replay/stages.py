@@ -173,8 +173,12 @@ def materialize(site, v):
 
 def checks():
     rights = {r['id']: r['hex'] for r in rows('refusals') if r['id'] in ('unapproved-promise', 'key-right')}
-    for name, a, b, answer in [('unapproved-promise', 0, 1, 'NotApproved/promise'),
-                               ('key-right', 1, 0, 'NotApproved/key'),
+    tests = {r['id']: r['expected'] for r in rows('definition-tests')}
+    for r in rows('graphs'):
+        if r['id'] in tests:
+            case(r['id'], 'local', 'observer', tests[r['id']], r['exchange'], r['view'][2:])
+    for name, a, b, answer in [('unapproved-promise', 0, 1, tests['unapproved-promise']),
+                               ('key-right', 1, 0, tests['key-right']),
                                ('approved-both', 1, 1, 'accept')]:
         case(name, 'local', 'rights', answer, rights['unapproved-promise'], rights['key-right'], a, b)
     for i, r in enumerate(rows('elements')):

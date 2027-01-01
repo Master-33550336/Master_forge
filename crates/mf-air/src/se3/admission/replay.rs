@@ -108,6 +108,35 @@ fn writer_cases(site: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn rebuild(g: &Exchange<'_>) -> Vec<Record> {
+    g.entries
+        .iter()
+        .map(|(&(tag, id), b)| {
+            let fields = items(b).skip(1).collect::<Vec<_>>();
+            let r = Record::encode(tag, &fields).unwrap();
+            assert_eq!(id, *r.digest());
+            r
+        })
+        .collect()
+}
+
+// Re-encode the observer definition and all callers. Only the view
+// computation is under test here. No operation is added to the lock.
+fn observer(args: &[&str]) -> Result<()> {
+    let data = value("exchange", args[0]);
+    let g = inspect(&data)?;
+    let records = rebuild(&g);
+    let m = records
+        .iter()
+        .find(|r| r.tag() == Tag::Meaning && field(r.bytes(), 2) == b"observe_copy")
+        .unwrap();
+    assert_eq!(tag(field(m.bytes(), 9)), 1);
+    let built = assemble(*g.root(), &records)?;
+    assert_eq!(built.encode(), data);
+    assert_eq!(built.view()?, digest(&value("digest", args[1])));
+    Ok(())
+}
+
 // Rebuild only a definition's body and let the reader establish its Key
 // usage. Approvals apply to the original meaning, including its real ID.
 fn rights(args: &[&str]) -> Result<()> {
@@ -122,16 +151,7 @@ fn rights(args: &[&str]) -> Result<()> {
             .find(|(_, m)| field(m, 1) == b"mf.test")
             .unwrap();
         let root = digest(arg(field(m, 13), 0));
-        let body = g
-            .entries
-            .iter()
-            .map(|(&(tag, id), b)| {
-                let fields = items(b).skip(1).collect::<Vec<_>>();
-                let r = Record::encode(tag, &fields).unwrap();
-                assert_eq!(id, *r.digest());
-                r
-            })
-            .collect::<Vec<_>>();
+        let body = rebuild(&g);
         let body = assemble(root, &body)?;
         let summaries = regions(&body, false)?;
         assert_eq!(summaries[&root].key_ops, i == 1);
@@ -277,6 +297,7 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
             &types(args[3]),
         )?,
         "rights" => rights(args)?,
+        "observer" => observer(args)?,
         "writer-rows" | "writer-children" => writer_cases(site, args)?,
         "child" | "child-entry" | "switch" => {
             let child = Boundary {

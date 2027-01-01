@@ -1,5 +1,5 @@
 """Generate a stream of independent test inputs. Run with the vector tools on PYTHONPATH."""
-from direct import V, case, rows
+from direct import case, inspections, program_answer, rows
 from wire import encode
 from verify import pack
 from records import exchange
@@ -38,9 +38,10 @@ def basic():
             case('counts-'+r['id'],'value',r['type'],want,r['prefix'])
     for r in rows('depth'):
         case('depth-'+r['type']+'-'+str(r['depth']),'program' if 'exchange' in r else 'value',r['type'],r['expected'],r.get('hex',r.get('exchange')))
+    inspect = inspections()
     for r in rows('refusals'):
         if r.get('schema')=='air' and 'hex' in r:
-            if 'inspect' in r:
+            if 'inspect' in r or r['id'] in inspect:
                 case(r['id']+'-inspection','inspect','exchange','accept',r['hex'])
             case(r['id'],'program' if r['type']=='exchange' else 'value',r['type'],r['name']+'/'+r['reason'],r['hex'])
     graphs={}
@@ -50,7 +51,7 @@ def basic():
         graphs[name]=b
         case(name,'graph',r['root'],r['view'],b)
         if r['use']=='program':
-            want = 'Unsupported/operation' if name.startswith('emit-') else 'accept'
+            want = program_answer(r)
             case(name,'program','exchange',want,b)
     for r in rows('bodies'):
         case(r['id'],'inspect','exchange','accept',r['exchange'])
