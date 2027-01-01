@@ -8,6 +8,7 @@ pub(super) type Table<'a> = BTreeMap<Key, &'a [u8]>;
 
 #[derive(Debug)]
 pub struct Exchange<'a> {
+    pub(super) bytes: Option<&'a [u8]>,
     pub(super) root: Digest,
     pub(super) entries: Table<'a>,
 }
@@ -85,14 +86,15 @@ fn dangling() -> Error {
 pub(super) fn links(
     (kind, _): Key,
     b: &[u8],
-    mut visit: impl FnMut(Key) -> Result<()>,
+    mut visit: impl FnMut(Key, &[u8]) -> Result<()>,
 ) -> Result<()> {
+    let mut link = |kind, raw: &[u8]| visit((kind, digest(raw)), raw);
     match kind {
         Tag::Parameter => {}
         Tag::Meaning => {
             let semantics = field(b, 13);
             if tag(semantics) == 2 {
-                visit((Tag::Region, digest(arg(semantics, 0))))?;
+                link(Tag::Region, arg(semantics, 0))?;
             }
             for dep in items(field(b, 16)) {
                 let kind = match tag(field(dep, 0)) {
@@ -100,21 +102,22 @@ pub(super) fn links(
                     1 => Tag::Region,
                     _ => continue,
                 };
-                visit((kind, digest(field(dep, 1))))?;
+                link(kind, field(dep, 1))?;
             }
         }
         Tag::Node => {
-            visit((Tag::Meaning, digest(field(b, 1))))?;
+            link(Tag::Meaning, field(b, 1))?;
             for child in items(field(b, 4)) {
-                visit((Tag::Region, digest(child)))?;
+                link(Tag::Region, child)?;
             }
             for input in items(field(b, 5)) {
-                visit(reference(input)?)?;
+                link(reference(input)?.0, field(input, 1))?;
             }
         }
         Tag::Region => {
             for output in items(field(b, 7)) {
-                visit(reference(field(output, 1))?)?;
+                let r = field(output, 1);
+                link(reference(r)?.0, field(r, 1))?;
             }
         }
     }
@@ -127,28 +130,31 @@ fn reference(b: &[u8]) -> Result<Key> {
     }
     Ok(id)
 }
-fn closure(root: Key, entries: &Table<'_>) -> Result<()> {
+fn closure(root: Key, entries: &Table<'_>, bytes: Option<&[u8]>) -> Result<()> {
     if !entries.contains_key(&root) {
-        return Err(dangling());
+        return Err(dangling().at(bytes, bytes.map_or(&[][..], |b| field(b, 2))));
     }
     for (&origin, b) in entries {
-        links(origin, b, |k| {
+        links(origin, b, |k, place| {
             if entries.contains_key(&k) {
                 Ok(())
             } else {
-                Err(dangling())
+                Err(dangling().at(bytes, place))
             }
-        })?;
+        })
+        .map_err(|e| e.at(bytes, b))?;
     }
     let mut finished = BTreeSet::new();
     let mut active = BTreeSet::new();
     let mut stack = Vec::new();
-    let mut surplus = false;
+    let mut surplus = None;
     for start in std::iter::once(root).chain(entries.keys().copied()) {
         if finished.contains(&start) {
             continue;
         }
-        surplus |= start != root;
+        if start != root {
+            surplus.get_or_insert(entries[&start]);
+        }
         stack.push((start, false));
         while let Some((k, exit)) = stack.pop() {
             if exit {
@@ -160,17 +166,17 @@ fn closure(root: Key, entries: &Table<'_>) -> Result<()> {
                 continue;
             }
             if !active.insert(k) {
-                return Err(error("Cyclic", "digest"));
+                return Err(error("Cyclic", "digest").at(bytes, entries[&k]));
             }
             stack.push((k, true));
-            links(k, entries[&k], |child| {
+            links(k, entries[&k], |child, _| {
                 stack.push((child, false));
                 Ok(())
             })?;
         }
     }
-    if surplus {
-        return Err(error("Surplus", "entry"));
+    if let Some(place) = surplus {
+        return Err(error("Surplus", "entry").at(bytes, place));
     }
     Ok(())
 }
@@ -195,16 +201,20 @@ pub fn inspect(bytes: &[u8]) -> Result<Exchange<'_>> {
         let (kind, id) = key(entry);
         let data = field(entry, 2);
         if field(data, 0) != schema() {
-            return Err(error("ProfileUnknown", "schema"));
+            return Err(error("ProfileUnknown", "schema").at(Some(bytes), field(data, 0)));
         }
         if kind.hash(data) != id {
-            return Err(error("DigestMismatch", "entry"));
+            return Err(error("DigestMismatch", "entry").at(Some(bytes), field(entry, 1)));
         }
         entries.insert((kind, id), data);
     }
     let root = digest(field(bytes, 2));
-    closure((Tag::Region, root), &entries)?;
-    Ok(Exchange { root, entries })
+    closure((Tag::Region, root), &entries, Some(bytes))?;
+    Ok(Exchange {
+        root,
+        entries,
+        bytes: Some(bytes),
+    })
 }
 /// Assemble the exact reachable set, including any registered bodies. The
 /// records are structurally checked. Use read_program for program admission.
@@ -230,13 +240,17 @@ pub fn assemble(root: Digest, records: &[Record]) -> Result<Exchange<'_>> {
             .ok_or_else(limit)?;
         size(bytes as u64)?;
         entries.insert(k, rec.bytes());
-        links(k, rec.bytes(), |id| {
+        links(k, rec.bytes(), |id, _| {
             pending.push(id);
             Ok(())
         })?;
     }
-    closure((Tag::Region, root), &entries)?;
-    Ok(Exchange { root, entries })
+    closure((Tag::Region, root), &entries, None)?;
+    Ok(Exchange {
+        root,
+        entries,
+        bytes: None,
+    })
 }
 
 #[cfg(test)]
@@ -262,7 +276,7 @@ mod tests {
         let m = tuple(&meaning);
         let table = Table::from([(root, region.as_slice()), (separate, m.as_slice())]);
         assert_eq!(
-            closure(root, &table).unwrap_err(),
+            closure(root, &table, None).unwrap_err(),
             error("Cyclic", "digest")
         );
     }

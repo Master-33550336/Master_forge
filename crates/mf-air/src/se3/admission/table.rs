@@ -603,6 +603,7 @@ impl Eval<'_> {
     }
     fn run(&mut self, rows: &[u8], outputs: &[Type], count: Option<usize>) -> Result<bool> {
         let mut stop = false;
+        let mut empty_axis = false;
         for inst in items(rows) {
             self.meter.visit()?;
             let first = arg(inst, 0);
@@ -623,7 +624,12 @@ impl Eval<'_> {
                             Fault::ElementCount => Err(error("ElementCount", "elements")),
                             Fault::NotPermutation => Err(error("NotPermutation", "axes")),
                             Fault::SettingInvalid => Err(error("SettingInvalid", "type")),
-                            Fault::EmptyAxis => Ok(true),
+                            Fault::EmptyAxis => {
+                                // The registered rules still compute gives independently.
+                                // Do not evaluate the guarded view or scalar arguments.
+                                empty_axis = true;
+                                continue;
+                            }
                             _ => Err(invalid()),
                         };
                     }
@@ -643,6 +649,9 @@ impl Eval<'_> {
                         }
                     }
                     self.meter.live = base;
+                    if empty_axis {
+                        return Ok(true);
+                    }
                 }
                 3 => {
                     self.meter.hold(16)?;

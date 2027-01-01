@@ -365,11 +365,7 @@ fn spelling(v: Value<'_>) -> Result<()> {
         }),
         "setting_type" if tag(b) == 0 => number_limit(b),
         "start" | "reset" => tag(b) == 2 && arg(b, 0).iter().all(|x| *x == 0),
-        "interface" => items(field(b, 1)).any(|c| match tag(c) {
-            0 => tag(arg(c, 0)) == 0 && tag(arg(c, 1)) == 1,
-            2 => tag(arg(c, 0)) == 0,
-            _ => false,
-        }),
+        "interface" => items(field(b, 1)).any(entry_spelling),
         "region" | "region_boundary" => {
             let first = if v.name == "region" { 4 } else { 2 };
             items(field(b, first))
@@ -382,6 +378,13 @@ fn spelling(v: Value<'_>) -> Result<()> {
         Err(error("NotCanonical", "spelling"))
     } else {
         Ok(())
+    }
+}
+pub(super) fn entry_spelling(c: &[u8]) -> bool {
+    match tag(c) {
+        0 => tag(arg(c, 0)) == 0 && tag(arg(c, 1)) == 1,
+        2 => tag(arg(c, 0)) == 0,
+        _ => false,
     }
 }
 fn constraint(b: &[u8]) -> bool {

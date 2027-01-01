@@ -101,21 +101,38 @@ pub fn read_with_approvals<'a>(
 ) -> Result<Exchange<'a>> {
     let exchange = inspect(bytes)?;
     Pin::new(PROFILE, Some(*schema()), Codec::Se3)?.check_lock(pins)?;
-    let checked = regions(&exchange, true)?;
-    rights.check(&exchange.entries, &checked)?;
-    let program = &checked[exchange.root()];
+    let root = exchange.entries[&(Tag::Region, *exchange.root())];
+    let at_root = |e: Error| e.at(Some(bytes), root);
+    let checked = regions(&exchange, true).map_err(at_root)?;
+    rights.check(&exchange.entries, &checked).map_err(at_root)?;
+    check_program(&checked[exchange.root()], false).map_err(at_root)?;
+    Ok(exchange)
+}
+
+fn check_program(program: &region::Summary, submitted_open: bool) -> Result<()> {
     program.boundary.check_root()?;
-    if program.key_ops || program.polymorphic {
+    if program.key_ops || program.polymorphic || submitted_open {
         return Err(error("Unsupported", "open program"));
     }
-    Ok(exchange)
+    Ok(())
 }
 
 fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, region::Summary>> {
     let entries = &exchange.entries;
     let mut signatures = BTreeMap::new();
     for (d, m) in records(entries, Tag::Meaning) {
-        signatures.insert(d, claims::definition(m)?);
+        signatures.insert(
+            d,
+            claims::definition(m).map_err(|e| {
+                let at = e
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.binder)
+                    .and_then(|n| items(field(field(m, 4), 4)).nth(n as usize))
+                    .unwrap_or(m);
+                e.at(exchange.bytes, at)
+            })?,
+        );
     }
     // Build the region dependency graph without expanding the calls.
     let mut pending = BTreeMap::new();
@@ -153,8 +170,9 @@ fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, re
             &signatures,
             &checked,
             program && r == *exchange.root(),
-            true,
-        )?;
+            Some(exchange),
+        )
+        .map_err(|e| e.at(exchange.bytes, entries[&(Tag::Region, r)]))?;
         if (r == *exchange.root() || body_roots.contains(&r)) && summary.token != summary.strict {
             return Err(order());
         }

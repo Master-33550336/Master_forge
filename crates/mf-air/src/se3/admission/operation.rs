@@ -66,22 +66,25 @@ pub(super) fn special(
             open |= same(&Type::Tensor(p.clone(), rest.to_vec()), &outputs[0])?;
         }
         "stack" => {
-            let Type::Tensor(p, _) = &outputs[0] else {
+            let Type::Tensor(p, axes) = &outputs[0] else {
                 return Err(shape());
             };
-            let Type::Tensor(_, a) = &inputs[0] else {
+            let (count, tail) = axes.split_first().ok_or_else(shape)?;
+            if inputs
+                .iter()
+                .any(|t| !matches!(t,Type::Tensor(q,_) if q == p))
+            {
                 return Err(shape());
-            };
-            let expected = Type::Tensor(p.clone(), a.clone());
-            for input in inputs {
-                open |= same(&expected, input)?
             }
-            let mut axes = vec![Axis {
-                dim: Dim::Literal(inputs.len() as i64),
-                role: AxisRole::None,
-            }];
-            axes.extend_from_slice(a);
-            open |= same(&Type::Tensor(p.clone(), axes), &outputs[0])?;
+            // All operands and the result tail share one shape (§5.7).
+            let mut aligned = inputs.to_vec();
+            aligned.push(Type::Tensor(p.clone(), tail.to_vec()));
+            open |= elementwise(&aligned)?.can_stop();
+            open |= match count.dim.compare(&Dim::Literal(inputs.len() as i64))? {
+                Comparison::True => false,
+                Comparison::False => return Err(shape()),
+                Comparison::Unknown => true,
+            };
         }
         "const" => {
             let bits = match &settings[0] {
@@ -124,16 +127,17 @@ fn control(op: &str, settings: &[Option<Setting>]) -> Option<Control> {
     })
 }
 
+pub(super) fn child_count(sig: &Signature, n: usize) -> Result<()> {
+    match sig.children {
+        ChildRule::Exactly(k) if k == n as u64 => Ok(()),
+        ChildRule::AtLeast(k) if k <= n as u64 => Ok(()),
+        _ => Err(count()),
+    }
+}
 impl Row<'_> {
     pub fn counts(&self, args: usize, results: usize) -> Result<()> {
-        let n = self.children.len() as u64;
         let sig = self.sig;
-        if !match sig.children {
-            ChildRule::Exactly(k) => k == n,
-            ChildRule::AtLeast(k) => n >= k,
-        } {
-            return Err(count());
-        }
+        child_count(sig, self.children.len())?;
         if !match sig.operands.last() {
             Some(OperandRule::Group(k)) => args
                 .checked_sub(sig.operands.len() - 1)

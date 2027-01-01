@@ -133,13 +133,13 @@ pub(super) fn literal(t: &Type, bytes: Option<&[u8]>) -> bool {
         _ => false,
     }
 }
-pub(super) fn states(r: &[u8], params: &[Port], ys: &[Port]) -> Result<()> {
+pub(super) fn states([links, starts, resets]: [&[u8]; 3], params: &[Port]) -> Result<()> {
     let state_ports = params
         .iter()
         .enumerate()
         .filter(|(_, p)| matches!(p.role, Role::State { .. }))
         .collect::<Vec<_>>();
-    let links = items(field(r, 3)).collect::<Vec<_>>();
+    let links = items(links).collect::<Vec<_>>();
     if links.len() != state_ports.len() {
         return Err(state());
     }
@@ -156,8 +156,8 @@ pub(super) fn states(r: &[u8], params: &[Port], ys: &[Port]) -> Result<()> {
             return Err(state());
         }
     }
-    for k in [4, 5] {
-        let values = items(field(r, k)).collect::<Vec<_>>();
+    for (reset, fields) in [(false, starts), (true, resets)] {
+        let values = items(fields).collect::<Vec<_>>();
         if values.len() != links.len() {
             return Err(state());
         }
@@ -165,7 +165,7 @@ pub(super) fn states(r: &[u8], params: &[Port], ys: &[Port]) -> Result<()> {
             let Type::State(t) = &p.ty else {
                 return Err(state());
             };
-            if k == 5 && key_type(t) && tag(v) != 3 {
+            if reset && key_type(t) && tag(v) != 3 {
                 return Err(state());
             }
             match tag(v) {
@@ -175,8 +175,15 @@ pub(super) fn states(r: &[u8], params: &[Port], ys: &[Port]) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+pub(super) fn state_links(links: &[u8], params: &[Port], ys: &[Port]) -> Result<()> {
     let mut seen = BTreeSet::new();
-    for ((_, p), link) in state_ports.iter().zip(links) {
+    for (p, link) in params
+        .iter()
+        .filter(|p| matches!(p.role, Role::State { .. }))
+        .zip(items(links))
+    {
         let i = unsigned(field(link, 1));
         if !seen.insert(i)
             || !ys

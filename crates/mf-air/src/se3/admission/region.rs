@@ -72,6 +72,21 @@ fn data(ports: &[Port]) -> Vec<Type> {
         .collect()
 }
 
+pub(super) fn header(
+    b: &Boundary,
+    params: &[Port],
+    state_fields: [&[u8]; 3],
+    yields: usize,
+    observations: usize,
+) -> Result<()> {
+    b.scope.validate(&b.entry)?;
+    ports::states(state_fields, params)?;
+    if yields == 0 || observations != yields {
+        return Err(count());
+    }
+    Ok(())
+}
+
 pub(super) fn check(
     r: Digest,
     nodes: &[Digest],
@@ -79,9 +94,10 @@ pub(super) fn check(
     sigs: &BTreeMap<Digest, Signature>,
     checked: &BTreeMap<Digest, Summary>,
     root: bool,
-    reading: bool,
+    reading: Option<&Exchange<'_>>,
 ) -> Result<Summary> {
     let bytes = entries[&(Tag::Region, r)];
+    let at = |e: Error, part: &[u8]| e.at(reading.and_then(|x| x.bytes), part);
     let ps = items(field(bytes, 1)).map(decode::port).collect::<Vec<_>>();
     let interface = field(bytes, 6);
     let ys = items(field(bytes, 7))
@@ -93,9 +109,9 @@ pub(super) fn check(
         scope: decode::scope(field(bytes, 2)),
         entry: decode::constraints(field(interface, 1)),
     };
+    // Only child edges raise the level. A definition body has its own root.
     let mut summary = Summary {
         boundary,
-        depth: 1,
         ..Default::default()
     };
     let b = &summary.boundary;
@@ -104,7 +120,8 @@ pub(super) fn check(
     let mut bad_order = false;
     let mut numbering = numbers::Order::default();
     for (i, p) in ps.iter().enumerate() {
-        ports::check(p, if root { Place::Input } else { Place::Row }, b)?;
+        ports::check(p, if root { Place::Input } else { Place::Row }, b)
+            .map_err(|e| at(e, field(field(bytes, 1), i)))?;
         numbering.port(p);
         let k = (
             (Tag::Parameter, *Record::parameter(i as u64, p)?.digest()),
@@ -117,11 +134,13 @@ pub(super) fn check(
         }
     }
     summary.token = next.is_some();
-    b.scope.validate(&b.entry)?;
-    ports::states(bytes, &ps, &ys)?;
-    if ys.is_empty() || items(field(interface, 0)).count() != ys.len() {
-        return Err(count());
-    }
+    header(
+        b,
+        &ps,
+        [field(bytes, 3), field(bytes, 4), field(bytes, 5)],
+        ys.len(),
+        items(field(interface, 0)).count(),
+    )?;
     let mut sources = b.scope.rows_with_entry(&b.entry)?;
     let mut variables = BTreeSet::new();
     for d in nodes {
@@ -148,7 +167,8 @@ pub(super) fn check(
             &b.scope,
             &b.entry,
             !children.is_empty(),
-        )?;
+        )
+        .map_err(|e| at(e, field(node, 3)))?;
         let semantics = field(m, 13);
         let body = (tag(semantics) == 2).then(|| &checked[&digest(arg(semantics, 0))]);
         let row = Row {
@@ -164,11 +184,14 @@ pub(super) fn check(
             .filter(|k| !values.0.get(*k).is_some_and(|x| strict(&x.ty)))
             .count();
         let results = data(&outputs);
-        row.counts(args_count, results.len())?;
+        row.counts(args_count, results.len())
+            .map_err(|e| at(e, node))?;
         let mut args = vec![];
         let mut incoming = None;
         for (i, id) in refs.iter().enumerate() {
-            let ty = values.get(id, name != "state_out" || i != 0)?;
+            let ty = values
+                .get(id, name != "state_out" || i != 0)
+                .map_err(|e| at(e, field(field(field(node, 5), i), 2)))?;
             if strict(&ty) {
                 bad_order |= i + 1 != refs.len() || incoming.is_some();
                 incoming = Some(*id)
@@ -176,8 +199,8 @@ pub(super) fn check(
                 args.push(ty)
             }
         }
-        for p in &outputs {
-            ports::check(p, Place::result(name), b)?;
+        for (i, p) in outputs.iter().enumerate() {
+            ports::check(p, Place::result(name), b).map_err(|e| at(e, field(field(node, 2), i)))?;
             numbering.port(p);
             variables.extend(ports::precisions(&p.ty).filter_map(|p| match p.element {
                 Element::Variable(i) => Some(i),
@@ -194,8 +217,12 @@ pub(super) fn check(
         } else {
             None
         };
-        let (checks, stop) = row.check(&args, &results, b, literal)?;
-        sources.admit(&args, &results, &settings, &checks)?;
+        let (checks, stop) = row
+            .check(&args, &results, b, literal)
+            .map_err(|e| at(e, node))?;
+        sources
+            .admit(&args, &results, &settings, &checks)
+            .map_err(|e| at(e.into(), node))?;
         let forced = row.forced();
         bad_order |= row.children.iter().any(|c| c.token != (forced || c.strict));
         let effects = field(m, 8);
@@ -236,23 +263,28 @@ pub(super) fn check(
     sources.finish()?;
     let mut last = None;
     for (i, (y, p)) in items(field(bytes, 7)).zip(&ys).enumerate() {
-        ports::check(p, if root { Place::Output } else { Place::Row }, b)?;
+        ports::check(p, if root { Place::Output } else { Place::Row }, b)
+            .map_err(|e| at(e, field(y, 0)))?;
         let id = reference(field(y, 1));
-        let source = values.get(&id, true)?;
+        let source = values
+            .get(&id, true)
+            .map_err(|e| at(e, field(field(y, 1), 2)))?;
         if source != p.ty {
-            return Err(
+            return Err(at(
                 if matches!(source, Type::State(_)) || matches!(p.ty, Type::State(_)) {
                     state()
                 } else {
                     shape()
                 },
-            );
+                field(y, 0),
+            ));
         }
         if strict(&p.ty) {
             bad_order |= i + 1 != ys.len() || last.is_some();
             last = Some(id)
         }
     }
+    ports::state_links(field(bytes, 3), &ps, &ys)?;
     values.check()?;
     let mut n = 0;
     for p in b
@@ -280,7 +312,7 @@ pub(super) fn check(
     if bad_order || last != next || summary.token != last.is_some() {
         return Err(order());
     }
-    if reading {
+    if reading.is_some() {
         numbering.check(b)?;
     }
     drop(sources);

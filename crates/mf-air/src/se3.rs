@@ -24,6 +24,9 @@ pub struct Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(source) = &self.source {
+            if self.offset != 0 {
+                write!(f, "at byte {}: ", self.offset)?;
+            }
             return source.fmt(f);
         }
         write!(
@@ -34,6 +37,17 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// Keep the innermost place. Assembled records have no envelope offset.
+    fn at(mut self, bytes: Option<&[u8]>, part: &[u8]) -> Self {
+        if self.offset == 0
+            && let Some(bytes) = bytes
+        {
+            self.offset = part.as_ptr() as usize - bytes.as_ptr() as usize;
+        }
+        self
+    }
+}
 type Result<T> = std::result::Result<T, Error>;
 fn error(name: &'static str, reason: &'static str) -> Error {
     Error {

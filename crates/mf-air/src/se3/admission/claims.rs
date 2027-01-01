@@ -123,6 +123,15 @@ fn binders(sig: &Signature) -> Result<()> {
     }
     Ok(())
 }
+fn source_error(k: usize, sites: &[Source], reason: &'static str) -> Error {
+    Refusal {
+        kind: "ShapeMismatch",
+        reason,
+        binder: Some(k as u64),
+        sites: sites.to_vec(),
+    }
+    .into()
+}
 pub(super) fn definition(m: &[u8]) -> Result<Signature> {
     let rule = field(m, 6);
     let meaning_field = field(m, 13);
@@ -203,7 +212,7 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
     numbering?;
     for (k, sources) in sig.lengths.iter().enumerate() {
         if sources.is_empty() {
-            return Err(error("ShapeMismatch", "unbound length"));
+            return Err(source_error(k, sources, "unbound length"));
         }
         for source in sources {
             let found = match source {
@@ -216,15 +225,16 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
                 Source::Setting(i) => {
                     sig.settings.get(*i as usize) == Some(&SettingType::Length(k as u64))
                 }
-                Source::Fresh(_) => true,
+                // Version 1 has no registered fresh producer (§5.5).
+                Source::Fresh(_) => false,
             };
             if !found {
-                return Err(error("ShapeMismatch", "unbound length"));
+                return Err(source_error(k, sources, "unbound length"));
             }
         }
     }
-    if sig.lengths.iter().any(|v| v.len() > 1) {
-        return Err(error("ShapeMismatch", "multiple length sources"));
+    if let Some((k, sites)) = sig.lengths.iter().enumerate().find(|(_, v)| v.len() > 1) {
+        return Err(source_error(k, sites, "multiple length sources"));
     }
     boundary.scope.validate(&[])?;
     // Only built-in rules have a registration proof. Do not run a caller's
@@ -464,6 +474,37 @@ mod mutations {
         refusal(&two_errors, "DefinitionInvalid", "binders");
     }
     #[test]
+    fn fresh_sources_are_unbound_before_registration() {
+        let m = meaning("core.tensor/matmul@1").unwrap().bytes();
+        let sig = field(m, 4);
+        let lengths = field(sig, 4);
+        let first = field(field(lengths, 0), 0);
+        let zero = 0u64.to_le_bytes();
+        let range = tuple(&[&sum(1, &[&zero]), &unit(0)]);
+        let builtin = sum(
+            0,
+            &[
+                b"count",
+                &tuple(&[&zero]),
+                &range,
+                &unit(0),
+                &unit(0),
+                &zero,
+            ],
+        );
+        let row = sum(1, &[&zero, &zero, &tuple(&[&zero])]);
+        for producer in [builtin, row] {
+            let fresh = sum(3, &[&producer]);
+            // An unavailable source also precedes a duplicate-source error.
+            for sites in [tuple(&[&fresh]), tuple(&[first, &fresh])] {
+                let declarations = field_changed(lengths, 0, &sites);
+                let bad = field_changed(m, 4, &field_changed(sig, 4, &declarations));
+                refusal(&bad, "ShapeMismatch", "unbound length");
+            }
+        }
+    }
+
+    #[test]
     fn definition_phases_are_ordered() {
         let m = meaning("core.tensor/roll@1").unwrap().bytes();
         definition(m).unwrap();
@@ -501,6 +542,9 @@ mod mutations {
             let declarations = field_changed(lengths, 0, &list(&sites));
             let bad = field_changed(m, 4, &field_changed(sig, 4, &declarations));
             refusal(&bad, "ShapeMismatch", reason);
+            let source = definition(&bad).unwrap_err().source.unwrap();
+            assert_eq!(source.binder, Some(0));
+            assert_eq!(source.sites, decode::signature(field(&bad, 4)).lengths[0]);
         }
     }
     #[test]

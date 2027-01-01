@@ -96,7 +96,7 @@ impl Exchange<'_> {
             let raw = self.entries[&k];
             if !finish {
                 stack.push((k, true));
-                links(k, raw, |id| {
+                links(k, raw, |id, _| {
                     if matches!(id.0, Tag::Node | Tag::Region) {
                         stack.push((id, false))
                     }

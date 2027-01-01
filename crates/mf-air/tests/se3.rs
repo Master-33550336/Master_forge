@@ -249,6 +249,10 @@ fn structural_order_and_retries() {
         .position(|b| b == m.digest().as_slice())
         .unwrap();
     mismatch[i] ^= 1;
+    assert_eq!(inspect(&mismatch).unwrap_err().offset, i);
+    let missing = exchange(profile, schema(), r.digest(), &[m, d, r]);
+    let at = missing.windows(32).position(|b| b == p.digest()).unwrap();
+    assert_eq!(inspect(&missing).unwrap_err().offset, at);
     fail(&mismatch, "DigestMismatch", "entry");
     *mismatch.last_mut().unwrap() ^= 1;
     fail(&mismatch, "DigestMismatch", "entry");
@@ -491,6 +495,7 @@ fn strict_reader_distinguishes_admission_from_structure() {
     for _ in 0..2 {
         let e = se3::read_program(&bad, &[pin]).unwrap_err();
         assert_eq!((e.name, e.reason), ("Dangling", "port"));
+        assert_eq!(e.offset, bad.len() - 8);
         assert_eq!(
             se3::read_program(&plain, &[pin]).unwrap().root(),
             r.digest()
@@ -1049,7 +1054,7 @@ fn nested_calls_and_identical_retries() {
     let mut d = se3::Program {
         regions: vec![identity(scalar(DType::I32))],
     };
-    for i in 1..=64 {
+    for i in 1..=65 {
         let mut region = identity(scalar(DType::I32));
         region.rows.push(se3::Node {
             operation: "core.ctrl/call@1".into(),
@@ -1071,7 +1076,16 @@ fn nested_calls_and_identical_retries() {
     assert_eq!(
         se3::read_program(&original, &[pin()]).unwrap().encode(),
         original
-    )
+    );
+    // A definition body starts at its own level zero even at depth 64.
+    d.regions[0].rows.push(se3::Node {
+        operation: "core.tensor/add@1".into(),
+        inputs: vec![se3::Input::Parameter(0); 2],
+        results: vec![scalar(DType::I32)],
+        ..Default::default()
+    });
+    d.regions[0].yields[0].1 = se3::Input::Result(0, 0);
+    checked(&d).unwrap();
 }
 
 #[test]
@@ -1231,4 +1245,331 @@ fn a_registered_body_is_not_a_program_with_open_element_types() {
         "Unsupported",
         "open program",
     );
+}
+
+#[test]
+fn stack_compares_every_axis_occurrence() {
+    use mf_air::v3_types::*;
+    for (inputs, tail, valid) in [
+        (
+            vec![Dim::Length(0), Dim::Literal(3), Dim::Literal(4)],
+            Dim::Length(0),
+            false,
+        ),
+        (
+            vec![Dim::Length(0), Dim::Literal(3)],
+            Dim::Literal(4),
+            false,
+        ),
+        (vec![Dim::Length(0), Dim::Literal(3)], Dim::Literal(3), true),
+    ] {
+        let y = vector(DType::F32, &[Dim::Literal(inputs.len() as i64), tail]);
+        let mut r = identity(y.clone());
+        r.scope.lengths.push(Length::Open(None));
+        r.parameters = inputs
+            .into_iter()
+            .map(|d| vector(DType::F32, &[d]))
+            .collect();
+        r.rows.push(se3::Node {
+            operation: "core.tensor/stack@1".into(),
+            inputs: (0..r.parameters.len()).map(se3::Input::Parameter).collect(),
+            results: vec![y],
+            ..Default::default()
+        });
+        r.yields[0].1 = se3::Input::Result(0, 0);
+        let d = se3::Program { regions: vec![r] };
+        if valid {
+            checked(&d).unwrap();
+        } else {
+            refuse(&d, "ShapeMismatch", "shape");
+        }
+    }
+}
+
+#[test]
+fn empty_axis_still_checks_the_result() {
+    use mf_air::v3_types::*;
+    for (name, settings) in [
+        (
+            "core.tensor/roll@1",
+            vec![
+                Some(Setting::Number(DType::U8, vec![0])),
+                Some(Setting::Number(DType::I32, vec![0; 4])),
+            ],
+        ),
+        (
+            "core.tensor/reduce_max@1",
+            vec![Some(Setting::Axes(vec![0]))],
+        ),
+    ] {
+        let mut rights = se3::Approvals::default();
+        rights
+            .promises
+            .insert(*se3::meaning(name).unwrap().digest());
+        for len in [0, 1] {
+            let x = vector(DType::F32, &[Dim::Literal(len), Dim::Literal(3)]);
+            let y = if name.contains("roll") {
+                x.clone()
+            } else {
+                vector(DType::F32, &[Dim::Literal(3)])
+            };
+            let mut r = identity(x);
+            r.rows.push(se3::Node {
+                operation: name.into(),
+                inputs: vec![se3::Input::Parameter(0)],
+                results: vec![y.clone()],
+                attributes: Attributes {
+                    settings: settings.clone(),
+                    instance: None,
+                },
+                ..Default::default()
+            });
+            r.yields[0] = (y, se3::Input::Result(0, 0));
+            let mut d = se3::Program { regions: vec![r] };
+            let bytes = d.encode(&[pin()], &rights).unwrap();
+            se3::read_with_approvals(&bytes, &[pin()], &rights).unwrap();
+            let bad = vector(DType::F32, &[Dim::Literal(100)]);
+            d.regions[0].rows[0].results[0] = bad.clone();
+            d.regions[0].yields[0].0 = bad;
+            assert_eq!(
+                d.encode(&[pin()], &rights)
+                    .err()
+                    .map(|e| (e.name, e.reason)),
+                Some(("ShapeMismatch", "shape"))
+            );
+        }
+    }
+}
+
+#[test]
+fn program_checks_key_primitives_before_pruning() {
+    use mf_air::v3_types::*;
+    let p = scalar(DType::F32);
+    for op in ["key_open", "key_close"] {
+        let key = Port {
+            ty: Type::Key("threefry2x32".into(), 1),
+            ..p.clone()
+        };
+        let words = vector(DType::U32, &[Dim::Literal(2)]);
+        let (x, y) = if op == "key_open" {
+            (key, words)
+        } else {
+            (words, key)
+        };
+        let mut child = identity(p.clone());
+        child.parameters.push(x);
+        child.rows.push(se3::Node {
+            operation: format!("core.key/{op}@1"),
+            inputs: vec![se3::Input::Parameter(1)],
+            results: vec![y],
+            ..Default::default()
+        });
+        let mut root = child.clone();
+        root.rows[0] = se3::Node {
+            operation: "core.ctrl/call@1".into(),
+            children: vec![0],
+            inputs: vec![se3::Input::Parameter(0), se3::Input::Parameter(1)],
+            results: vec![p.clone()],
+            ..Default::default()
+        };
+        root.yields[0].1 = se3::Input::Result(0, 0);
+        let mut clean = child.clone();
+        clean.rows.clear();
+        for regions in [
+            vec![child.clone()],
+            vec![child.clone(), root.clone()],
+            vec![child, clean, root],
+        ] {
+            let err = checked(&se3::Program { regions })
+                .err()
+                .map(|e| (e.name, e.reason));
+            assert_eq!(err, Some(("Unsupported", "open program")));
+        }
+    }
+}
+
+#[test]
+fn submission_checks_all_spellings_before_duplicates_and_limits() {
+    use mf_air::v3_types::*;
+    let plain = identity(scalar(DType::F32));
+    let mut r = plain.clone();
+    r.rows.push(se3::Node {
+        operation: "unknown".into(),
+        ..Default::default()
+    });
+    let check = |r| {
+        refuse(
+            &se3::Program { regions: vec![r] },
+            "NotCanonical",
+            "spelling",
+        )
+    };
+    r.starts.push(Start::Literal(vec![0]));
+    check(r.clone());
+    r.starts[0] = Start::Zeros;
+    r.resets.push(Reset::Zeros);
+    check(r);
+    let mut r = plain.clone();
+    r.interface
+        .entry
+        .push(Constraint::Equal(Dim::Length(0), Dim::Literal(1)));
+    check(r.clone());
+    let mut duplicate = plain.clone();
+    duplicate.scope.constraints = vec![Constraint::Equal(Dim::Length(0), Dim::Length(1)); 2];
+    let mut excess = plain.clone();
+    excess.rows.push(se3::Node {
+        attributes: Attributes {
+            settings: vec![None; 257],
+            instance: None,
+        },
+        ..Default::default()
+    });
+    refuse(
+        &se3::Program {
+            regions: vec![excess.clone(), duplicate.clone(), r],
+        },
+        "NotCanonical",
+        "spelling",
+    );
+    refuse(
+        &se3::Program {
+            regions: vec![excess, duplicate],
+        },
+        "Duplicate",
+        "entry",
+    );
+    let mut r = plain;
+    r.scope.constraints = vec![Constraint::Equal(Dim::Literal(1), Dim::Literal(1)); 2];
+    check(r.clone());
+    r.scope.constraints = vec![Constraint::Conditioned {
+        left: Dim::Length(0),
+        right: Dim::Length(1),
+        premises: r.scope.constraints,
+    }];
+    check(r);
+}
+
+#[test]
+fn writer_checks_starts_before_entry() {
+    use mf_air::v3_types::*;
+    let mut r = identity(scalar(DType::F32));
+    r.starts.push(Start::Given);
+    r.interface
+        .entry
+        .push(Constraint::Divisible(Dim::Length(0), 1));
+    refuse(&se3::Program { regions: vec![r] }, "StateMisused", "state");
+}
+
+#[test]
+fn region_header_precedes_rows_and_settings_precede_children() {
+    use mf_air::v3_types::*;
+    let mut r = identity(scalar(DType::F32));
+    r.interface.observations.clear();
+    r.rows.push(se3::Node::default());
+    refuse(
+        &se3::Program {
+            regions: vec![r.clone()],
+        },
+        "PortMismatch",
+        "count",
+    );
+    r.interface.observations.push(Observation::Completion);
+    r.rows[0].operation = "core.scalar/sqrt@1".into();
+    r.rows[0].children.push(4);
+    r.rows[0].attributes.settings.push(None);
+    refuse(&se3::Program { regions: vec![r] }, "PortMismatch", "count");
+}
+
+#[test]
+fn reader_checks_starts_before_entry() {
+    let y = port(&s(0, &[&e(1)]), &e(0));
+    let p = Record::encode(Tag::Parameter, &[&n(0), &y]).unwrap();
+    let entry = s(1, &[&s(0, &[&n(0)]), &n(1)]);
+    let r = Record::encode(
+        Tag::Region,
+        &[
+            &t(&[&y]),
+            &t(&[&n(0), &n(0)]),
+            &n(0),
+            &t(&[&e(0)]),
+            &n(0),
+            &t(&[&t(&[&e(0)]), &t(&[&entry])]),
+            &t(&[&t(&[&y, &t(&[&e(1), p.digest(), &n(0)])])]),
+        ],
+    )
+    .unwrap();
+    let bytes = exchange(
+        se3::PROFILE.as_bytes(),
+        se3::schema(),
+        r.digest(),
+        &[&p, &r],
+    );
+    let err = se3::read_program(&bytes, &[pin()]).unwrap_err();
+    assert_eq!((err.name, err.reason), ("StateMisused", "state"));
+}
+
+#[test]
+fn children_are_checked_in_submitted_row_order() {
+    use mf_air::v3_types::*;
+    let mut earlier = identity(scalar(DType::F32));
+    earlier.starts.push(Start::Given);
+    let mut later = identity(scalar(DType::F32));
+    later.interface.observations.clear();
+    let mut root = identity(scalar(DType::F32));
+    for i in [1, 0] {
+        root.rows.push(se3::Node {
+            operation: "core.ctrl/call@1".into(),
+            inputs: vec![se3::Input::Parameter(0)],
+            results: vec![scalar(DType::F32)],
+            children: vec![i],
+            ..Default::default()
+        });
+    }
+    refuse(
+        &se3::Program {
+            regions: vec![later, earlier, root],
+        },
+        "StateMisused",
+        "state",
+    );
+}
+
+#[test]
+fn parameter_and_yield_errors_point_to_the_port() {
+    let valid = port(&s(0, &[&e(1)]), &e(0));
+    for (x, y, problem) in [
+        (port(&s(0, &[&e(1)]), &e(2)), valid.clone(), "PortMismatch"),
+        (valid.clone(), port(&s(0, &[&e(5)]), &e(0)), "ShapeMismatch"),
+    ] {
+        let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
+        let r = Record::encode(
+            Tag::Region,
+            &[
+                &t(&[&x]),
+                &t(&[&n(0), &n(0)]),
+                &n(0),
+                &n(0),
+                &n(0),
+                &t(&[&t(&[&e(0)]), &n(0)]),
+                &t(&[&t(&[&y, &t(&[&e(1), p.digest(), &n(0)])])]),
+            ],
+        )
+        .unwrap();
+        let bytes = exchange(
+            se3::PROFILE.as_bytes(),
+            se3::schema(),
+            r.digest(),
+            &[&p, &r],
+        );
+        let err = se3::read_program(&bytes, &[pin()]).unwrap_err();
+        assert_eq!(err.name, problem);
+        let target = if problem == "PortMismatch" { &x } else { &y };
+        assert_eq!(
+            err.offset,
+            bytes
+                .windows(target.len())
+                .rposition(|b| b == target)
+                .unwrap()
+        );
+    }
 }

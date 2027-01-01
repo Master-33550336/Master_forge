@@ -4,6 +4,7 @@ use super::*;
 use boundary::{Projection, list, option, sum, unit};
 use exchange::Key;
 use operation::Row;
+mod spelling;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Input {
@@ -109,7 +110,7 @@ struct Builder {
     records: BTreeMap<Key, Record>,
     boundaries: BTreeMap<Digest, region::Summary>,
     signatures: BTreeMap<Digest, Signature>,
-    ids: Vec<Digest>,
+    ids: BTreeMap<usize, Digest>,
 }
 impl Builder {
     fn insert(&mut self, r: Record) -> Digest {
@@ -178,7 +179,7 @@ impl Builder {
         Ok(new)
     }
 
-    fn region(&mut self, r: &Region, root: bool, first: bool) -> Result<Digest> {
+    fn region(&mut self, index: usize, r: &Region, root: bool, first: bool) -> Result<Digest> {
         let mut p = Projection::default();
         let boundary = Boundary {
             scope: r.scope.clone(),
@@ -203,7 +204,38 @@ impl Builder {
             )?;
             ids.push(self.insert(parameter));
         }
-        boundary.scope.validate(&boundary.entry)?;
+        let states = r
+            .states
+            .iter()
+            .map(|s| tuple(&[&s.parameter.to_le_bytes(), &s.yield_index.to_le_bytes()]))
+            .collect::<Vec<_>>();
+        let starts = r
+            .starts
+            .iter()
+            .map(|s| match s {
+                Start::Given => unit(0),
+                Start::Zeros => unit(1),
+                Start::Literal(b) => sum(2, &[b]),
+            })
+            .collect::<Vec<_>>();
+        let resets = r
+            .resets
+            .iter()
+            .map(|s| match s {
+                Reset::Start => unit(0),
+                Reset::Zeros => unit(1),
+                Reset::Literal(b) => sum(2, &[b]),
+                Reset::Never => unit(3),
+            })
+            .collect::<Vec<_>>();
+        let state_fields = [list(&states), list(&starts), list(&resets)];
+        region::header(
+            &boundary,
+            &parameters,
+            state_fields.each_ref().map(Vec::as_slice),
+            r.yields.len(),
+            r.interface.observations.len(),
+        )?;
         let token = self.insert(Record::parameter(ids.len() as u64, &strict())?);
         let mut chain = Reference((Tag::Parameter, token), 0);
         let mut takes_token = false;
@@ -228,18 +260,6 @@ impl Builder {
             let op = self.register(&n.operation)?;
             let m = op.bytes();
             let name = text(field(m, 2));
-            let mut children = n
-                .children
-                .iter()
-                .map(|i| self.ids.get(*i).copied().ok_or_else(dangling))
-                .collect::<Result<Vec<_>>>()?;
-            if matches!(name, "switch" | "while")
-                || name == "cond" && children.iter().any(|i| self.boundaries[i].strict)
-            {
-                for child in &mut children {
-                    *child = self.force(*child)?
-                }
-            }
             let sig = &self.signatures[op.digest()];
             let attributes = attrs(m, sig, &n.attributes)?;
             let settings = settings::check(
@@ -249,8 +269,28 @@ impl Builder {
                 &n.results,
                 &r.scope,
                 &r.interface.entry,
-                !children.is_empty(),
+                !n.children.is_empty(),
             )?;
+            operation::child_count(sig, n.children.len())?;
+            let mut children = n
+                .children
+                .iter()
+                .map(|i| {
+                    self.ids
+                        .get(i)
+                        .filter(|_| *i < index)
+                        .copied()
+                        .ok_or_else(dangling)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if matches!(name, "switch" | "while")
+                || name == "cond" && children.iter().any(|i| self.boundaries[i].strict)
+            {
+                for child in &mut children {
+                    *child = self.force(*child)?
+                }
+            }
+            let sig = &self.signatures[op.digest()];
             let semantics = field(m, 13);
             let row = Row {
                 m,
@@ -345,30 +385,6 @@ impl Builder {
             observations.push(unit(0));
             yields.push(tuple(&[&p.port(&strict())?, &chain.bytes()]));
         }
-        let states = r
-            .states
-            .iter()
-            .map(|s| tuple(&[&s.parameter.to_le_bytes(), &s.yield_index.to_le_bytes()]))
-            .collect::<Vec<_>>();
-        let starts = r
-            .starts
-            .iter()
-            .map(|s| match s {
-                Start::Given => unit(0),
-                Start::Zeros => unit(1),
-                Start::Literal(b) => sum(2, &[b]),
-            })
-            .collect::<Vec<_>>();
-        let resets = r
-            .resets
-            .iter()
-            .map(|s| match s {
-                Reset::Start => unit(0),
-                Reset::Zeros => unit(1),
-                Reset::Literal(b) => sum(2, &[b]),
-                Reset::Never => unit(3),
-            })
-            .collect::<Vec<_>>();
         let lengths = r
             .scope
             .lengths
@@ -382,9 +398,9 @@ impl Builder {
             &[
                 &p.ports(&parameters)?,
                 &scope,
-                &list(&states),
-                &list(&starts),
-                &list(&resets),
+                &state_fields[0],
+                &state_fields[1],
+                &state_fields[2],
                 &interface,
                 &list(&yields),
             ],
@@ -397,7 +413,7 @@ impl Builder {
             &self.signatures,
             &self.boundaries,
             root,
-            false,
+            None,
         )?;
         if first && !r.scope.lengths.is_empty() {
             let mut order = numbers::Order::default();
@@ -417,11 +433,11 @@ impl Builder {
             }
             let indices = order.canonical(&summary.boundary)?;
             if indices.iter().copied().ne(0..indices.len()) {
-                return self.region(&r.renumber(&indices)?, root, false);
+                return self.region(index, &r.renumber(&indices)?, root, false);
             }
         }
         self.boundaries.insert(id, summary);
-        self.ids.push(id);
+        self.ids.insert(index, id);
         Ok(id)
     }
 }
@@ -503,20 +519,50 @@ impl Program {
     /// Encode in memory only. The storage write switch is a separate policy.
     pub fn encode(&self, pins: &[Pin], rights: &Approvals) -> Result<Vec<u8>> {
         Pin::new(PROFILE, Some(*schema()), Codec::Se3)?.check_lock(pins)?;
+        spelling::check(&self.regions)?;
         for r in &self.regions {
             r.check_submission()?;
         }
         let mut builder = Builder::default();
-        for (i, r) in self.regions.iter().enumerate() {
-            builder.region(r, i + 1 == self.regions.len(), true)?;
+        let last = self.regions.len().checked_sub(1).ok_or_else(count)?;
+        // Walk children in row order, retaining the submitted indices. A
+        // malformed child reference is checked at its row, after settings.
+        let mut pending = vec![];
+        let mut open = false;
+        for start in std::iter::once(last).chain(0..last) {
+            pending.push((start, false));
+            while let Some((i, done)) = pending.pop() {
+                if builder.ids.contains_key(&i) {
+                    continue;
+                }
+                let r = &self.regions[i];
+                if !done {
+                    pending.push((i, true));
+                    pending.extend(
+                        r.rows
+                            .iter()
+                            .rev()
+                            .flat_map(|n| n.children.iter().rev())
+                            .filter(|&&k| k < i)
+                            .map(|&k| (k, false)),
+                    );
+                    continue;
+                }
+                let id = builder.region(i, r, i == last, true)?;
+                // Two submissions may have the same digest after pruning.
+                // Keep this fact even if another summary replaces that one.
+                let summary = &builder.boundaries[&id];
+                open |= summary.key_ops || summary.polymorphic;
+            }
         }
-        let root = *builder.ids.last().ok_or_else(count)?;
+        let root = builder.ids[&last];
         let entries = builder
             .records
             .iter()
             .map(|(k, v)| (*k, v.bytes()))
             .collect();
         rights.check(&entries, &builder.boundaries)?;
+        check_program(&builder.boundaries[&root], open)?;
         let records = builder.records.into_values().collect::<Vec<_>>();
         let bytes = assemble(root, &records)?.encode();
         read_with_approvals(&bytes, pins, rights)?;
@@ -627,6 +673,11 @@ mod setting_tests {
     fn submitted_limits_precede_operation_lookup_and_pruning() {
         let mut region = Region {
             rows: vec![Node::default()],
+            interface: Interface {
+                observations: vec![Observation::Completion],
+                entry: vec![],
+            },
+            yields: vec![(strict(), Input::Parameter(0))],
             ..Default::default()
         };
         let error = |region: &Region| {

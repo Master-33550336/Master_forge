@@ -126,7 +126,7 @@ impl Projection {
             Length::Fresh(r) => sum(1, &[&self.range(r, 1)?]),
         })
     }
-    fn constraint(&mut self, c: &Constraint, depth: u64) -> Result<Vec<u8>> {
+    pub(super) fn constraint(&mut self, c: &Constraint, depth: u64) -> Result<Vec<u8>> {
         Ok(match c {
             Constraint::Equal(a, b)
             | Constraint::Conditioned {
