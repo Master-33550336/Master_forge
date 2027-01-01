@@ -194,6 +194,7 @@ fn example(
 #[test]
 fn inventory_by_use_contract_and_region() {
     let mut cells = 0;
+    let mut designs = BTreeSet::new();
     for name in registry::names() {
         for usage in 0..3 {
             for frame in ["call", "cond", "scan"] {
@@ -295,6 +296,9 @@ fn inventory_by_use_contract_and_region() {
                 };
                 let mut arena = Arena::default();
                 let result = arena.intern(&b, root);
+                if let Ok(id) = &result {
+                    designs.insert((name, frame, arena.read(*id).unwrap().text()));
+                }
                 for attached in [false, true] {
                     cells += 1;
                     let id = result
@@ -305,5 +309,6 @@ fn inventory_by_use_contract_and_region() {
             }
         }
     }
+    assert_eq!(designs.len(), 40 * 3 * 3);
     assert_eq!(cells, 40 * 3 * 2 * 3);
 }

@@ -918,3 +918,187 @@ fn first_parent_is_verified_on_reopen() {
     fs::remove_file(store.files.path(ids[1])).unwrap();
     assert!(read(PROJECT, revisions[2]).is_err());
 }
+
+fn publish_candidate(
+    store: &mut Store,
+    prior: Head,
+    request: u128,
+    license: &str,
+    candidate: &(record::Archive, record::Manifest),
+) -> Result<Head> {
+    store.publish_record(
+        record::Publication {
+            project: PROJECT,
+            expected: prior,
+            request: RequestId::from_raw(request),
+            license,
+            manifest: &candidate.1,
+        },
+        &candidate.0,
+        &record::AddFixture,
+    )
+}
+fn recorded_parent(m: &record::Manifest) -> ObjectId {
+    ObjectType::MANIFEST.id_of(&m.encode().unwrap())
+}
+fn assert_unchanged(store: &mut Store, head: Head, usage: u64) {
+    assert_eq!(store.snapshot().unwrap().head(PROJECT).unwrap(), head);
+    assert_eq!(store.files.measure().unwrap(), usage);
+    assert_eq!(count(&store.db, "receipt"), head.generation as i64);
+}
+#[test]
+fn record_merge_keeps_and_checks_both_edges() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let first = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+    let b = candidate(1, Some(recorded_parent(&a.1)));
+    let second = publish_candidate(&mut s, first, 72, "fixture", &b).unwrap();
+    let mut c = candidate(2, Some(recorded_parent(&b.1)));
+    c.1.parents.push(recorded_parent(&a.1));
+    let third = publish_candidate(&mut s, second, 73, "fixture", &c).unwrap();
+    drop(s);
+    let mut s = open(&root);
+    let ids = [first, second, third].map(|h| h.revision.unwrap());
+    assert_eq!(
+        s.snapshot()
+            .unwrap()
+            .children(PROJECT, ids[0], None, 10)
+            .unwrap(),
+        ids[1..]
+    );
+    assert_eq!(
+        s.snapshot()
+            .unwrap()
+            .children(PROJECT, ids[1], None, 10)
+            .unwrap(),
+        ids[2..]
+    );
+    let load = || {
+        s.load_record(
+            PROJECT,
+            ids[2],
+            &mut record::Uses::default(),
+            &record::AddFixture,
+        )
+    };
+    assert_eq!(load().unwrap().manifest, c.1);
+    s.db.execute(
+        "DELETE FROM edge WHERE parent=? AND child=?",
+        [ids[0].raw() as i64, ids[2].raw() as i64],
+    )
+    .unwrap();
+    assert!(load().is_err());
+}
+
+#[test]
+fn record_damaged_parent_source_blocks_publication() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let head = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+    fs::remove_file(s.files.path(a.1.source.unwrap())).unwrap();
+    let before = s.files.measure().unwrap();
+    let b = candidate(1, Some(recorded_parent(&a.1)));
+    publication::reset_events();
+    assert!(publish_candidate(&mut s, head, 72, "fixture", &b).is_err());
+    publication::assert_sync_count(Path::new("before stage"), 0);
+    assert_unchanged(&mut s, head, before);
+}
+
+#[test]
+fn record_missing_registered_object_is_not_restored() {
+    require_local_store!();
+    for manifest in [false, true] {
+        let root = Fixture::new();
+        let mut s = seeded(&root);
+        let a = candidate(0, None);
+        let head = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+        let path = s.files.path(if manifest {
+            recorded_parent(&a.1)
+        } else {
+            a.1.lock
+        });
+        fs::remove_file(&path).unwrap();
+        let before = s.files.measure().unwrap();
+        assert!(publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).is_err());
+        assert!(!path.exists());
+        assert_unchanged(&mut s, head, before);
+    }
+}
+
+fn restrict_room(s: &mut Store, available: u64) {
+    let read = |q| s.db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap() as u64;
+    let used =
+        (read("PRAGMA page_count") - read("PRAGMA freelist_count")) * read("PRAGMA page_size");
+    let reserve = Config::LEAST_CLOSING_SPACE;
+    s.config.room = Room::new(Bytes::new(used + available + reserve), Bytes::new(reserve)).unwrap();
+}
+
+#[test]
+fn record_license_reserved_before_staging() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let before = s.files.measure().unwrap();
+    let mut growth = Growth::new(&s.db).unwrap();
+    growth.objects(a.0.objects().count() as u64 + 1).unwrap();
+    let available = growth.bytes();
+    restrict_room(&mut s, available);
+    publication::reset_events();
+    let e = publish_candidate(&mut s, Head::EMPTY, 71, &"x".repeat(65536), &a).unwrap_err();
+    assert_eq!(e.code.get(), 6017);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+}
+
+#[test]
+fn record_stale_head_never_stages() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let mut a = candidate(0, None);
+    let head = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+    let before = s.files.measure().unwrap();
+    a.1.source = Some(a.0.put(ObjectType::BLOB, vec![9; 65537]).unwrap());
+    publication::reset_events();
+    assert!(publish_candidate(&mut s, Head::EMPTY, 72, "fixture", &a).is_err());
+    assert_unchanged(&mut s, head, before);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+}
+
+#[test]
+fn record_rollback_removes_only_new_objects() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let head = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+    let b = candidate(1, Some(recorded_parent(&a.1)));
+    let before = s.files.measure().unwrap();
+    s.db.execute_batch("PRAGMA query_only=ON").unwrap();
+    assert!(publish_candidate(&mut s, head, 72, "fixture", &b).is_err());
+    s.db.execute_batch("PRAGMA query_only=OFF").unwrap();
+    assert_unchanged(&mut s, head, before);
+    check_record(&mut s, 1);
+}
+
+#[test]
+fn record_replay_needs_no_new_room() {
+    require_local_store!();
+    let root = Fixture::new();
+    let a = candidate(0, None);
+    let head = publish_candidate(&mut seeded(&root), Head::EMPTY, 71, "fixture", &a).unwrap();
+    let mut s = open(&root);
+    restrict_room(&mut s, 4096);
+    let before = s.files.measure().unwrap();
+    assert_eq!(
+        publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap(),
+        head
+    );
+    assert!(publish_candidate(&mut s, Head::EMPTY, 71, "other", &a).is_err());
+    assert_unchanged(&mut s, head, before);
+}

@@ -172,3 +172,86 @@ fn gradient_without_explicit_shape_preserves_builtin_duty() {
     assert!(g.checks.contains_key("n1/shape"));
     assert!(!g.checks.keys().any(|k| k.ends_with("/ContractMissing")));
 }
+
+#[test]
+fn conditional_preserves_previously_attached_subject() {
+    let mut b = AirBuilder::new();
+    let t = Type::f32([]);
+    let x = b.op(Op::builtin("input", t.clone(), 0), &[]);
+    let add = b.op(Op::builtin("add", t.clone(), 0), &[x, x]);
+    let mut db = Contracts::default();
+    let mut c = Contract::default();
+    c.clauses.insert(Clause::Gradient("out".into()));
+    let key = db.put_contract(c).unwrap();
+    let subject = read(&b, add).subject();
+    db.attach(subject.clone(), key).unwrap();
+    let p = b.op(Op::builtin("param", t.clone(), 0), &[]);
+    let r = b.region(std::slice::from_ref(&t), &[p]);
+    let flag = b.op(Op::builtin("const", Type::boolean(), 1), &[]);
+    let mut op = Op::builtin("cond", t, 0);
+    op.control = Some(Control::Cond);
+    let i = b.apply(op, &[r, r], &[flag, add]);
+    let n = read(&b, i);
+    let arg = n.children().last().unwrap();
+    assert_eq!(arg.subject(), subject);
+    let g = obligations(&n, &db, Preset::Balanced).unwrap();
+    let id = format!("{}.out/gradient", arg.id());
+    assert!(g.checks.contains_key(&id));
+    assert!(g.binding(&id).is_none());
+}
+
+fn typed_scan(reverse: bool, name: &str) -> Node {
+    let mut b = AirBuilder::new();
+    let t = Type::f32([]);
+    let p = b.op(Op::builtin("param", t.clone(), 0), &[]);
+    let y = b.op(Op::builtin(name, t.clone(), 0), &[p]);
+    let body = b.region(&[t.clone(), t.clone()], &[y]);
+    let x = b.op(Op::builtin("input", t.clone(), 0), &[]);
+    let xs = b.op(Op::builtin("input", Type::f32([Dim::Lit(2)]), 1), &[]);
+    let mut op = Op::builtin("scan", t, 0);
+    op.control = Some(Control::Scan {
+        steps: Dim::Lit(2),
+        axis: 0,
+        reverse,
+        carry: 1,
+    });
+    let i = b.apply(op, &[body], &[x, xs]);
+    read(&b, i)
+}
+
+#[test]
+fn unbound_control_never_dispatches_or_inherits_history() {
+    let mut g = generate(&typed_scan(false, "neg")).unwrap();
+    let report = verify(&mut g, |_, _, _| Attempt::EngineError);
+    let id = "n5/termination_step";
+    for n in [typed_scan(true, "neg"), typed_scan(false, "square")] {
+        let next = reverify(&g, &n).unwrap();
+        assert_eq!(next.status(id), Some(&State::Unverified));
+    }
+    assert_eq!(report[id], Schedule::NoRoute);
+    assert!(g.checks.keys().all(|id| g.binding(id).is_none()));
+}
+
+#[test]
+fn unbound_control_rejects_negative_delivery() {
+    let prior = typed_scan(false, "neg");
+    let mut db = Contracts::default();
+    let mut c = Contract::standard(false);
+    c.clauses.insert(Clause::Gradient("out".into()));
+    let key = db.put_contract(c).unwrap();
+    db.attach(prior.children()[0].children()[0].subject(), key)
+        .unwrap();
+    let mut g = obligations(&prior, &db, Preset::Balanced).unwrap();
+    let source = generate(&Node::new("n1", Kind::Token, 1, 1, vec![])).unwrap();
+    for id in ["n5/termination_step", "n1.out/gradient"] {
+        assert!(g.checks.contains_key(id));
+        let receipt = Receipt::test(
+            &source,
+            "n1/shape",
+            State::Disproven,
+            Evidence::Counterexample,
+        );
+        assert!(g.record(id, receipt).is_err());
+        assert!(g.binding(id).is_none());
+    }
+}
