@@ -452,9 +452,8 @@ structure!(ReasonCount, None, 3,
     count: u64,
 );
 
-structure!(Quarantine, None, 2,
+structure!(Quarantine, None, 1,
     shard: [u8; 32],
-    content_hash: [u8; 32],
 );
 
 structure!(Fraction, None, 2,

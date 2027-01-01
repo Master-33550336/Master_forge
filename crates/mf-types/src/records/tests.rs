@@ -52,10 +52,7 @@ fn local_data_bounds_are_symmetric() {
                 count: 1,
             },
         ]),
-        quarantine: Some(Quarantine {
-            shard: [1; 32],
-            content_hash: [2; 32],
-        }),
+        quarantine: Some(Quarantine { shard: [1; 32] }),
         completeness: Completeness::Complete,
         tolerance: Fraction {
             numerator: 0,
@@ -63,6 +60,13 @@ fn local_data_bounds_are_symmetric() {
         },
         report: [3; 32],
     };
+    let mut extra = encode(v.quarantine.as_ref().unwrap(), 128, 32).unwrap();
+    assert_eq!(extra.len(), 8 + 8 + 32);
+    extra[0] = 2;
+    extra.extend_from_slice(&32u64.to_le_bytes());
+    extra.extend_from_slice(&[2; 32]);
+    assert_eq!(Quarantine::read(&extra, 32), Err(Reason::Count));
+
     let mut bytes = encode(&v, 4096, 32).unwrap();
     assert_eq!(Validation::read(&bytes, 32).unwrap(), v);
     bytes[16] = 4;
