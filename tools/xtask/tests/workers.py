@@ -40,6 +40,29 @@ class WorkerChecks(unittest.TestCase):
             test.write_text(source + "self.assertEqual(1, 1)\n")
             self.check("workers", "Ran 1 test", True)
 
+    def test_nested_tests_with_a_passing_sibling(self):
+        for area in ("import", "data"):
+            with self.subTest(area=area):
+                worker = self.root / "workers" / area
+                nested = worker / "tests"
+                nested.mkdir(parents=True)
+                source = "import unittest\nclass Cases(unittest.TestCase):\n    def test_one(self): "
+                (worker / "test_root.py").write_text(source + "pass\n")
+                test = nested / "test_nested.py"
+                test.write_text(source + "self.fail('nested failure')\n")
+                self.check("workers", "nested failure", False)
+                test.write_text(source + "pass\n")
+                self.check("workers", "Ran 2 tests", True)
+
+    def test_undiscoverable_file_with_a_passing_sibling(self):
+        worker = self.root / "workers/import"
+        worker.mkdir(parents=True)
+        (worker / "test_ok.py").write_text(
+            "import unittest\nclass Cases(unittest.TestCase):\n    def test_one(self): pass\n"
+        )
+        (worker / "test-invalid.py").write_text("raise AssertionError('must not be skipped')\n")
+        self.check("workers", "Test file not discovered", False)
+
     def test_proof_audit(self):
         formal = self.root / "formal"
         formal.mkdir()
@@ -54,6 +77,7 @@ class WorkerChecks(unittest.TestCase):
         for text, reason in [
             ("theorem hole : True := by sorry", "sorryAx"),
             ("theorem hole : True := by admit", "sorryAx"),
+            ("theorem valid : True := by trivial\nexample : True := by sorry", "uses `sorry`"),
             ("axiom neverUsed : False", "New axiom"),
             ("private axiom inPrivate : True", "New axiom"),
         ]:

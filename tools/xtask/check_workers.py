@@ -23,7 +23,25 @@ def workers():
 
 
 def suite():
-    tests = unittest.defaultTestLoader.discover(".")
+    # Discovery only descends into packages. Start again at each directory
+    # separated from its parent by a missing __init__.py.
+    files = {path for path in Path.cwd().rglob("test*.py") if path.is_file()}
+    roots = {Path.cwd()}
+    for path in files:
+        root = path.parent
+        while root != Path.cwd() and (root / "__init__.py").is_file():
+            root = root.parent
+        roots.add(root)
+
+    class Loader(unittest.TestLoader):
+        def loadTestsFromModule(self, module, *args, **kwargs):
+            if filename := getattr(module, "__file__", None):
+                files.discard(Path(filename).absolute())
+            return super().loadTestsFromModule(module, *args, **kwargs)
+
+    tests = unittest.TestSuite(Loader().discover(str(root)) for root in sorted(roots))
+    if files:
+        sys.exit(f"Test file not discovered: {min(files)}. Check its name and package.")
     if not tests.countTestCases():
         sys.exit("Test files found but no tests discovered. Check the test packages.")
     result = unittest.TextTestRunner().run(tests)
@@ -71,7 +89,15 @@ def lean():
         sys.exit("Wrong Lean build. Check the pinned commit.")
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
     lake = [bin_dir / "lake"]
-    subprocess.run([*lake, "build"], cwd=root, env=env, check=True)
+    # Anonymous examples do not survive in the exported environment.
+    # Reject their proof-hole warnings before auditing exported declarations.
+    build = subprocess.run([*lake, "--no-ansi", "build"], cwd=root, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(build.stdout, end="", flush=True)
+    build.check_returncode()
+    if any(line.startswith("warning: ") and ": declaration uses `sorry`" in line
+           for line in build.stdout.splitlines()):
+        sys.exit("Proof hole (sorryAx). Replace sorry or admit with a proof.")
     lib = root / ".lake/build/lib/lean"
     modules = []
     for source in sorted(root.rglob("*.lean")):
