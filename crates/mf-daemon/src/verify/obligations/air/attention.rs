@@ -1,5 +1,8 @@
 // The 40-row attention block used by the reader and storage measurements.
 use mf_air::{AirBuilder, Dim, Op, Type, registry};
+
+type Emit<'a> = dyn FnMut(&str, &[&Dim], u32, &[usize]) -> usize + 'a;
+
 pub fn stack(blocks: usize, len: Dim) -> (AirBuilder, usize) {
     let mut b = AirBuilder::new();
     let mut weight = 0;
@@ -23,7 +26,7 @@ pub fn stack(blocks: usize, len: Dim) -> (AirBuilder, usize) {
                 args,
             )
         };
-        let norm = |row: &mut dyn FnMut(&str, &[&Dim], u32, &[usize]) -> usize, x| {
+        let norm = |row: &mut Emit<'_>, x| {
             let s = row("square", &[&len, &w], 0, &[x]);
             let z = row("const", &[&len], 0, &[]);
             let m = row("reduce_sum", &[&len], 2, &[s, z]);
@@ -31,7 +34,7 @@ pub fn stack(blocks: usize, len: Dim) -> (AirBuilder, usize) {
             let r = row("broadcast", &[&len, &w], 2, &[r]);
             row("div", &[&len, &w], 0, &[x, r])
         };
-        let linear = |row: &mut dyn FnMut(&str, &[&Dim], u32, &[usize]) -> usize, x, i, o| {
+        let linear = |row: &mut Emit<'_>, x, i, o| {
             let a = row("weight", &[i, o], 0, &[]);
             let z = row("const", &[&len, o], 0, &[]);
             row("matmul", &[&len, o], 0, &[x, a, z])
