@@ -1,0 +1,27 @@
+version = 1
+
+[record]
+ReadDeclaration = """
+producer:Producer executable_closure:digest configuration:digest visibility:digest
+allowed:%ReadSelector coverage:ReadCoverage"""
+ReadHandle = """
+declaration:digest authorized_view:digest catalog_generation:u64
+actual:*ObservedRead"""
+
+[sum]
+Producer = "Importer Solver Compiler"
+ReadCoverage = "Reviewed:digest SufficientSnapshot:digest Unknown"
+ReadSelector = "Lookup:Lookup Query:Query"
+LookupResult = "Absent Found:digest"
+ObservedRead = "Lookup:LookupRead Query:QueryRead"
+
+[tuple]
+Lookup = "kind:text key:bytes"
+Query = "kind:text predicate:digest exclusions:digest ordering:digest ties:digest"
+LookupRead = "selector:Lookup result:LookupResult default:?digest visibility:digest"
+QueryRead = "selector:Query ordered_results:*digest default:?digest visibility:digest"
+
+# Freeze the declaration before any read. A missing key is Absent, a query
+# returning no rows has a present QueryRead with count zero. Neither is a
+# skipped read. Keep repeats, all results and their order, even with a default.
+# Unknown coverage requires recomputation. Never infer coverage from the log.

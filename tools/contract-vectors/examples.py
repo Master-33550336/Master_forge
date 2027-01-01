@@ -1,0 +1,120 @@
+"""Build typed examples bottom up, cycling short columns in a product."""
+from copy import deepcopy
+from hashlib import sha256
+from itertools import cycle
+import struct
+
+from schema import FAMILY, FIELDS, KINDS, LITERALS, cases, digest, frame
+
+
+def encode(t, value, path='', replace=None):
+    if replace and replace[0] == path:
+        return replace[1]
+
+    def part(kind, v, name):
+        return encode(kind, v, path + '.' + str(name), replace)
+
+    if t[0] in '*+%':
+        items = [part(t[1:], v, i) for i, v in enumerate(value)]
+        # A mutation inside an element may change its place in the set.
+        return frame(sorted(items) if replace and t.startswith('%') else items)
+    kind = KINDS.get(t)
+    if t.startswith('?') or kind == 'sum':
+        if t.startswith('?'):
+            tag = int(value is not None)
+            args = [value] if tag else []
+        else:
+            name, *args = value
+            tag = [k for k, _ in FIELDS[t]].index(name)
+        label, target = cases(t)[tag]
+        return struct.pack('<I', tag) + frame(part(target, v, label) for v in args)
+    if kind in ('tuple', 'record'):
+        header = [(t + '@1').encode()] if kind == 'record' else []
+        return frame(header + [part(k, value[n], n) for n, k in FIELDS[t]])
+    if t in ('digest', 'handle', 'uuid', 'bytes'):
+        return bytes.fromhex(value.removeprefix('0x'))
+    if t == 'text' or t in LITERALS:
+        return value.encode()
+    return struct.pack({'u64': '<Q', 'u32': '<I', 'i64': '<q', 'f64': '<d',
+                        'bool': '<?', 'false': '<?'}[t], value)
+
+
+def identity(t, value, hashes):
+    return digest('w1 ' + t.lower() + '/1', hashes[FAMILY[t]], encode(t, value)).hex()
+
+
+def scalar(t, path):
+    # Deterministic, distinct opaque bytes make field swaps visible.
+    seed = sha256(path.encode()).digest()
+    if t in ('digest', 'handle', 'uuid'):
+        return ['0x' + seed[:32 if t == 'digest' else 16].hex()]
+    if t in LITERALS:
+        return [LITERALS[t]]
+    return {
+        'u64': [int.from_bytes(seed[:8], 'little')], 'u32': [0x01234567],
+        'i64': [-0x0102030405060708, 1], 'bool': [True, False], 'false': [False],
+        'text': [path.rsplit('.', 1)[-1] + '-e\u0301'], 'bytes': ['0x00ff80', '0x'],
+        'f64': [1.25, -0.0],
+    }[t]
+
+
+def samples(t, hashes, path):
+    if t == 'Arithmetic':
+        path = t
+    if t == 'Codec':
+        return [{'name': r + '@1', 'schema': '0x' + hashes[FAMILY[r]].hex()}
+                for r in ('WorkerEffect', 'WorkerContinuation')]
+    if t == 'InputSlice':
+        return [dict(manifest=scalar('digest', path)[0], record=1, start=2, end=5)]
+    if t == '*RowRange':
+        return [[dict(start=0, end=3), dict(start=3, end=7)], []]
+    if t == '%ReasonCount':
+        return [[dict(disposition=[d], reason='sample', count=n)
+                 for n, d in enumerate(('Rejected', 'Quarantined'), 1)], []]
+    if t[0] == '?':
+        return samples(t[1:], hashes, path) + [None]
+    if t[0] in '*+%':
+        item = t[1:]
+        values = samples(item, hashes, path + '.0')
+        if t[0] == '%':
+            if item == 'text':
+                values = ['aa', 'z']  # Order differs from sorting length-prefixed entries.
+            elif item == 'u64':
+                values = [1, 256]
+            elif len(values) == 1:
+                values += samples(item, hashes, path + '.1')
+            return [sorted(values, key=lambda v: encode(item, v)), []]
+        # Include a multi-element list in a deliberate order.
+        other = samples(item, hashes, path + '.1')[0]
+        rows = [[v] for v in values]
+        rows[0].append(other)
+        return rows + ([[]] if t[0] == '*' else [])
+    if KINDS.get(t) == 'sum':
+        rows = []
+        for name, kind in FIELDS[t]:
+            if kind:
+                rows.extend([name, v] for v in samples(kind, hashes, path + '.' + name))
+            else:
+                rows.append([name])
+        return rows
+    if t not in FIELDS:
+        return scalar(t, path)
+    columns = {name: samples(kind, hashes, path + '.' + name) for name, kind in FIELDS[t]}
+    length = max(map(len, columns.values()))
+    streams = {name: cycle(values) for name, values in columns.items()}
+    rows = []
+    for _ in range(length):
+        obj = {name: next(stream) for name, stream in streams.items()}
+        if t == 'Validation':
+            dirty = bool(obj['reasons'])
+            obj.update(framed=10 if dirty else 7, accepted=7, rejected=int(dirty),
+                       quarantined=2 if dirty else 0, tolerance=dict(numerator=1, denominator=3))
+        if t == 'Program':
+            obj['schedule_id'] = '0x' + identity('Arithmetic', obj['arithmetic'], hashes)
+        rows.append(obj)
+    if t == 'Program':
+        for key in ('placement', 'maps'):
+            copy = deepcopy(rows[0])
+            copy[key]['target' if key == 'placement' else 'entry'] = '0x' + 'ab' * 32
+            rows.append(copy)
+    return rows

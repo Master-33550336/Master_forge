@@ -10,8 +10,10 @@ mod handles;
 mod migration;
 pub mod record;
 mod segment;
+pub(crate) use catalog::project_key;
 pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
+pub(crate) use commit::{check_license, next_event, register_artifact};
 use files::Files;
 pub(crate) use files::{is_upload, upload_uuid};
 pub(crate) use growth::{CLOSING_ROW, Growth};
@@ -190,6 +192,34 @@ impl Store {
 }
 
 impl Store {
+    /// Reopen an already registered, pinned blob. The commit preparation verifies its file.
+    pub(crate) fn staged_blob(
+        &self,
+        key: i64,
+        id: ObjectId,
+        license: &str,
+    ) -> Result<VerifiedObject> {
+        let domain = self.files.domain;
+        let bytes = self
+            .db
+            .query_row(
+                "SELECT o.bytes FROM artifact a JOIN object o USING(domain,digest)
+             WHERE a.project=? AND a.domain=? AND a.id=? AND a.digest=a.id
+             AND a.license_id=? AND o.kind='blob'
+             AND EXISTS(SELECT 1 FROM pin p WHERE p.domain=o.domain AND p.digest=o.digest)",
+                rusqlite::params![key, self.domain(), id.as_bytes(), license],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(catalog::sql)? as u64;
+        Ok(VerifiedObject {
+            domain,
+            spec: ObjectSpec {
+                kind: ObjectType::BLOB,
+                length: Bytes::new(bytes),
+                expected: id,
+            },
+        })
+    }
     pub(crate) fn excerpt(&self, id: ObjectId, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
         use std::io::Read;
         let length = self

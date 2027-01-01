@@ -5,6 +5,7 @@
 pub mod compiler;
 // Source generation.
 pub mod emission;
+pub mod handlers;
 #[path = "research/mod.rs"]
 pub mod mf_research;
 #[path = "verify/mod.rs"]

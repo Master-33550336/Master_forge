@@ -1,0 +1,96 @@
+"""Regenerate in memory and check the corpus. Pass --write to save it."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+# Isolated Python omits even the script's own directory.
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from audit import audit, check_refusals, fields, require
+from delivery import admission
+from examples import encode, identity, samples
+from negatives import refusals
+from policy import policies
+from schema import BASE, KINDS, digest, fingerprints
+
+
+def generate(hashes):
+    positive, negative = [], []
+    for t, kind in KINDS.items():
+        if kind != 'record':
+            continue
+        rows = []
+        for i, obj in enumerate(samples(t, hashes, t)):
+            row = dict(id=f'{t}.{i}', record=t, value=obj, hex=encode(t, obj).hex())
+            if t == 'Arithmetic':
+                row['schedule_id'] = identity(t, obj, hashes)
+            if t == 'Program':
+                row['program_id'] = identity(t, obj, hashes)
+            rows.append(row)
+        positive.extend(rows)
+        negative.extend(refusals(t, rows))
+    return positive, negative
+
+
+def check_identities(rows, hashes):
+    schedules = {r['hex']: r['schedule_id'] for r in rows if r['record'] == 'Arithmetic'}
+    programs = set()
+    for row in rows:
+        if row['record'] != 'Program':
+            continue
+        raw = bytes.fromhex(row['hex'])
+        _, schedule, arithmetic, _, _ = fields(raw)
+        require(schedule.hex() == schedules.get(arithmetic.hex()), row['id'])
+        require(schedule == digest('w1 arithmetic/1', hashes['arithmetic.toml'], arithmetic), row['id'])
+        program = digest('w1 program/1', hashes['program.toml'], raw).hex()
+        require(program == row['program_id'] and program not in programs, row['id'])
+        programs.add(program)
+    require(len(programs) == len(schedules) + 2, 'check placement and map variants')
+
+
+def check_digests(directory, hashes):
+    expected = ''.join(f'{h.hex()}  {name}\n' for name, h in hashes.items())
+    path = directory / 'digests.txt'
+    if expected.encode() != path.read_bytes():
+        raise SystemExit(f'Check {path}. Recomputed values follow.\n' + expected)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--write', action='store_true')
+    args = parser.parse_args()
+    hashes = fingerprints()
+    check_digests(BASE, hashes)
+    policy = BASE / 'policy'
+    definition = (policy / 'definition.toml').read_bytes()
+    schema = digest('w1 contracts/1 schema', (BASE / 'README.md').read_bytes(), definition)
+    check_digests(policy, {'definition.toml': schema})
+    ids = policies(schema)
+    positive, negative = generate(hashes)
+    require(len({r['id'] for r in positive + negative}) == len(positive + negative), 'duplicate id')
+    require(len({(r['record'], r['hex']) for r in positive + negative}) ==
+            len(positive + negative), 'duplicate example')
+    check_identities(positive, hashes)
+    audit(positive, negative, encode)
+    check_refusals(negative)
+    delivery = list(admission(hashes))
+    require(len(delivery) == len({r['case'] for r in delivery}) == 18, 'delivery cases')
+    directory = BASE / 'vectors'
+    for name, rows in [('positive', positive), ('negative', negative),
+                       ('delivery-admission', delivery), ('policy-id', ids)]:
+        path = directory / (name + '.jsonl')
+        data = ''.join(json.dumps(r, separators=(',', ':'), allow_nan=False) + '\n' for r in rows)
+        if args.write:
+            directory.mkdir(exist_ok=True)
+            path.write_bytes(data.encode())
+        if not path.exists() or path.read_bytes() != data.encode():
+            raise SystemExit(f'Check {path.name} against regenerated vectors.')
+    print(f'{len(hashes)} family digests + 1 policy digest, {len({r["record"] for r in positive})} records, '
+          f'{len(positive)} positive, {len(negative)} negative, '
+          f'{len(delivery)} delivery cases, {len(ids)} policy IDs')
+
+
+if __name__ == '__main__':
+    main()
