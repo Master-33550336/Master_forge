@@ -94,9 +94,14 @@ impl Choices {
         rule: &[u8],
     ) -> Result<()> {
         let invalid = || error("DefinitionInvalid", "binders");
+        let elements = |p: &Port| {
+            ports::precisions(&p.ty)
+                .map(|p| p.element)
+                .collect::<Vec<_>>()
+        };
         let operand = |i: usize| match sig.operands.get(i) {
-            Some(OperandRule::One(p)) => ports::precisions(&p.ty).next().map(|p| p.element),
-            _ => None,
+            Some(OperandRule::One(p)) => elements(p),
+            _ => vec![],
         };
         let inputs: Vec<_> = if tag(rule) == 3 {
             let emit = items(field(arg(rule, 0), 1)).last().ok_or_else(invalid)?;
@@ -106,24 +111,33 @@ impl Choices {
                     if tag(a) == 0 {
                         let i = unsigned(k) as usize;
                         if i >= sig.operands.len() {
-                            Some(Concrete(DType::U32))
+                            vec![Concrete(DType::U32)]
                         } else {
                             operand(i)
                         }
                     } else {
-                        Some(Concrete(decode::dtype(k)))
+                        vec![Concrete(decode::dtype(k))]
                     }
                 })
                 .collect()
         } else {
             (0..sig.operands.len()).map(operand).collect()
         };
-        let outputs = sig.results.iter().map(|r| match r {
-            ResultRule::One(p) | ResultRule::Repeat(p, _) => {
-                ports::precisions(&p.ty).next().map(|p| p.element)
-            }
-            ResultRule::Group(_) => None,
-        });
+        let outputs = sig
+            .results
+            .iter()
+            .map(|r| match r {
+                ResultRule::One(p) | ResultRule::Repeat(p, _) => elements(p),
+                ResultRule::Group(_) => vec![],
+            })
+            .collect::<Vec<_>>();
+        // A counted emit has one body yield. Otherwise a repeat can
+        // cover many yields, all bound to the same signature port.
+        let repeats = if matches!(sig.results.as_slice(), [ResultRule::Repeat(..)]) {
+            b.yields.len()
+        } else {
+            1
+        };
         let mut mapped = BTreeMap::new();
         let singleton = |e| match e {
             Variable(i) => match sig.elements[i as usize].domain.as_slice() {
@@ -132,34 +146,36 @@ impl Choices {
             },
             _ => e,
         };
-        for (ty, formal) in b
-            .parameters
-            .iter()
-            .zip(inputs)
-            .chain(b.yields.iter().zip(outputs))
-        {
-            let Some(p) = ports::precisions(ty).next() else {
-                continue;
-            };
-            let e = singleton(formal.ok_or_else(invalid)?);
-            match p.element {
-                Concrete(t) if e != Concrete(t) => return Err(invalid()),
-                Variable(k) => {
-                    let class = self.root(k);
-                    if *mapped.entry(class).or_insert(e) != e {
-                        return Err(invalid());
-                    }
-                    if let Some(allowed) = self.domains.get(&class) {
-                        let domain = match &e {
-                            Concrete(t) => std::slice::from_ref(t),
-                            Variable(i) => sig.elements[*i as usize].domain.as_slice(),
-                        };
-                        if domain.iter().any(|d| !allowed.contains(d)) {
+        for (ty, formal) in b.parameters.iter().zip(&inputs).chain(
+            b.yields
+                .iter()
+                .zip(outputs.iter().flat_map(|p| std::iter::repeat_n(p, repeats))),
+        ) {
+            let mut slots = formal.iter();
+            for p in ports::precisions(ty) {
+                let e = singleton(*slots.next().ok_or_else(invalid)?);
+                match p.element {
+                    Concrete(t) if e != Concrete(t) => return Err(invalid()),
+                    Variable(k) => {
+                        let class = self.root(k);
+                        if *mapped.entry(class).or_insert(e) != e {
                             return Err(invalid());
                         }
+                        if let Some(allowed) = self.domains.get(&class) {
+                            let domain = match &e {
+                                Concrete(t) => std::slice::from_ref(t),
+                                Variable(i) => sig.elements[*i as usize].domain.as_slice(),
+                            };
+                            if domain.iter().any(|d| !allowed.contains(d)) {
+                                return Err(invalid());
+                            }
+                        }
                     }
+                    _ => (),
                 }
-                _ => (),
+            }
+            if slots.next().is_some() {
+                return Err(invalid());
             }
         }
         Ok(())

@@ -161,3 +161,107 @@ fn submitted_child_inherits_the_unpromised_matmul_cases() {
         assert_eq!(summary.stops.any(), expected);
     }
 }
+#[test]
+fn submitted_nested_binding() {
+    use Input::{Parameter, Result};
+    let x = port(Variable(0));
+    let y = port(Variable(1));
+    let state = Port {
+        ty: Type::State(Box::new(Type::Tuple(vec![x.ty.clone(), y.ty.clone()]))),
+        ..x.clone()
+    };
+    let mut body = region(vec![state.clone()], Result(2, 0));
+    body.rows = vec![
+        Node {
+            operation: "core.ctrl/state_read@1".into(),
+            inputs: vec![Parameter(0)],
+            results: vec![x.clone(), y.clone()],
+            ..Default::default()
+        },
+        Node {
+            operation: "core.scalar/sqrt@1".into(),
+            inputs: vec![Result(0, 1)],
+            results: vec![y.clone()],
+            ..Default::default()
+        },
+        Node {
+            operation: "core.ctrl/state_out@1".into(),
+            inputs: vec![Parameter(0), Result(0, 0), Result(1, 0)],
+            results: vec![state.clone()],
+            ..Default::default()
+        },
+    ];
+    let mut builder = Builder::default();
+    let id = builder.region(0, &body, false, true).unwrap();
+    let records = builder.records.into_values().collect::<Vec<_>>();
+    let checked = regions(&assemble(id, &records).unwrap(), false).unwrap();
+    let s = &checked[&id];
+    let mut sig = Signature {
+        elements: vec![
+            ElementVariable {
+                domain: vec![DType::F32],
+                unit_class: None
+            };
+            2
+        ],
+        operands: vec![OperandRule::One(state.clone())],
+        results: vec![ResultRule::One(state)],
+        settings: vec![],
+        lengths: vec![],
+        constraints: vec![],
+        children: ChildRule::Exactly(0),
+    };
+    let run = |sig: &Signature| {
+        s.choices
+            .definition(sig, &s.boundary, &unit(1))
+            .and_then(|()| claims::body_results(sig, s.boundary.yields.len(), None))
+    };
+    assert_eq!(run(&sig), Ok(()));
+    sig.elements[1].domain.push(DType::I64);
+    assert_eq!(run(&sig), Err(error("DefinitionInvalid", "binders")));
+}
+#[test]
+fn submitted_repeat_binding() {
+    use Input::{Parameter, Result};
+    let x = port(Variable(0));
+    let y = port(Variable(1));
+    let mut body = region(vec![x.clone(), y.clone()], Parameter(0));
+    body.rows = vec![Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![Parameter(1)],
+        results: vec![y.clone()],
+        ..Default::default()
+    }];
+    body.yields.push((y.clone(), Result(0, 0)));
+    body.interface.observations.push(Observation::Completion);
+    let mut builder = Builder::default();
+    let id = builder.region(0, &body, false, true).unwrap();
+    let records = builder.records.into_values().collect::<Vec<_>>();
+    let checked = regions(&assemble(id, &records).unwrap(), false).unwrap();
+    let s = &checked[&id];
+    let mut sig = Signature {
+        elements: vec![
+            ElementVariable {
+                domain: vec![DType::F32],
+                unit_class: None,
+            },
+            ElementVariable {
+                domain: vec![DType::F32, DType::F16],
+                unit_class: None,
+            },
+        ],
+        operands: vec![OperandRule::One(x.clone()), OperandRule::One(y)],
+        results: vec![ResultRule::Repeat(x, Expr::Int(2))],
+        settings: vec![],
+        lengths: vec![],
+        constraints: vec![],
+        children: ChildRule::Exactly(0),
+    };
+    claims::body_results(&sig, s.boundary.yields.len(), None).unwrap();
+    assert_eq!(
+        s.choices.definition(&sig, &s.boundary, &unit(1)),
+        Err(error("DefinitionInvalid", "binders"))
+    );
+    sig.elements[1].domain.pop();
+    s.choices.definition(&sig, &s.boundary, &unit(1)).unwrap();
+}
