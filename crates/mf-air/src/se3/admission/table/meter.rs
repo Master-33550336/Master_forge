@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Meter {
+    pub(super) cursor: Cursor,
     pub(super) arity_only: bool,
     pub(super) operations: u64,
     pub(super) visits: u64,
@@ -11,9 +12,9 @@ pub(super) struct Meter {
     pub(super) peak: u64,
 }
 
-fn add(value: &mut u64, n: u64, cap: u64) -> Result<()> {
-    if n > cap - *value {
-        return Err(limit());
+fn add(cursor: &Cursor, value: &mut u64, n: u64, name: &'static str) -> Result<()> {
+    if n > wire::limit_named(name) - *value {
+        return Err(cursor.failure(name, limit()));
     }
     *value += n;
     Ok(())
@@ -21,18 +22,14 @@ fn add(value: &mut u64, n: u64, cap: u64) -> Result<()> {
 
 impl Meter {
     pub(super) fn extra(&mut self, n: u64) -> Result<()> {
-        add(
-            &mut self.operations,
-            n,
-            wire::limit_named("rule_operations"),
-        )
+        add(&self.cursor, &mut self.operations, n, "rule_operations")
     }
     pub(super) fn visit(&mut self) -> Result<()> {
-        add(&mut self.visits, 1, wire::limit_named("rule_visits"))?;
+        add(&self.cursor, &mut self.visits, 1, "rule_visits")?;
         self.extra(1)
     }
     pub(super) fn hold(&mut self, bytes: u64) -> Result<()> {
-        add(&mut self.live, bytes, wire::limit_named("rule_live_bytes"))?;
+        add(&self.cursor, &mut self.live, bytes, "rule_live_bytes")?;
         self.peak = self.peak.max(self.live);
         Ok(())
     }
@@ -42,14 +39,18 @@ impl Meter {
         settings: &[Option<Setting>],
     ) -> Result<Self> {
         let mut m = Self::default();
-        for port in inputs.iter().chain(outputs) {
+        for (i, port) in inputs.iter().chain(outputs).enumerate() {
+            m.cursor.start(RuleSite::Check("initial port"));
+            m.cursor.enter(RuleSite::Member(i));
             let rank = match port {
                 Type::Tensor(_, axes) => axes.len(),
                 _ => 0,
             };
             m.hold(list_bytes(rank)?)?;
         }
-        for slot in settings {
+        for (i, slot) in settings.iter().enumerate() {
+            m.cursor.start(RuleSite::Check("initial setting"));
+            m.cursor.enter(RuleSite::Member(i));
             let items = match slot {
                 Some(Setting::Axes(xs)) => xs.len(),
                 Some(Setting::Numbers(_, xs)) => xs.len(),
@@ -57,6 +58,7 @@ impl Meter {
             };
             m.hold(list_bytes(items)?)?;
         }
+        m.cursor.0.clear();
         Ok(m)
     }
 }

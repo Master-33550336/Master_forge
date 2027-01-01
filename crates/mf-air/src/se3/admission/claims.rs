@@ -344,11 +344,20 @@ mod tests {
             constraints: vec![],
             children: ChildRule::Exactly(0),
         };
-        assert_eq!(body_results(&sig, 1, None), Err(count()));
+        assert_eq!(
+            body_results(&sig, 1, None),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
         assert_eq!(body_results(&sig, 2, None), Ok(()));
         assert_eq!(body_results(&sig, 1, Some(&Expr::Int(2))), Ok(()));
-        assert_eq!(body_results(&sig, 1, Some(&Expr::Int(3))), Err(count()));
-        assert_eq!(body_results(&sig, 2, Some(&Expr::Int(2))), Err(count()));
+        assert_eq!(
+            body_results(&sig, 1, Some(&Expr::Int(3))),
+            Err(count().site(RuleSite::Check("signature and emit")))
+        );
+        assert_eq!(
+            body_results(&sig, 2, Some(&Expr::Int(2))),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
         let two = Expr::Add(Box::new(Expr::Int(1)), Box::new(Expr::Int(1)));
         assert_eq!(body_results(&sig, 1, Some(&two)), Ok(()));
         let mut explicit = sig.clone();
@@ -357,13 +366,19 @@ mod tests {
         };
         explicit.results = vec![ResultRule::One(p.clone()); 2];
         assert_eq!(body_results(&explicit, 1, Some(&two)), Ok(()));
-        assert_eq!(body_results(&explicit, 2, Some(&two)), Err(count()));
+        assert_eq!(
+            body_results(&explicit, 2, Some(&two)),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
         let mut unknown = sig.clone();
         unknown
             .settings
             .push(SettingType::Number(DType::I64, Some(1), Some(3)));
         unknown.results = vec![ResultRule::Repeat(p.clone(), Expr::Setting(0))];
-        assert_eq!(body_results(&unknown, 0, None), Err(count()));
+        assert_eq!(
+            body_results(&unknown, 0, None),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
     }
     #[test]
     fn repeated_length_changes_the_whole_call_claim() {

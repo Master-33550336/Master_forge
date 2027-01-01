@@ -207,20 +207,21 @@ pub(super) fn child_count(sig: &Signature, n: usize) -> Result<()> {
     match sig.children {
         ChildRule::Exactly(k) if k == n as u64 => Ok(()),
         ChildRule::AtLeast(k) if k <= n as u64 => Ok(()),
-        _ => Err(count()),
+        _ => Err(Cursor::default().failure("children", count())),
     }
 }
 impl Row<'_> {
     fn arity(&self, e: &Expr, expected: usize, site: RuleSite) -> Result<()> {
-        table::arity(e, self.settings)
-            .and_then(|n| if n == expected { Ok(()) } else { Err(count()) })
-            .map_err(|err| {
-                if err.name == "DefinitionInvalid" {
-                    count().site(site)
-                } else {
-                    err.site(site)
+        match table::arity_at(e, self.settings, Some((site, expected))) {
+            Ok(_) => Ok(()),
+            Err(mut e) => {
+                if e.name == "DefinitionInvalid" {
+                    e.name = "PortMismatch";
+                    e.reason = "count";
                 }
-            })
+                Err(e)
+            }
+        }
     }
     pub fn counts(&self, args: usize, results: usize) -> Result<()> {
         let sig = self.sig;
@@ -231,7 +232,7 @@ impl Row<'_> {
                 .is_some_and(|x| x as u64 >= *k),
             _ => args == sig.operands.len(),
         } {
-            return Err(count());
+            return Err(Cursor::default().failure("operands", count()));
         }
         if !match sig.results.last() {
             Some(ResultRule::Group(k)) => results
@@ -243,7 +244,7 @@ impl Row<'_> {
             }
             _ => results == sig.results.len(),
         } {
-            return Err(count());
+            return Err(Cursor::default().failure("results", count()));
         }
         let rule = field(self.m, 6);
         if tag(rule) == 3

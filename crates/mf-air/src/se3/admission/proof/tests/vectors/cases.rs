@@ -209,8 +209,17 @@ fn run_part(c: &Case, all: &Cases, m: &mut Meter) -> Step<()> {
                 [RuleSite::Range, ..] => "range".to_owned(),
                 [RuleSite::Repeat] => "repeat".to_owned(),
                 [RuleSite::EmitCount] => "emit".to_owned(),
-                [RuleSite::View(0), RuleSite::Round(i)] => format!("round {i}"),
-                [RuleSite::View(0)] => "view".to_owned(),
+                [
+                    RuleSite::Check("view bound"),
+                    RuleSite::View(0),
+                    RuleSite::Round(i),
+                    RuleSite::Instruction(_),
+                ] => format!("round {i}"),
+                [
+                    RuleSite::Check("view bound"),
+                    RuleSite::View(0),
+                    RuleSite::Instruction(_),
+                ] => "view".to_owned(),
                 _ => panic!("unexpected failure site {err:?}"),
             };
             assert_eq!(actual, c["place"]);
@@ -248,7 +257,7 @@ pub(super) fn run(c: &Case, all: &Cases) -> String {
                 else {
                     unreachable!()
                 };
-                r.emit(&args, None, None)
+                r.emit(&args, None)
             }));
         }
         "reduce-loop" => {

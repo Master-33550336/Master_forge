@@ -35,32 +35,65 @@ impl Instruction {
         }
     }
 }
-fn location(f: impl Fn(&[u8]) -> &[u8]) -> impl Fn(&[u8]) -> &[u8] {
-    f
-}
-fn instructions(m: &[u8]) -> &[u8] {
-    field(arg(field(m, 6), 0), 1)
+// Resolve only the byte offset here. All occurrence information was
+// captured by the check, including on synthetic plans with no M bytes.
+fn offset(stop: Stop, meaning: Option<&[u8]>) -> Stop {
+    let Some(m) = meaning else { return stop };
+    let Stop::Check(d, mut err) = stop else {
+        return stop;
+    };
+    let mut part = m;
+    let mut path = err.place.iter().rev();
+    match path.next() {
+        Some(RuleSite::Repeat) => part = arg(field(field(field(m, 4), 2), 0), 1),
+        Some(RuleSite::EmitCount) => {
+            part = arg(
+                arg(items(field(arg(field(m, 6), 0), 1)).last().unwrap(), 0),
+                0,
+            )
+        }
+        Some(RuleSite::Reduction) => part = arg(field(m, 10), 0),
+        Some(RuleSite::Instruction(i)) => {
+            part = field(field(arg(field(m, 6), 0), 1), *i);
+            if tag(part) != 4 && err.name != "NegativeGivenAxis" {
+                part = arg(part, 0);
+            }
+        }
+        _ => (),
+    }
+    for site in path {
+        match *site {
+            RuleSite::View(i) | RuleSite::Scalar(i) => {
+                part = field(arg(part, 1), i);
+                if err.place.first() != Some(&RuleSite::Check("view bound")) {
+                    part = arg(part, 1);
+                }
+            }
+            RuleSite::Child(i) if tag(part) == 5 => part = field(arg(part, 1), i),
+            RuleSite::Child(i) => part = arg(part, i),
+            _ => (),
+        }
+    }
+    err = err.at(Some(m), part);
+    Stop::Check(d, err)
 }
 
 impl Run<'_> {
     pub(super) fn repeat_count(&mut self, p: &Plan, fixed: bool) -> Step<Option<Value>> {
-        self.multiplicity(p.repeat, fixed).map_err(|stop| {
-            self.at_expression(stop, p.meaning, |m| arg(field(field(field(m, 4), 2), 0), 1))
-                .site(RuleSite::Repeat)
-        })
+        self.cursor.start(RuleSite::Repeat);
+        self.multiplicity(p.repeat, fixed)
     }
     pub(super) fn emit_count(&mut self, p: &Plan, fixed: bool) -> Step<Option<Value>> {
-        self.multiplicity(p.emit.as_ref(), fixed).map_err(|stop| {
-            self.at_expression(stop, p.meaning, |m| {
-                arg(arg(items(instructions(m)).last().unwrap(), 0), 0)
-            })
-            .site(RuleSite::EmitCount)
-        })
+        self.cursor.start(RuleSite::EmitCount);
+        self.multiplicity(p.emit.as_ref(), fixed)
     }
     pub(super) fn multiplicity(&mut self, e: Option<&Expr>, fixed: bool) -> Step<Option<Value>> {
         let Some(e) = e else { return Ok(None) };
         let v = self.eval(e)?;
-        v.within(Span(1, wire::limit_named("results").into()), count())?;
+        v.within(
+            Span(1, wire::limit_named("results").into()),
+            self.cursor.capture(count()),
+        )?;
         if fixed {
             v.fixed()?;
         }
@@ -68,9 +101,15 @@ impl Run<'_> {
     }
     fn agree(&mut self, x: &Value, y: &Value) -> Step<()> {
         let equal = self.equal(x, y)?;
-        x.dep.or(y.dep).check(equal == Some(true), count())
+        x.dep
+            .or(y.dep)
+            .check(equal == Some(true), self.cursor.capture(count()))
     }
     pub(super) fn counts(&mut self, p: &Plan) -> Step<()> {
+        self.compare_counts(p)
+            .map_err(|s| offset(s, p.meaning.filter(|_| self.replay)))
+    }
+    fn compare_counts(&mut self, p: &Plan) -> Step<()> {
         self.settings(p)?;
         let repeat = self.repeat_count(p, false)?;
         let rounds = self.emit_count(p, false)?;
@@ -79,6 +118,7 @@ impl Run<'_> {
             _ => self.int(p.data as i128),
         };
         let yields = if let Some(r) = rounds {
+            self.cursor.start(RuleSite::Check("signature and emit"));
             self.agree(&n, &r)?;
             self.int(1)
         } else {
@@ -86,6 +126,7 @@ impl Run<'_> {
         };
         if let Some(body) = p.body {
             let actual = self.int(body as i128);
+            self.cursor.start(RuleSite::Check("body yields"));
             self.agree(&yields, &actual)?;
         }
         Ok(())
@@ -94,8 +135,9 @@ impl Run<'_> {
         if !matches!(v.kind, Kind::List(_, _, true)) {
             for (i, x) in v.items()?.iter().enumerate() {
                 self.charge()?;
-                x.within(AXIS, error("NegativeGivenAxis", "gives axis"))
-                    .map_err(|s| s.site(RuleSite::Member(i)))?;
+                self.cursor.enter(RuleSite::Member(i));
+                x.within(AXIS, self.cursor.error("NegativeGivenAxis", "gives axis"))?;
+                self.cursor.leave();
             }
         }
         for i in 0..self.results.len() {
@@ -138,55 +180,38 @@ impl Run<'_> {
                 upper = upper.saturating_add((extent.span().1 - 1) * step.span().1);
             }
         }
-        d.check(upper < size.span().0, invalid())
+        d.check(
+            upper < size.span().0,
+            self.cursor.failure("view bound", invalid()),
+        )
     }
-    pub(super) fn emit(
-        &mut self,
-        args: &[Argument],
-        rounds: Option<&Value>,
-        meaning: Option<&[u8]>,
-    ) -> Step<()> {
+    pub(super) fn emit(&mut self, args: &[Argument], rounds: Option<&Value>) -> Step<()> {
         for round in 0..rounds.map_or(1, |v| v.span().0) {
             if let Some(r) = rounds {
                 self.charge()?;
+                self.cursor.enter(RuleSite::Round(round as usize));
                 let i = self.num(Span::point(round), r.dep);
                 self.locals.push(i);
             }
             for (index, argument) in args.iter().enumerate() {
-                let at = location(|m| {
-                    let emit = items(instructions(m)).last().unwrap();
-                    field(arg(emit, 1), index)
-                });
                 self.charge()?;
-                let expr = match argument {
-                    Argument::View(_, e) | Argument::Scalar(_, e) => e,
-                };
-                let in_round = |s: Stop| {
-                    if rounds.is_some() {
-                        s.site(RuleSite::Round(round as usize))
-                    } else {
-                        s
-                    }
-                };
-                let value = self
-                    .eval(expr)
-                    .map_err(|s| in_round(self.at_expression(s, meaning, |m| arg(at(m), 1))))?;
                 match argument {
-                    Argument::View(i, _) => {
-                        self.view(&self.operands[*i].clone(), &value).map_err(|s| {
-                            in_round(
-                                self.at_expression(s, meaning, at)
-                                    .site(RuleSite::View(index)),
-                            )
-                        })?
+                    Argument::View(i, expr) => {
+                        self.cursor.enter(RuleSite::View(index));
+                        let value = self.eval(expr)?;
+                        self.view(&self.operands[*i].clone(), &value)?;
                     }
-                    Argument::Scalar(dtype, _) => self
-                        .fit(&value, domain::limits(*dtype))
-                        .map_err(|s| in_round(self.at_expression(s, meaning, at)))?,
+                    Argument::Scalar(dtype, expr) => {
+                        self.cursor.enter(RuleSite::Scalar(index));
+                        let value = self.eval(expr)?;
+                        self.fit(&value, domain::limits(*dtype))?;
+                    }
                 }
+                self.cursor.leave();
             }
             self.charge()?;
             if rounds.is_some() {
+                self.cursor.leave();
                 self.locals.pop();
             }
         }
@@ -217,53 +242,50 @@ impl Run<'_> {
         self.charge()
     }
     pub(super) fn rule(&mut self, p: &Plan) -> Step<()> {
+        self.check_rule(p)
+            .map_err(|s| offset(s, p.meaning.filter(|_| self.replay)))
+    }
+    fn check_rule(&mut self, p: &Plan) -> Step<()> {
         let rounds = self.prefix(p)?;
         let original = self.operands.len();
         if matches!(p.form, 1 | 2) {
             self.direct(p.form == 2)?
         }
         for (i, inst) in p.instructions.iter().enumerate() {
-            let at = location(|m| arg(field(instructions(m), i), 0));
+            self.cursor.start(RuleSite::Instruction(i));
             self.charge()?;
             match inst {
                 Instruction::Let(e) => {
-                    let v = self
-                        .eval(e)
-                        .map_err(|s| self.at_expression(s, p.meaning, at))?;
+                    let v = self.eval(e)?;
                     self.locals.push(v);
                 }
                 Instruction::Need(e) => {
-                    if !self
-                        .eval(e)
-                        .map_err(|s| self.at_expression(s, p.meaning, at))?
-                        .decide()?
-                    {
+                    if !self.eval(e)?.decide()? {
                         return Err(Stop::Excluded);
                     }
                 }
                 Instruction::Gives(e) => {
-                    let shape = self
-                        .eval(e)
-                        .map_err(|s| self.at_expression(s, p.meaning, at))?;
-                    self.gives(&shape).map_err(|s| {
-                        self.at_expression(s, p.meaning, |m| field(instructions(m), i))
-                    })?;
+                    let shape = self.eval(e)?;
+                    self.gives(&shape)?;
                 }
                 Instruction::Open => {
                     let two = self.int(2);
                     let shape = self.list(vec![two], NONE);
                     self.operands.push(shape);
                 }
-                Instruction::Emit(args) => self.emit(args, rounds.as_ref(), p.meaning)?,
+                Instruction::Emit(args) => self.emit(args, rounds.as_ref())?,
             }
         }
         self.operands.truncate(original);
         self.locals.clear();
         if let Some(e) = &p.reduction {
             self.charge()?;
-            self.eval(e)
-                .and_then(|v| v.within(AXIS, error("NegativeReductionLength", "reduction length")))
-                .map_err(|s| self.at_expression(s, p.meaning, |m| arg(field(m, 10), 0)))?;
+            self.cursor.start(RuleSite::Reduction);
+            self.eval(e)?.within(
+                AXIS,
+                self.cursor
+                    .error("NegativeReductionLength", "reduction length"),
+            )?;
         }
         Ok(())
     }

@@ -45,7 +45,14 @@ fn count_is_checked_before_expansion_caps() {
     let outer = Expr::Each(range(), boxed(inner));
     let e = Expr::Count(boxed(outer));
     assert_eq!(table::arity(&e, &[]), Ok(256));
-    assert_eq!(table::test_expression(&e), Err(limit()));
+    assert_eq!(
+        table::test_expression(&e),
+        Err(limit()
+            .site(RuleSite::Check("rule_live_bytes"))
+            .site(RuleSite::Child(1))
+            .site(RuleSite::Iteration(253))
+            .site(RuleSite::Child(0)))
+    );
 }
 #[test]
 fn large_power_is_closed_at_step_five() {
@@ -153,7 +160,8 @@ fn bounded_float_requires_a_representable_value() {
             sig.settings.push(SettingType::Number(d, Some(v), Some(v)));
             assert_eq!(
                 prove(&plan(&sig)),
-                Err(error("EmptyRuleDomain", "no assignment"))
+                Err(error("EmptyRuleDomain", "no assignment")
+                    .site(RuleSite::Check("EmptyRuleDomain")))
             );
             sig.settings[0] =
                 SettingType::Number(d, Some(v.min(v - v.signum())), Some(v.max(v - v.signum())));
@@ -171,7 +179,7 @@ fn distinct_or_undefined_open_counts_do_not_compare_equal() {
         let e = choose(eq(a, b), Int(1), Int(2));
         assert_eq!(
             table::arity(&e, &values),
-            Err(error("PortMismatch", "open count"))
+            Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
         );
     }
     let x = open(Int(1));
@@ -215,7 +223,17 @@ fn cached_nested_error_uses_the_selected_occurrence() {
                 panic!()
             };
             assert_eq!((error.name, error.offset), ("RuleDivisorInvalid", pos));
-            assert_eq!(error.place, place);
+            let mut expected = vec![
+                RuleSite::Check("RuleDivisorInvalid"),
+                RuleSite::Child(1),
+                RuleSite::Child(2),
+            ];
+            if !place.is_empty() {
+                expected.extend([RuleSite::Child(2), RuleSite::Child(1)]);
+                expected.extend_from_slice(&place);
+            }
+            expected.push(RuleSite::Instruction(0));
+            assert_eq!(error.place, expected);
         }
     }
     std::fs::remove_dir_all(folder).unwrap();

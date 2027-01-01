@@ -102,6 +102,9 @@ fn weights(c: &Case) -> Result<()> {
             panic!("{e:?}")
         };
         assert_eq!(*i, instruction);
+        let [RuleSite::Check("mul"), path @ ..] = path else {
+            panic!("{e:?}")
+        };
         match (c["base"], path) {
             ("core.weights/bits@1", [Child(k @ 0..=1), Child(0), Child(0)]) => *k,
             ("core.weights/bits@1", _) => panic!("{e:?}"),
@@ -342,8 +345,8 @@ fn published(c: &Case) -> Result<()> {
     let result = claims::definition(&m).map(drop);
     if let Some(expected) = c.get("place") {
         let err = result.as_ref().unwrap_err();
-        let actual = match err.place.first() {
-            Some(RuleSite::View(0)) => "view",
+        let actual = match err.place.as_slice() {
+            [RuleSite::Check("view bound"), RuleSite::View(0), ..] => "view",
             _ => panic!("unexpected definition site {err:?}"),
         };
         assert_eq!(actual, *expected);

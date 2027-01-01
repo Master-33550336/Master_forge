@@ -20,12 +20,6 @@ enum Bound {
     Upper,
 }
 impl Stop {
-    fn site(self, site: RuleSite) -> Self {
-        match self {
-            Stop::Check(d, e) => Stop::Check(d, e.site(site)),
-            other => other,
-        }
-    }
     fn at_bound(self, bound: Bound) -> Self {
         match self {
             Stop::Exhausted(None) => Stop::Exhausted(Some(bound)),
@@ -163,7 +157,7 @@ struct Run<'a> {
     bounds: &'a Bounds,
     replay: bool,
     first: Dependency,
-    failed_path: Vec<usize>,
+    cursor: Cursor,
     next: u64,
     settings: Vec<Value>,
     length_settings: BTreeMap<u64, Value>,
@@ -181,7 +175,7 @@ impl<'a> Run<'a> {
             bounds,
             replay,
             first: NONE,
-            failed_path: vec![],
+            cursor: Cursor::default(),
             next: 0,
             settings: vec![],
             length_settings: BTreeMap::new(),
@@ -332,7 +326,10 @@ fn from_box(
                     bounds.remove(&k);
                 }
                 None if domain => {
-                    return Err(Stop::Check(NONE, error("EmptyRuleDomain", "no assignment")));
+                    return Err(Stop::Check(
+                        NONE,
+                        Cursor::default().error("EmptyRuleDomain", "no assignment"),
+                    ));
                 }
                 None => return Ok(()),
             }
@@ -392,7 +389,10 @@ impl<'a> Plan<'a> {
             tree(meter, false, |r| r.counts(self))?;
         } else if let Some(body) = self.body {
             meter.charge()?;
-            NONE.check(self.data == body, count())?;
+            NONE.check(
+                self.data == body,
+                Cursor::default().failure("fixed yields", count()),
+            )?;
         }
         Ok(())
     }

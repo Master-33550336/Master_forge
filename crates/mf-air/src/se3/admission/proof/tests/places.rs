@@ -60,7 +60,7 @@ fn undecided_product_has_no_value() {
     );
     assert_eq!(
         table::arity(&e, &[Some(Setting::Length(Dim::Length(0)))]),
-        Err(error("PortMismatch", "open count"))
+        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
     );
 }
 
@@ -117,7 +117,14 @@ fn read_reports_first_failing_member() {
     };
     for (x, member) in [(MAX + 1, 0), (0, 1)] {
         let err = failure(x);
-        assert_eq!(err.place, [RuleSite::Member(member)]);
+        assert_eq!(
+            err.place,
+            [
+                RuleSite::Check("RuleItemOverflow"),
+                RuleSite::Member(member),
+                RuleSite::Instruction(0)
+            ]
+        );
         let binding = field(field(arg(field(&m, 6), 0), 1), 0);
         assert_eq!(
             err.offset,
@@ -156,8 +163,14 @@ fn first_count_site_is_observable() {
         assert_eq!((e.name, e.reason), ("PortMismatch", "open count"));
         e
     };
-    assert_eq!(failure(true).place, [RuleSite::Repeat]);
-    assert_eq!(failure(false).place, [RuleSite::EmitCount]);
+    assert_eq!(
+        failure(true).place,
+        [RuleSite::Check("open count"), RuleSite::Repeat]
+    );
+    assert_eq!(
+        failure(false).place,
+        [RuleSite::Check("open count"), RuleSite::EmitCount]
+    );
 }
 
 fn zero_plus(x: i64) -> Option<Setting> {
@@ -189,7 +202,7 @@ fn uncertain() -> Expr {
 fn open_count(e: Expr) {
     assert_eq!(
         table::arity(&e, &[Some(Setting::Length(Dim::Length(0)))]),
-        Err(error("PortMismatch", "open count"))
+        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
     );
 }
 #[test]
@@ -217,7 +230,13 @@ fn conditional_loop_product_does_not_escape_the_body() {
 #[test]
 fn selected_products_and_generated_list_limits_still_refuse() {
     let a = |e| table::arity(&e, &[Some(Setting::Length(Dim::Length(0)))]);
-    assert_eq!(a(choose(uncertain(), excess(), Int(1))), Err(limit()));
+    assert_eq!(
+        a(choose(uncertain(), excess(), Int(1))),
+        Err(limit()
+            .site(RuleSite::Range)
+            .site(RuleSite::Child(0))
+            .site(RuleSite::Child(1)))
+    );
     assert_eq!(
         a(choose(yes(), too_large(), Int(1))).unwrap_err().name,
         "ProductTooLarge"
@@ -235,8 +254,22 @@ fn gives_reports_the_first_negative_axis() {
             .push(Instruction::Gives(int_list(vec![Int(n), Int(-1)])));
         prove(&p).unwrap_err()
     };
-    assert_eq!(failure(-1).place, [RuleSite::Member(0)]);
-    assert_eq!(failure(0).place, [RuleSite::Member(1)]);
+    assert_eq!(
+        failure(-1).place,
+        [
+            RuleSite::Check("NegativeGivenAxis"),
+            RuleSite::Member(0),
+            RuleSite::Instruction(0)
+        ]
+    );
+    assert_eq!(
+        failure(0).place,
+        [
+            RuleSite::Check("NegativeGivenAxis"),
+            RuleSite::Member(1),
+            RuleSite::Instruction(0)
+        ]
+    );
 }
 #[test]
 fn the_same_view_can_fail_in_different_rounds() {
@@ -254,7 +287,15 @@ fn the_same_view_can_fail_in_different_rounds() {
     };
     for i in 0..2 {
         let err = failure(i);
-        assert_eq!(err.place, [RuleSite::View(0), RuleSite::Round(i as usize)]);
+        assert_eq!(
+            err.place,
+            [
+                RuleSite::Check("view bound"),
+                RuleSite::View(0),
+                RuleSite::Round(i as usize),
+                RuleSite::Instruction(0)
+            ]
+        );
     }
 }
 #[test]
@@ -274,7 +315,16 @@ fn the_same_operation_can_fail_in_different_iterations() {
         };
         for i in 0..2 {
             let err = failure(i);
-            assert_eq!(err.place, [RuleSite::Iteration(i as usize)]);
+            let mut expected = vec![RuleSite::Check("RuleDivisorInvalid")];
+            if keep {
+                expected.push(RuleSite::Child(0));
+            }
+            expected.extend([
+                RuleSite::Child(1),
+                RuleSite::Iteration(i as usize),
+                RuleSite::Instruction(0),
+            ]);
+            assert_eq!(err.place, expected);
         }
     }
 }
@@ -305,7 +355,11 @@ fn the_compared_products_have_distinct_places() {
     for (x, side) in [(1i64 << 62, 0), (1, 1)] {
         assert_eq!(
             failure(x).place,
-            [RuleSite::Child(side), RuleSite::Instruction(0)]
+            [
+                RuleSite::Check("mul"),
+                RuleSite::Child(side),
+                RuleSite::Instruction(0)
+            ]
         );
     }
 }

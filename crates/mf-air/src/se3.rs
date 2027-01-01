@@ -15,7 +15,7 @@ pub fn schema() -> &'static Digest {
     &ID
 }
 // A byte identifies an operation, but not an occurrence in a loop or scan.
-// Store the more specific components first, as the traversal unwinds.
+// The first component is the check itself, followed by its enclosing sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuleSite {
     Member(usize),
@@ -23,6 +23,9 @@ pub(crate) enum RuleSite {
     Round(usize),
     View(usize),
     Range,
+    Check(&'static str),
+    Scalar(usize),
+    Reduction,
     Repeat,
     EmitCount,
     Instruction(usize),

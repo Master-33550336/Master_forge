@@ -98,12 +98,24 @@ fn view(digits: Vec<(Expr, Expr)>) -> Instruction {
     );
     Instruction::Emit(vec![Argument::View(0, groups)])
 }
+fn view_failure() -> Error {
+    invalid()
+        .site(RuleSite::Check("view bound"))
+        .site(RuleSite::View(0))
+}
 fn bad_expr(bad: Expr, good: Expr, name: &'static str, reason: &'static str) {
     let sig = empty();
     let mut p = plan(&sig);
     let expected = match name {
-        "NegativeRangeEnd" | "LimitExceeded" => error(name, reason).site(RuleSite::Range),
-        _ => error(name, reason),
+        "LimitExceeded" => error(name, reason)
+            .site(RuleSite::Range)
+            .site(RuleSite::Child(0)),
+        "RuleDivisorInvalid" | "RuleAddOverflow" if matches!(bad, Expr::Bits(..)) => {
+            error(name, reason)
+                .site(RuleSite::Check(name))
+                .site(RuleSite::Child(2))
+        }
+        _ => error(name, reason).site(RuleSite::Check(name)),
     };
     for e in [choose(yes(), good.clone(), bad.clone()), good] {
         p.instructions = vec![Instruction::Let(e)];
@@ -120,7 +132,11 @@ fn bad_expr(bad: Expr, good: Expr, name: &'static str, reason: &'static str) {
     ))];
     assert_eq!(prove(&p), Ok(()));
     p.instructions = vec![Instruction::Let(bad.clone())];
-    assert_eq!(prove(&p), Err(expected.clone()));
+    assert_eq!(
+        prove(&p),
+        Err(expected.clone().site(RuleSite::Instruction(0)))
+    );
+    let expected = expected.site(RuleSite::Child(0)).site(RuleSite::Child(0));
     let wrapped = Expr::Count(boxed(List(ExprType::Int, vec![bad])));
     p.instructions.clear();
     p.repeat = Some(&wrapped);
@@ -129,7 +145,7 @@ fn bad_expr(bad: Expr, good: Expr, name: &'static str, reason: &'static str) {
     p.emit = Some(wrapped.clone());
     assert_eq!(prove(&p), Err(expected.clone().site(RuleSite::EmitCount)));
     p.reduction = p.emit.take();
-    assert_eq!(prove(&p), Err(expected));
+    assert_eq!(prove(&p), Err(expected.site(RuleSite::Reduction)));
 }
 #[test]
 fn reached_failures_keep_the_child_and_field_order() {
@@ -300,7 +316,7 @@ fn setting_conversions_are_at_the_read() {
             if value == MAX {
                 assert!(r.eval(&Slot(0)).is_ok())
             } else {
-                let mut expected = error(name, reason);
+                let mut expected = error(name, reason).site(RuleSite::Check(name));
                 if matches!(setting, SettingType::Numbers(_)) {
                     expected = expected.site(RuleSite::Member(1));
                 }
@@ -335,7 +351,7 @@ fn views_admit_products_and_compare_the_last_address_without_wrap() {
             if safe {
                 Ok(())
             } else {
-                Err(invalid().site(RuleSite::View(0)))
+                Err(view_failure().site(RuleSite::Instruction(0)))
             }
         );
     }
@@ -355,7 +371,13 @@ fn only_reached_rounds_and_reductions_generate_values() {
     p.instructions = vec![test(2)];
     assert_eq!(prove(&p), Ok(()));
     p.instructions = vec![test(3)];
-    assert_eq!(prove(&p), Err(limit().site(RuleSite::Range)));
+    assert_eq!(
+        prove(&p),
+        Err(limit()
+            .site(RuleSite::Range)
+            .site(RuleSite::Child(0))
+            .site(RuleSite::Reduction))
+    );
     p.instructions = vec![Instruction::Let(Int(-1))];
     p.reduction = Some(Expr::Product(boxed(Expr::Each(
         boxed(int_list(vec![Int(1)])),
@@ -365,13 +387,18 @@ fn only_reached_rounds_and_reductions_generate_values() {
     p.reduction = Some(Int(-1));
     assert_eq!(
         prove(&p),
-        Err(error("NegativeReductionLength", "reduction length"))
+        Err(error("NegativeReductionLength", "reduction length")
+            .site(RuleSite::Check("NegativeReductionLength"))
+            .site(RuleSite::Reduction))
     );
     p.reduction = Some(Int(0));
     p.instructions = vec![Instruction::Gives(int_list(vec![Int(-1)]))];
     assert_eq!(
         prove(&p),
-        Err(error("NegativeGivenAxis", "gives axis").site(RuleSite::Member(0)))
+        Err(error("NegativeGivenAxis", "gives axis")
+            .site(RuleSite::Check("NegativeGivenAxis"))
+            .site(RuleSite::Member(0))
+            .site(RuleSite::Instruction(0)))
     );
     p.instructions = vec![Instruction::Gives(int_list(vec![Int(0)]))];
     assert_eq!(prove(&p), Ok(()));
@@ -383,7 +410,9 @@ fn only_reached_rounds_and_reductions_generate_values() {
     )])];
     assert_eq!(
         prove(&p),
-        Err(invalid().site(RuleSite::View(0)).site(RuleSite::Round(2)))
+        Err(view_failure()
+            .site(RuleSite::Round(2))
+            .site(RuleSite::Instruction(0)))
     );
     p.instructions = vec![Instruction::Emit(vec![
         Argument::Scalar(DType::I32, Int(1 << 31)),
@@ -391,7 +420,7 @@ fn only_reached_rounds_and_reductions_generate_values() {
     ])];
     assert_eq!(prove(&p), Ok(()));
     p.body = Some(2);
-    assert_eq!(prove(&p), Err(count()));
+    assert_eq!(prove(&p), Err(count().site(RuleSite::Check("body yields"))));
 }
 
 #[test]
@@ -432,7 +461,14 @@ fn item_coordinates_determine_the_first_refusal() {
         assert_eq!(
             prove(&p),
             Err(if each.0 == 5 {
-                limit().site(RuleSite::Range).site(RuleSite::Iteration(1))
+                limit()
+                    .site(RuleSite::Range)
+                    .site(RuleSite::Child(0))
+                    .site(RuleSite::Child(2))
+                    .site(RuleSite::Child(1))
+                    .site(RuleSite::Child(1))
+                    .site(RuleSite::Iteration(1))
+                    .site(RuleSite::Child(0))
             } else {
                 count()
             }
@@ -490,7 +526,7 @@ fn false_premises_do_not_skip_range_or_product_passes() {
         assert_eq!(
             prove(&p),
             if admitted {
-                Err(invalid().site(RuleSite::View(0)))
+                Err(view_failure().site(RuleSite::Instruction(0)))
             } else {
                 Ok(())
             }
@@ -527,10 +563,12 @@ fn range_split_uses_the_lower_comparison_alone() {
     };
     let span = Span(0, 3);
     let (result, k) = run(span, span, 10000);
-    assert!(matches!(result,Err(Stop::Check(_,e)) if e==invalid().site(RuleSite::View(0))));
+    assert!(
+        matches!(result,Err(Stop::Check(_,e)) if e==view_failure().site(RuleSite::Instruction(1)))
+    );
     assert!(matches!(run(span, span, k - 1).0, Err(Stop::Exhausted(_))));
     assert!(
-        matches!(run(Span::point(1),Span::point(2),10000).0,Err(Stop::Check(_,e)) if e==limit().site(RuleSite::Range))
+        matches!(run(Span::point(1),Span::point(2),10000).0,Err(Stop::Check(_,e)) if e==limit().site(RuleSite::Range).site(RuleSite::Child(0)).site(RuleSite::Child(1)).site(RuleSite::Instruction(0)))
     );
 }
 #[test]
@@ -575,7 +613,10 @@ fn a_signature_needs_a_member_even_when_no_invocation_runs() {
     sig.constraints
         .push(Constraint::Equal(Dim::Length(0), Dim::Literal(2)));
     let (result, k) = test(&plan(&sig), 10000);
-    assert_eq!(result, Err(error("EmptyRuleDomain", "no assignment")));
+    assert_eq!(
+        result,
+        Err(error("EmptyRuleDomain", "no assignment").site(RuleSite::Check("EmptyRuleDomain")))
+    );
     assert_eq!(test(&plan(&sig), k - 1).0, Err(exhausted()));
 }
 fn boolean_tree(first: u64, len: u64, and: bool) -> Expr {
@@ -599,7 +640,11 @@ fn sixty_four_boolean_inputs_do_not_need_a_truth_table() {
     let all = boolean_tree(0, 64, true);
     let never = Expr::And(boxed(all.clone()), boxed(Expr::Not(boxed(all.clone()))));
     for (condition, step, want) in [
-        (all.clone(), 2, Err(invalid().site(RuleSite::View(0)))),
+        (
+            all.clone(),
+            2,
+            Err(view_failure().site(RuleSite::Instruction(0))),
+        ),
         (all.clone(), 1, Ok(())),
         (never.clone(), 2, Ok(())),
         (boolean_tree(0, 64, false), 1, Err(exhausted())),
@@ -611,11 +656,19 @@ fn sixty_four_boolean_inputs_do_not_need_a_truth_table() {
     p.body = Some(1);
     for (condition, result, want) in [
         (all.clone(), Int(0), Err(count().site(RuleSite::EmitCount))),
-        (all.clone(), Int(2), Err(count())),
+        (
+            all.clone(),
+            Int(2),
+            Err(count().site(RuleSite::Check("signature and emit"))),
+        ),
         (
             all,
             excess(),
-            Err(limit().site(RuleSite::Range).site(RuleSite::EmitCount)),
+            Err(limit()
+                .site(RuleSite::Range)
+                .site(RuleSite::Child(0))
+                .site(RuleSite::Child(1))
+                .site(RuleSite::EmitCount)),
         ),
         (never, excess(), Ok(())),
     ] {
@@ -723,11 +776,15 @@ fn failed_product_stops_before_later_errors_even_beside_zero() {
             Expr::Mul(n(1 << 62), n(k)),
             Expr::Stride(boxed(int_list(vec![Int(1), Int(1 << 62), Int(k)])), n(0)),
         ] {
-            let expected = Err(error("NegativeExponent", "power exponent"));
+            let expected = |i| {
+                Err(error("NegativeExponent", "power exponent")
+                    .site(RuleSite::Check("NegativeExponent"))
+                    .site(RuleSite::Instruction(i)))
+            };
             p.instructions = vec![error_expr(), Instruction::Let(product.clone())];
-            assert_eq!(prove(&p), expected);
+            assert_eq!(prove(&p), expected(0));
             p.instructions = vec![Instruction::Let(product.clone()), error_expr()];
-            assert_eq!(prove(&p), if k == 4 { Ok(()) } else { expected });
+            assert_eq!(prove(&p), if k == 4 { Ok(()) } else { expected(1) });
             if k == 4 {
                 let failure = table::arity(&product, &[]).unwrap_err();
                 assert_eq!((failure.name, failure.reason), ("ProductTooLarge", "i64"));
@@ -758,7 +815,9 @@ fn published_split_checks_its_setting_before_arity() {
                 if (1..=65536).contains(&n) {
                     Ok(())
                 } else {
-                    Err(count().site(RuleSite::Repeat))
+                    Err(count()
+                        .site(RuleSite::Check("count range"))
+                        .site(RuleSite::Repeat))
                 }
             );
         }
@@ -776,7 +835,10 @@ fn a_length_setting_does_not_close_from_the_result_count() {
     p.body = Some(1);
     assert_eq!(prove(&p), Ok(()));
     for (dim, expected) in [
-        (Dim::Length(0), Err(error("PortMismatch", "open count"))),
+        (
+            Dim::Length(0),
+            Err(error("PortMismatch", "open count").site(RuleSite::Check("open count"))),
+        ),
         (Dim::Literal(0), Ok(1)),
         (Dim::Literal(1), Ok(2)),
     ] {
@@ -803,7 +865,10 @@ fn arity_ignores_named_and_strict_channels_but_counts_keys_and_states() {
             sig.results.push(token(Channel::Strict));
         }
         assert_eq!(body_results(&sig, 1, None), Ok(()));
-        assert_eq!(body_results(&sig, 2, None), Err(count()));
+        assert_eq!(
+            body_results(&sig, 2, None),
+            Err(count().site(RuleSite::Check("fixed yields")))
+        );
     }
     sig.results = vec![
         ResultRule::One(Port {
@@ -816,10 +881,16 @@ fn arity_ignores_named_and_strict_channels_but_counts_keys_and_states() {
         }),
         token(Channel::Named("next".into())),
     ];
-    assert_eq!(body_results(&sig, 1, None), Err(count()));
+    assert_eq!(
+        body_results(&sig, 1, None),
+        Err(count().site(RuleSite::Check("fixed yields")))
+    );
     assert_eq!(body_results(&sig, 2, None), Ok(()));
     assert_eq!(body_results(&sig, 1, Some(&Int(2))), Ok(()));
-    assert_eq!(body_results(&sig, 2, Some(&Int(2))), Err(count()));
+    assert_eq!(
+        body_results(&sig, 2, Some(&Int(2))),
+        Err(count().site(RuleSite::Check("body yields")))
+    );
 }
 #[test]
 fn every_setting_in_a_small_domain_agrees_with_concrete_replay() {

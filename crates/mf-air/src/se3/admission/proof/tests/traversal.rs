@@ -8,9 +8,15 @@ fn undefined_arm_cannot_supply_a_product_identity() {
     );
     let values = [Some(Setting::Length(Dim::Length(0)))];
     let count = |v: Expr| table::arity(&choose(eq(v.clone(), v), Int(1), Int(2)), &values);
-    assert_eq!(count(x.clone()), Err(error("PortMismatch", "open count")));
+    assert_eq!(
+        count(x.clone()),
+        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+    );
     let y = Expr::Mul(n(0), boxed(x));
-    assert_eq!(count(y), Err(error("PortMismatch", "open count")));
+    assert_eq!(
+        count(y),
+        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+    );
 }
 
 #[test]
@@ -104,11 +110,18 @@ fn no_value_survives_every_closed_projection() {
         Expr::Stride(list(), n(1)),
     ] {
         let v = choose(eq(e.clone(), e.clone()), Int(1), Int(2));
-        if table::arity(&v, &values) != Err(error("PortMismatch", "open count")) {
+        if table::arity(&v, &values)
+            != Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
+        {
             failures.push(e);
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+    let product = Expr::Product(boxed(int_list(vec![undefined(), Int(1 << 62), Int(4)])));
+    assert_eq!(
+        table::arity(&product, &values).unwrap_err().name,
+        "ProductTooLarge"
+    );
 }
 
 fn check_product(err: Error) {
@@ -145,6 +158,7 @@ fn empty_source_product_is_checked_before_emptiness() {
 // Check the actual locations independently of error names and offsets.
 #[test]
 fn every_rule_and_table_refusal_has_its_own_place() {
+    use crate::v3_types::Setting;
     use Expr::*;
     let mut sites = vec![];
     let sig = empty();
@@ -169,10 +183,19 @@ fn every_rule_and_table_refusal_has_its_own_place() {
         Digit(n(-1), n(0)),
         Digit(n(0), n(-1)),
     ] {
+        sites.push(table::test_expression(&e).unwrap_err());
         let mut p = plan(&sig);
         p.instructions.push(Instruction::Let(e));
         sites.push(prove(&p).unwrap_err());
     }
+    for e in [
+        Mul(n(1 << 62), n(4)),
+        Product(boxed(int_list(vec![Int(1 << 62), Int(4)]))),
+        Stride(boxed(int_list(vec![Int(0), Int(1 << 62), Int(4)])), n(0)),
+    ] {
+        sites.push(table::test_expression(&e).unwrap_err());
+    }
+    sites.extend(table::test_limits());
     for wide in [false, true] {
         let mut meter = Meter { used: 0, cap: 30 };
         let bounds = Bounds::new();
@@ -240,6 +263,92 @@ fn every_rule_and_table_refusal_has_its_own_place() {
         )
         .unwrap_err(),
     );
+    let base = meaning("core.tensor/reshape@1").unwrap().bytes();
+    let sig = empty();
+    let row = operation::Row {
+        m: base,
+        sig: &sig,
+        settings: &[],
+        children: vec![],
+        body: None,
+    };
+    let failure = |inst: Vec<u8>| {
+        let emit = boundary::sum(4, &[&boundary::unit(0), &tuple(&[])]);
+        let t = tuple(&[&1u64.to_le_bytes(), &tuple(&[&inst, &emit])]);
+        let m = claims::field_changed(base, 6, &boundary::sum(3, &[&t]));
+        let test = operation::Row {
+            m: &m,
+            sig: &sig,
+            settings: &[],
+            children: vec![],
+            body: None,
+        };
+        table::expand(&test, &[], &[tensor(&[])], &mut Checks::default()).unwrap_err()
+    };
+    for name in [
+        "ShapeMismatch",
+        "AxisMissing",
+        "ElementCount",
+        "NotPermutation",
+        "SettingInvalid",
+    ] {
+        let e = failure(registry::test_instruction(
+            "need",
+            &format!("equal(int(0),int(1)) else {name}"),
+        ));
+        assert_eq!(e.name, name);
+        sites.push(e);
+    }
+    sites.push(failure(registry::test_instruction(
+        "gives",
+        "list(int,[int(1)])",
+    )));
+    let mut impossible = empty();
+    impossible
+        .settings
+        .push(SettingType::Number(DType::F16, Some(65505), Some(65505)));
+    sites.push(prove(&plan(&impossible)).unwrap_err());
+    let elementwise = claims::field_changed(base, 6, &boundary::unit(2));
+    let element_row = operation::Row {
+        m: &elementwise,
+        sig: &sig,
+        settings: &[],
+        children: vec![],
+        body: None,
+    };
+    sites.push(
+        table::expand(
+            &element_row,
+            &[tensor(&[])],
+            &[tensor(&[Dim::Literal(1)])],
+            &mut Checks::default(),
+        )
+        .unwrap_err(),
+    );
+    for slot in [
+        Setting::Number(DType::U64, u64::MAX.to_le_bytes().to_vec()),
+        Setting::Numbers(DType::U64, vec![u64::MAX.to_le_bytes().to_vec()]),
+    ] {
+        sites.push(
+            table::arity_at(&Slot(0), &[Some(slot)], Some((RuleSite::Repeat, 1))).unwrap_err(),
+        );
+    }
+    for e in [Int(0), Int(2), Slot(0)] {
+        let mut sig = empty();
+        sig.results.push(ResultRule::Repeat(port(&[]), e));
+        let row = operation::Row {
+            m: base,
+            sig: &sig,
+            settings: &[Some(Setting::Length(Dim::Length(0)))],
+            children: vec![],
+            body: None,
+        };
+        sites.push(row.counts(0, 1).unwrap_err());
+    }
+    sites.push(operation::child_count(&sig, 1).unwrap_err());
+    sites.push(row.counts(1, 0).unwrap_err());
+    sites.push(row.counts(0, 1).unwrap_err());
+    assert_eq!(sites.len(), 74);
     let mut seen = vec![];
     for e in sites {
         assert!(

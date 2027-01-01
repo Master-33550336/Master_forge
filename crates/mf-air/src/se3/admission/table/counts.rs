@@ -24,18 +24,30 @@ fn totals(m: &Meter) -> (u64, u64, u64) {
 fn one_more_than_each_limit_stops_before_expansion() {
     let mut m = Meter::default();
     m.extra(4194304).unwrap();
-    assert_eq!(m.extra(1), Err(limit()));
-    assert_eq!(m.extra(u64::MAX), Err(limit()));
+    assert_eq!(
+        m.extra(1),
+        Err(limit().site(RuleSite::Check("rule_operations")))
+    );
+    assert_eq!(
+        m.extra(u64::MAX),
+        Err(limit().site(RuleSite::Check("rule_operations")))
+    );
     let mut m = Meter {
         visits: 2097151,
         ..Meter::default()
     };
     m.visit().unwrap();
-    assert_eq!(m.visit(), Err(limit()));
+    assert_eq!(m.visit(), Err(limit().site(RuleSite::Check("rule_visits"))));
     let mut m = Meter::default();
     m.hold(1048576).unwrap();
-    assert_eq!(m.hold(1), Err(limit()));
-    assert_eq!(m.hold(u64::MAX), Err(limit()));
+    assert_eq!(
+        m.hold(1),
+        Err(limit().site(RuleSite::Check("rule_live_bytes")))
+    );
+    assert_eq!(
+        m.hold(u64::MAX),
+        Err(limit().site(RuleSite::Check("rule_live_bytes")))
+    );
     assert_eq!(m.peak, 1048576);
 }
 
@@ -51,7 +63,15 @@ fn initial_shapes_and_settings_last_through_invocation() {
         Some(Setting::Literal(vec![])),
         Some(Setting::Common(Common::One)),
     ] {
-        assert_eq!(frame(&inputs, &outputs, &[setting]).err(), Some(limit()));
+        assert_eq!(
+            frame(&inputs, &outputs, &[setting]).err(),
+            Some(
+                limit()
+                    .site(RuleSite::Check("rule_live_bytes"))
+                    .site(RuleSite::Member(0))
+                    .site(RuleSite::Check("initial setting"))
+            )
+        );
     }
 }
 
@@ -110,7 +130,12 @@ fn an_undecided_choice_charges_both_arms_even_after_arithmetic_failure() {
     let e = Choose(test(), overflow(), Box::new(Range(value())));
     let mut state = frame(&[], &[], &settings).unwrap();
     state.meter.operations = 4194304 - 9;
-    assert_eq!(state.eval(&e), Err(limit()));
+    assert_eq!(
+        state.eval(&e),
+        Err(limit()
+            .site(RuleSite::Check("rule_operations"))
+            .site(RuleSite::Child(2)))
+    );
 }
 
 #[test]
@@ -182,15 +207,31 @@ fn generated_lists_stop_only_on_reached_paths() {
         assert_eq!(arity(&pick(3), &settings), Ok(256));
         assert_eq!(
             arity(&pick(2), &settings),
-            if value == 1 { Ok(256) } else { Err(limit()) }
+            if value == 1 {
+                Ok(256)
+            } else {
+                Err(limit()
+                    .site(RuleSite::Range)
+                    .site(RuleSite::Child(0))
+                    .site(RuleSite::Child(1)))
+            }
         );
         let checked = Count(Box::new(Range(Box::new(Add(n(254), k())))));
         assert_eq!(arity(&checked, &settings), Ok(254 + usize::from(value)));
     }
     let open = [Some(Setting::Length(Dim::Length(0)))];
     let mut state = frame(&[], &[], &open).unwrap();
-    assert_eq!(state.eval(&pick(3)), Err(limit()));
-    assert_eq!(arity(&bad(), &[]), Err(limit()));
+    assert_eq!(
+        state.eval(&pick(3)),
+        Err(limit()
+            .site(RuleSite::Range)
+            .site(RuleSite::Child(0))
+            .site(RuleSite::Child(1)))
+    );
+    assert_eq!(
+        arity(&bad(), &[]),
+        Err(limit().site(RuleSite::Range).site(RuleSite::Child(0)))
+    );
 }
 
 #[test]
@@ -210,10 +251,21 @@ fn only_reached_lists_must_fit_over_the_declared_setting_domain() {
         assert_eq!(state.eval(&condition), Ok(truth(true)));
         assert_eq!(
             arity(&count, &values),
-            if k == 1 { Ok(256) } else { Err(limit()) }
+            if k == 1 {
+                Ok(256)
+            } else {
+                Err(limit().site(RuleSite::Range).site(RuleSite::Child(0)))
+            }
         );
     }
     let values = [Some(Setting::Length(Dim::Length(0)))];
     let mut state = frame(&[], &[], &values).unwrap();
-    assert_eq!(state.eval(&condition), Err(limit()));
+    assert_eq!(
+        state.eval(&condition),
+        Err(limit()
+            .site(RuleSite::Range)
+            .site(RuleSite::Child(0))
+            .site(RuleSite::Child(0))
+            .site(RuleSite::Child(1)))
+    );
 }

@@ -112,7 +112,7 @@ impl ProofReader {
     pub(super) fn prove(&mut self, m: &[u8], p: &Plan) -> Result<()> {
         let official = wire::limit_named("proof_steps");
         let local = self.budget.unwrap_or(official);
-        let key = cache_key(m, schema(), env!("CARGO_PKG_VERSION"), "cases/3");
+        let key = cache_key(m, schema(), env!("CARGO_PKG_VERSION"), "cases/4");
         let path = self
             .folder
             .as_ref()
@@ -406,7 +406,7 @@ mod tests {
                     assert_eq!(
                         answer,
                         Err(ProofError::Format {
-                            error: count(),
+                            error: count().site(RuleSite::Check("fixed yields")),
                             passes_with_larger_budget: false
                         })
                     );

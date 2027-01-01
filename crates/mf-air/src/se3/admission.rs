@@ -15,6 +15,33 @@ mod rules;
 mod settings;
 mod table;
 
+// Section 6.6.1: enter sites in traversal order. Snapshot the current
+// path at a refusal, independently of the call stack and byte layout.
+#[derive(Default)]
+struct Cursor(Vec<RuleSite>);
+impl Cursor {
+    fn start(&mut self, root: RuleSite) {
+        self.0.clear();
+        self.enter(root);
+    }
+    fn enter(&mut self, site: RuleSite) {
+        self.0.push(site);
+    }
+    fn leave(&mut self) {
+        self.0.pop();
+    }
+    fn capture(&self, mut e: Error) -> Error {
+        e.place.extend(self.0.iter().rev().copied());
+        e
+    }
+    fn failure(&self, check: &'static str, e: Error) -> Error {
+        self.capture(e.site(RuleSite::Check(check)))
+    }
+    fn error(&self, name: &'static str, reason: &'static str) -> Error {
+        self.failure(name, error(name, reason))
+    }
+}
+
 // The exponent is nonnegative. Only -1, 0 and 1 can fit for exponents
 // beyond checked_pow's input range.
 fn power(x: i64, y: i64) -> Option<i64> {

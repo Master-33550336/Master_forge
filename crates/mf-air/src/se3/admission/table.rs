@@ -143,46 +143,49 @@ impl Item {
         }
     }
 }
-fn product(values: &[Item]) -> Result<Item> {
-    let mut factors = vec![];
-    let mut other = vec![];
-    for item in values {
-        let terms = match item {
-            Factors(f) => f.as_ref(),
-            _ => std::slice::from_ref(item),
-        };
-        for v in terms {
-            match v {
-                Number(x) => factors.push(x.clone()),
-                Term(..) | Entry(_) => other.push(v.clone()),
-                Open | NoValue => other.push(v.clone()),
-                _ => return Err(invalid()),
+impl Cursor {
+    fn product(&self, check: &'static str, values: &[Item]) -> Result<Item> {
+        let mut factors = vec![];
+        let mut other = vec![];
+        for item in values {
+            let terms = match item {
+                Factors(f) => f.as_ref(),
+                _ => std::slice::from_ref(item),
+            };
+            for v in terms {
+                match v {
+                    Number(x) => factors.push(x.clone()),
+                    Term(..) | Entry(_) | Open | NoValue => other.push(v.clone()),
+                    _ => return Err(self.failure(check, invalid())),
+                }
             }
         }
+        if let Err(e) = Dim::check_product(&factors) {
+            return Err(self.failure(check, e.into()));
+        }
+        let value = dimension_product(factors)?;
+        if other.contains(&NoValue) {
+            return Ok(NoValue);
+        }
+        if other.contains(&Open) {
+            return Ok(Open);
+        }
+        if other.is_empty() {
+            return Ok(value);
+        }
+        // Section 5.7: only simplify after admitting the entire product.
+        match value.integer()? {
+            Some(0) => return Ok(int(0)),
+            Some(1) => (),
+            _ => other.push(value),
+        }
+        if other.len() == 1 {
+            return Ok(other.pop().unwrap());
+        }
+        Ok(Factors(other.into()))
     }
-    let value = dimension_product(factors)?;
-    if other.contains(&NoValue) {
-        return Ok(NoValue);
-    }
-    if other.contains(&Open) {
-        return Ok(Open);
-    }
-    if other.is_empty() {
-        return Ok(value);
-    }
-    // Section 5.7: only simplify after admitting the entire product.
-    match value.integer()? {
-        Some(0) => return Ok(int(0)),
-        Some(1) => (),
-        _ => other.push(value),
-    }
-    if other.len() == 1 {
-        return Ok(other.pop().unwrap());
-    }
-    Ok(Factors(other.into()))
 }
 fn dimension_product(factors: Vec<Dim>) -> Result<Item> {
-    Dim::check_product(&factors)?;
     let mut coefficient = 1i64;
     let mut other = vec![];
     for factor in factors {
@@ -233,31 +236,33 @@ struct Eval<'a> {
     operands: Vec<Item>,
     declared: Item,
 }
-impl Error {
-    fn product_site(self, site: RuleSite) -> Self {
-        if self.name == "ProductTooLarge" {
-            self.site(site)
-        } else {
-            self
-        }
-    }
-}
 impl Eval<'_> {
-    fn setting(&self, k: u64) -> Result<Item> {
-        let read = |d, b: &[u8]| {
+    fn setting(&mut self, k: u64) -> Result<Item> {
+        let read = |cursor: &Cursor, d, b: &[u8]| {
             settings::number(d, b)
                 .and_then(|x| i64::try_from(x).ok())
                 .map(int)
-                .ok_or_else(invalid)
+                .ok_or_else(|| cursor.failure("number", invalid()))
         };
-        let Some(value) = self.settings.get(k as usize).ok_or_else(invalid)? else {
+        let Some(value) = self
+            .settings
+            .get(k as usize)
+            .ok_or_else(|| self.meter.cursor.failure("setting", invalid()))?
+        else {
             return Ok(Open);
         };
         match value {
             Setting::Number(DType::Bool, b) => Ok(truth(b == &[1])),
-            Setting::Number(d, b) => read(*d, b),
+            Setting::Number(d, b) => read(&self.meter.cursor, *d, b),
             Setting::Numbers(d, v) => {
-                Ok(List(v.iter().map(|b| read(*d, b)).collect::<Result<_>>()?))
+                let mut values = vec![];
+                for (i, b) in v.iter().enumerate() {
+                    self.meter.cursor.enter(RuleSite::Member(i));
+                    let item = read(&self.meter.cursor, *d, b);
+                    self.meter.cursor.leave();
+                    values.push(item?);
+                }
+                Ok(List(values))
             }
             Setting::Axes(v) => Ok(List(v.iter().map(|&n| int(n.into())).collect())),
             Setting::Length(d) => Ok(Number(d.clone())),
@@ -311,9 +316,10 @@ impl Eval<'_> {
     // A row points at a node in the exchange. Keep the operation inside
     // the invoked table as a separate path, even for identical subtrees.
     fn child(&mut self, e: &Expr, index: usize) -> Result<Item> {
-        let value = self
-            .eval(e)
-            .map_err(|err| err.product_site(RuleSite::Child(index)))?;
+        self.meter.cursor.enter(RuleSite::Child(index));
+        let value = self.eval(e);
+        self.meter.cursor.leave();
+        let value = value?;
         self.missing_part |= !value.has_value();
         Ok(value)
     }
@@ -333,12 +339,20 @@ impl Eval<'_> {
     fn compute(&mut self, e: &Expr, extra: &mut u64) -> Result<Item> {
         Ok(match e {
             Expr::Int(n) => int(*n),
-            Expr::Local(i) => self.locals.get(*i as usize).ok_or_else(invalid)?.clone(),
+            Expr::Local(i) => self
+                .locals
+                .get(*i as usize)
+                .ok_or_else(|| self.meter.cursor.failure("local", invalid()))?
+                .clone(),
             Expr::Setting(k) => self.setting(*k)?,
             Expr::Declared => self.declared.clone(),
-            Expr::Shape(k) => self.operands.get(*k as usize).ok_or_else(invalid)?.clone(),
+            Expr::Shape(k) => self
+                .operands
+                .get(*k as usize)
+                .ok_or_else(|| self.meter.cursor.failure("shape", invalid()))?
+                .clone(),
             Expr::List(_, v) if v.len() as u64 > wire::limit_named("rule_items") => {
-                return Err(limit());
+                return Err(self.meter.cursor.failure("list", limit()));
             }
             Expr::List(_, v) => List(
                 v.iter()
@@ -352,10 +366,10 @@ impl Eval<'_> {
                     return Ok(term(e, [end]));
                 };
                 if n < 0 {
-                    return Err(invalid());
+                    return Err(self.meter.cursor.failure("range end", invalid()));
                 }
                 if n as u64 > wire::limit_named("rule_items") {
-                    return Err(limit());
+                    return Err(self.meter.cursor.capture(limit().site(RuleSite::Range)));
                 }
                 List((0..n).map(int).collect())
             }
@@ -384,9 +398,9 @@ impl Eval<'_> {
                         self.meter.hold(8)?;
                     }
                     self.locals.push(x.clone());
-                    let entry = self
-                        .child(body, 1)
-                        .map_err(|err| err.product_site(RuleSite::Iteration(i)));
+                    self.meter.cursor.enter(RuleSite::Iteration(i));
+                    let entry = self.child(body, 1);
+                    self.meter.cursor.leave();
                     self.locals.pop();
                     if !self.meter.arity_only {
                         self.meter.live -= 8;
@@ -423,12 +437,22 @@ impl Eval<'_> {
                     return Ok(term(e, [values, index]));
                 }
                 let l = values.list()?;
-                let i = usize::try_from(i).map_err(|_| invalid())?;
-                let item = l.get(i).ok_or_else(invalid)?;
+                let index_error = || {
+                    self.meter.cursor.failure(
+                        if matches!(e, Expr::Stride(..)) {
+                            "stride index"
+                        } else {
+                            "at index"
+                        },
+                        invalid(),
+                    )
+                };
+                let i = usize::try_from(i).map_err(|_| index_error())?;
+                let item = l.get(i).ok_or_else(index_error)?;
                 if matches!(e, Expr::Stride(..)) {
                     let tail = &l[i + 1..];
                     *extra = extra.checked_add(tail.len() as u64).ok_or_else(limit)?;
-                    product(tail)?
+                    self.meter.cursor.product("stride", tail)?
                 } else {
                     item.clone()
                 }
@@ -444,7 +468,7 @@ impl Eval<'_> {
                 }
                 match e {
                     Expr::Count(_) => int(l.len() as i64),
-                    Expr::Product(_) => product(l)?,
+                    Expr::Product(_) => self.meter.cursor.product("product", l)?,
                     _ => {
                         let mut seen = BTreeSet::new();
                         for x in l {
@@ -473,7 +497,7 @@ impl Eval<'_> {
                         False => (),
                     }
                 }
-                return Err(invalid());
+                return Err(self.meter.cursor.failure("find", invalid()));
             }
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -484,18 +508,19 @@ impl Eval<'_> {
                 let a = self.child(a, 0)?;
                 let b = self.child(b, 1)?;
                 if matches!(e, Expr::Mul(..)) {
-                    return product(&[a, b]);
+                    return self.meter.cursor.product("mul", &[a, b]);
                 }
                 if let (Some(x), Some(y)) = (a.integer()?, b.integer()?) {
-                    int(match e {
-                        Expr::Add(..) => x.checked_add(y),
-                        Expr::Sub(..) => x.checked_sub(y),
-                        Expr::Mod(..) if y > 0 => Some(x.rem_euclid(y)),
-                        Expr::Power(..) if y >= 0 => super::power(x, y),
+                    let (value, check) = match e {
+                        Expr::Add(..) => (x.checked_add(y), "add"),
+                        Expr::Sub(..) => (x.checked_sub(y), "subtract"),
+                        Expr::Mod(..) => ((y > 0).then(|| x.rem_euclid(y)), "mod divisor"),
+                        Expr::Power(..) if y >= 0 => (super::power(x, y), "power result"),
+                        Expr::Power(..) => (None, "power exponent"),
                         Expr::Less(..) => return Ok(truth(x < y)),
-                        _ => return Err(invalid()),
-                    }
-                    .ok_or_else(invalid)?)
+                        _ => unreachable!(),
+                    };
+                    int(value.ok_or_else(|| self.meter.cursor.failure(check, invalid()))?)
                 } else if let (Expr::Add(..), Number(x), Number(y)) = (e, &a, &b) {
                     Number(Dim::Add(Box::new(x.clone()), Box::new(y.clone())))
                 } else {
@@ -557,16 +582,26 @@ impl Eval<'_> {
                 else {
                     return Ok(term(e, args));
                 };
-                if x < 0 || i < 0 || n < 0 || i >= 64 || n > 64 - i {
-                    return Err(invalid());
+                for (bad, check) in [
+                    (x < 0, "negative field"),
+                    (i < 0, "negative start"),
+                    (n < 0, "negative count"),
+                    (i >= 64, "bits start"),
+                    (n > 64i64.saturating_sub(i), "bits count"),
+                ] {
+                    if bad {
+                        return Err(self.meter.cursor.failure(check, invalid()));
+                    }
                 }
                 int(((x as u64 >> i) & (u64::MAX.checked_shr((64 - n) as u32).unwrap_or(0))) as i64)
             }
             Expr::Digit(a, b) => {
                 let x = self.child(a, 0)?;
                 let y = self.child(b, 1)?;
-                if x.integer()?.is_some_and(|v| v < 0) || y.integer()?.is_some_and(|v| v < 0) {
-                    return Err(invalid());
+                for (item, check) in [(&x, "digit extent"), (&y, "digit step")] {
+                    if item.integer()?.is_some_and(|v| v < 0) {
+                        return Err(self.meter.cursor.failure(check, invalid()));
+                    }
                 }
                 Digit(Box::new(x), Box::new(y))
             }
@@ -580,17 +615,27 @@ pub(super) fn emit_count(table: &[u8]) -> Result<Option<Expr>> {
     }
     Ok(some(arg(emit, 0)).map(decode::expr))
 }
-fn check_count(count: i64) -> Result<usize> {
-    if count < 1 || count as u64 > wire::limit_named("results") {
-        return Err(error("PortMismatch", "count"));
+impl Cursor {
+    fn check_count(&self, count: i64) -> Result<usize> {
+        if count < 1 || count as u64 > wire::limit_named("results") {
+            return Err(self.failure("count range", super::count()));
+        }
+        Ok(count as usize)
     }
-    Ok(count as usize)
 }
 pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
+    arity_at(e, settings, None)
+}
+pub(super) fn arity_at(
+    e: &Expr,
+    settings: &[Option<Setting>],
+    required: Option<(RuleSite, usize)>,
+) -> Result<usize> {
     let mut eval = Eval {
         body: None,
         meter: Meter {
             arity_only: true,
+            cursor: Cursor(required.map(|(site, _)| site).into_iter().collect()),
             ..Meter::default()
         },
         settings,
@@ -600,45 +645,60 @@ pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
         operands: vec![],
         declared: Open,
     };
-    let count = eval
-        .eval(e)?
-        .integer()?
-        .ok_or_else(|| error("PortMismatch", "open count"))?;
-    check_count(count)
+    let count = eval.eval(e)?.integer()?.ok_or_else(|| {
+        eval.meter
+            .cursor
+            .failure("open count", error("PortMismatch", "open count"))
+    })?;
+    let count = eval.meter.cursor.check_count(count)?;
+    if required.is_some_and(|(_, expected)| count != expected) {
+        return Err(eval.meter.cursor.failure("required arity", super::count()));
+    }
+    Ok(count)
 }
 
-fn view(groups: &Item, shape: &Item) -> Result<Vec<Item>> {
-    let mut axes = vec![];
-    let mut span = 0i128;
-    let mut empty = false;
-    let mut known = true;
-    for group in groups.list()? {
-        let mut extents = vec![];
-        for d in group.list()? {
-            let Digit(n, step) = d else {
-                return Err(invalid());
-            };
-            extents.push(n.as_ref().clone());
-            match (n.integer()?, step.integer()?) {
-                (Some(0), _) => empty = true,
-                (Some(n), Some(s)) => {
-                    span = span
-                        .checked_add(i128::from(n - 1) * i128::from(s))
-                        .ok_or_else(invalid)?
+impl Cursor {
+    fn view(&mut self, groups: &Item, shape: &Item) -> Result<Vec<Item>> {
+        // Section 6.6.1: all three products precede the emptiness test.
+        let groups = groups.list()?;
+        let mut axes = vec![];
+        for (i, group) in groups.iter().enumerate() {
+            self.enter(RuleSite::Member(i));
+            let mut extents = vec![];
+            for d in group.list()? {
+                let Digit(n, _) = d else {
+                    return Err(self.failure("view digit", invalid()));
+                };
+                extents.push(n.as_ref().clone());
+            }
+            axes.push(self.product("view group", &extents)?);
+            self.leave();
+        }
+        self.product("view shape", &axes)?;
+        let size = self.product("view source", shape.list()?)?.integer()?;
+        let mut span = 0i128;
+        let mut known = true;
+        for group in groups {
+            for d in group.list()? {
+                let Digit(n, step) = d else { unreachable!() };
+                match (n.integer()?, step.integer()?) {
+                    (Some(0), _) => return Ok(axes),
+                    (Some(n), Some(step)) => {
+                        span = span.saturating_add(i128::from(n - 1) * i128::from(step))
+                    }
+                    _ => known = false,
                 }
-                _ => known = false,
             }
         }
-        axes.push(product(&extents)?);
+        if known && size.is_some_and(|n| span >= i128::from(n)) {
+            return Err(self.failure("view span", invalid()));
+        }
+        Ok(axes)
     }
-    if !empty
-        && known
-        && let Some(count) = product(shape.list()?)?.integer()?
-        && span >= i128::from(count)
-    {
-        return Err(invalid());
-    }
-    Ok(axes)
+}
+#[cfg(test)]
+fn view(groups: &Item, shape: &Item) -> Result<Vec<Item>> {
+    Cursor::default().view(groups, shape)
 }
 fn frame<'a>(
     inputs: &[Type],
@@ -680,9 +740,8 @@ pub(super) fn expand(
         .filter(|b| b.producers.has_ranges())
         .map(|body| (body, checks));
     if let [ResultRule::Repeat(_, count)] = row.sig.results.as_slice() {
-        state
-            .repeat(count, outputs.len())
-            .map_err(|e| e.product_site(RuleSite::Repeat))?;
+        state.meter.cursor.start(RuleSite::Repeat);
+        state.repeat(count, outputs.len())?;
     }
     let stop = state.invoke(field(row.m, 6), outputs)?;
     state.reduction(field(row.m, 10))?;
@@ -697,9 +756,12 @@ impl Eval<'_> {
         Ok(())
     }
     fn count(&mut self, expr: &Expr, expected: usize) -> Result<()> {
-        let n = self.eval(expr)?.integer()?.ok_or_else(invalid)?;
-        if check_count(n)? != expected {
-            return Err(error("PortMismatch", "count"));
+        let n = self
+            .eval(expr)?
+            .integer()?
+            .ok_or_else(|| self.meter.cursor.failure("multiplicity", invalid()))?;
+        if self.meter.cursor.check_count(n)? != expected {
+            return Err(self.meter.cursor.failure("declared count", super::count()));
         }
         Ok(())
     }
@@ -708,16 +770,18 @@ impl Eval<'_> {
         if tag(rule) != 1 {
             return Ok(None);
         }
+        self.meter.cursor.start(RuleSite::Reduction);
         self.meter.visit()?;
         let base = self.meter.live;
         let value = self.eval(&decode::expr(arg(rule, 0)))?;
         self.meter.live = base;
         match value {
             Number(terms) => Ok(Some(terms)),
-            _ => Err(invalid()),
+            _ => Err(self.meter.cursor.failure("terms", invalid())),
         }
     }
     fn invoke(&mut self, rule: &[u8], outputs: &[Type]) -> Result<bool> {
+        self.meter.cursor.start(RuleSite::Check("invocation"));
         match tag(rule) {
             1 => {
                 self.meter.visit()?;
@@ -733,12 +797,19 @@ impl Eval<'_> {
                     .chain(outputs.iter().map(shape).collect::<Result<Vec<_>>>()?)
                     .collect::<Vec<_>>();
                 for (i, x) in shapes.iter().enumerate() {
-                    for y in &shapes[i + 1..] {
+                    self.meter.cursor.enter(RuleSite::Member(i));
+                    for (j, y) in shapes.iter().enumerate().skip(i + 1) {
+                        self.meter.cursor.enter(RuleSite::Member(j));
                         self.meter.extra(x.pairs(y))?;
                         if x.compare(y)? == False {
-                            return Err(error("ShapeMismatch", "shape"));
+                            return Err(self
+                                .meter
+                                .cursor
+                                .failure("elementwise shape", error("ShapeMismatch", "shape")));
                         }
+                        self.meter.cursor.leave();
                     }
+                    self.meter.cursor.leave();
                 }
                 for x in &shapes {
                     self.meter.extra(x.len())?;
@@ -747,7 +818,7 @@ impl Eval<'_> {
                 Ok(false)
             }
             3 => self.instructions(arg(rule, 0), outputs),
-            _ => Err(unsupported()),
+            _ => Err(self.meter.cursor.capture(unsupported())),
         }
     }
     fn instructions(&mut self, t: &[u8], outputs: &[Type]) -> Result<bool> {
@@ -755,8 +826,8 @@ impl Eval<'_> {
         let original = self.operands.len();
         let rows = field(t, 1);
         let rounds = if let Some(expr) = emit_count(t)? {
-            self.count(&expr, outputs.len())
-                .map_err(|e| e.product_site(RuleSite::EmitCount))?;
+            self.meter.cursor.start(RuleSite::EmitCount);
+            self.count(&expr, outputs.len())?;
             Some(outputs.len())
         } else {
             None
@@ -771,26 +842,36 @@ impl Eval<'_> {
         let mut stop = false;
         let mut empty_axis = false;
         for (index, inst) in items(rows).enumerate() {
-            let at = |err: Error| err.product_site(RuleSite::Instruction(index));
+            self.meter.cursor.start(RuleSite::Instruction(index));
             self.meter.visit()?;
             let first = arg(inst, 0);
             match tag(inst) {
                 0 => {
-                    let value = self.eval(&decode::expr(first)).map_err(at)?;
+                    let value = self.eval(&decode::expr(first))?;
                     self.locals.push(value)
                 }
                 1 => {
                     let base = self.meter.live;
-                    let answer = self.eval(&decode::expr(first)).map_err(at)?.flag()?;
+                    let answer = self.eval(&decode::expr(first))?.flag()?;
                     self.meter.live = base;
                     let fault = decode::fault(arg(inst, 1));
                     if answer == False {
                         return match fault {
-                            Fault::ShapeMismatch => Err(error("ShapeMismatch", "shape")),
-                            Fault::AxisMissing => Err(error("AxisMissing", "axis")),
-                            Fault::ElementCount => Err(error("ElementCount", "elements")),
-                            Fault::NotPermutation => Err(error("NotPermutation", "axes")),
-                            Fault::SettingInvalid => Err(error("SettingInvalid", "type")),
+                            Fault::ShapeMismatch => {
+                                Err(self.meter.cursor.error("ShapeMismatch", "shape"))
+                            }
+                            Fault::AxisMissing => {
+                                Err(self.meter.cursor.error("AxisMissing", "axis"))
+                            }
+                            Fault::ElementCount => {
+                                Err(self.meter.cursor.error("ElementCount", "elements"))
+                            }
+                            Fault::NotPermutation => {
+                                Err(self.meter.cursor.error("NotPermutation", "axes"))
+                            }
+                            Fault::SettingInvalid => {
+                                Err(self.meter.cursor.error("SettingInvalid", "type"))
+                            }
                             Fault::EmptyAxis => {
                                 // The registered rules still compute gives independently.
                                 // Do not evaluate the guarded view or scalar arguments.
@@ -804,16 +885,23 @@ impl Eval<'_> {
                 }
                 2 => {
                     let base = self.meter.live;
-                    let expected = self.eval(&decode::expr(first)).map_err(at)?;
-                    for output in outputs {
+                    let expected = self.eval(&decode::expr(first))?;
+                    for (i, output) in outputs.iter().enumerate() {
+                        self.meter.cursor.enter(RuleSite::Member(i));
                         let actual = shape(output)?;
                         self.meter.visit()?;
                         self.meter.extra(expected.pairs(&actual))?;
                         match expected.compare(&actual)? {
                             True => (),
-                            False => return Err(error("ShapeMismatch", "shape")),
+                            False => {
+                                return Err(self
+                                    .meter
+                                    .cursor
+                                    .failure("given shape", error("ShapeMismatch", "shape")));
+                            }
                             Unknown => stop = true,
                         }
+                        self.meter.cursor.leave();
                     }
                     self.meter.live = base;
                     if empty_axis {
@@ -831,32 +919,31 @@ impl Eval<'_> {
                     for r in 0..count.unwrap_or(1) {
                         let base = self.meter.live;
                         if count.is_some() {
+                            self.meter.cursor.enter(RuleSite::Round(r));
                             self.meter.hold(8)?;
                             self.locals.push(int(r as i64))
                         }
                         let mut views = BTreeMap::new();
                         for (i, (kind, data, expr)) in args.iter().enumerate() {
+                            self.meter.cursor.enter(if *kind == 0 {
+                                RuleSite::View(i)
+                            } else {
+                                RuleSite::Scalar(i)
+                            });
                             self.meter.visit()?;
-                            let value = self.eval(expr).map_err(|err| {
-                                let err = err.product_site(RuleSite::Child(i));
-                                at(if count.is_some() {
-                                    err.product_site(RuleSite::Round(r))
-                                } else {
-                                    err
-                                })
-                            })?;
+                            let value = self.eval(expr)?;
                             if *kind == 0 {
-                                let source = self
-                                    .operands
-                                    .get(unsigned(data) as usize)
-                                    .ok_or_else(invalid)?;
+                                let source =
+                                    self.operands.get(unsigned(data) as usize).ok_or_else(
+                                        || self.meter.cursor.failure("view input", invalid()),
+                                    )?;
                                 if let List(groups) = &value {
                                     self.meter.extra(source.len())?;
                                     self.meter.extra(value.len())?;
                                     for group in groups {
                                         self.meter.extra(group.len())?;
                                     }
-                                    let axes = view(&value, source)?;
+                                    let axes = self.meter.cursor.view(&value, source)?;
                                     if self.body.is_some() {
                                         views.insert(i, axes);
                                     }
@@ -873,14 +960,16 @@ impl Eval<'_> {
                                     },
                                 };
                             }
+                            self.meter.cursor.leave();
                         }
+                        self.meter.cursor.enter(RuleSite::Check("invocation"));
                         if let Some((body, checks)) = &mut self.body {
                             let ys = if count.is_some() {
                                 &outputs[r..=r]
                             } else {
                                 outputs
                             };
-                            body.producers.check_use(
+                            if let Err(err) = body.producers.check_use(
                                 checks,
                                 Some(&body.boundary),
                                 ys,
@@ -891,11 +980,15 @@ impl Eval<'_> {
                                         _ => None,
                                     }
                                 },
-                            )?;
+                            ) {
+                                return Err(self.meter.cursor.capture(err.into()));
+                            }
                         }
                         self.meter.visit()?;
+                        self.meter.cursor.leave();
                         self.meter.live = base;
                         if count.is_some() {
+                            self.meter.cursor.leave();
                             self.locals.pop();
                         }
                     }
@@ -931,6 +1024,14 @@ pub(super) fn test_visits(n: u64) -> Result<()> {
         ..Meter::default()
     };
     m.visit()
+}
+#[cfg(test)]
+pub(super) fn test_limits() -> [Error; 3] {
+    [
+        test_visits(wire::limit_named("rule_visits") + 1).unwrap_err(),
+        Meter::default().extra(u64::MAX).unwrap_err(),
+        Meter::default().hold(u64::MAX).unwrap_err(),
+    ]
 }
 #[cfg(test)]
 pub(super) fn test_expression(e: &Expr) -> Result<()> {
@@ -970,7 +1071,7 @@ mod tests {
         assert_eq!(arity(&Int(65536), &[]), Ok(65536));
         assert_eq!(
             arity(&Power(constant(2), constant(-1)), &[]),
-            Err(invalid())
+            Err(invalid().site(RuleSite::Check("power exponent")))
         );
         let bad = Box::new(Mod(constant(1), constant(0)));
         let yes = Box::new(Equal(constant(1), constant(1)));
@@ -981,19 +1082,30 @@ mod tests {
         use Expr::*;
         let end = |n| Count(Box::new(Range(Box::new(Int(n)))));
         assert_eq!(arity(&end(256), &[]), Ok(256));
-        assert_eq!(arity(&end(257), &[]), Err(limit()));
+        assert_eq!(
+            arity(&end(257), &[]),
+            Err(limit().site(RuleSite::Range).site(RuleSite::Child(0)))
+        );
         assert_eq!(
             arity(
                 &Count(Box::new(List(ExprType::Int, vec![Int(1); 257]))),
                 &[]
             ),
-            Err(limit())
+            Err(limit()
+                .site(RuleSite::Check("list"))
+                .site(RuleSite::Child(0)))
         );
-        assert_eq!(arity(&Local(0), &[]), Err(invalid()));
-        assert_eq!(arity(&Setting(0), &[]), Err(invalid()));
+        assert_eq!(
+            arity(&Local(0), &[]),
+            Err(invalid().site(RuleSite::Check("local")))
+        );
+        assert_eq!(
+            arity(&Setting(0), &[]),
+            Err(invalid().site(RuleSite::Check("setting")))
+        );
         assert_eq!(
             arity(&Add(Box::new(Int(i64::MAX)), Box::new(Int(1))), &[]),
-            Err(invalid())
+            Err(invalid().site(RuleSite::Check("add")))
         );
         let over = Product(Box::new(List(
             ExprType::Int,
@@ -1006,7 +1118,10 @@ mod tests {
         let view_groups = |n| List(vec![List(vec![Digit(Box::new(int(n)), Box::new(int(1)))])]);
         assert!(view(&view_groups(0), &List(vec![int(0)])).is_ok());
         assert!(view(&view_groups(2), &List(vec![int(2)])).is_ok());
-        assert_eq!(view(&view_groups(3), &List(vec![int(2)])), Err(invalid()));
+        assert_eq!(
+            view(&view_groups(3), &List(vec![int(2)])),
+            Err(invalid().site(RuleSite::Check("view span")))
+        );
     }
     fn closed() -> Eval<'static> {
         Eval {
@@ -1037,10 +1152,21 @@ mod tests {
             assert_eq!(env.eval(&cond), Ok(truth(expected)));
         }
         for cond in [And(yes(), bad_flag()), Or(no(), bad_flag())] {
-            assert_eq!(env.eval(&cond), Err(invalid()));
+            assert_eq!(
+                env.eval(&cond),
+                Err(invalid()
+                    .site(RuleSite::Check("mod divisor"))
+                    .site(RuleSite::Child(1))
+                    .site(RuleSite::Child(1)))
+            );
         }
         assert_eq!(arity(&Choose(no(), bad(), n(1)), &[]), Ok(1));
-        assert_eq!(arity(&Choose(yes(), bad(), n(1)), &[]), Err(invalid()));
+        assert_eq!(
+            arity(&Choose(yes(), bad(), n(1)), &[]),
+            Err(invalid()
+                .site(RuleSite::Check("mod divisor"))
+                .site(RuleSite::Child(1)))
+        );
     }
 
     #[test]
@@ -1064,7 +1190,7 @@ mod tests {
             assert_eq!(
                 view(&groups, &source),
                 if step == 2 {
-                    Err(invalid())
+                    Err(invalid().site(RuleSite::Check("view span")))
                 } else {
                     Ok(vec![int(2)])
                 }
@@ -1098,7 +1224,18 @@ mod tests {
                     if x == 2 {
                         answer.unwrap();
                     } else {
-                        assert_eq!(answer, Err(invalid()));
+                        let check = if matches!(bad, Find(..)) {
+                            "find"
+                        } else {
+                            "stride index"
+                        };
+                        let e = invalid().site(RuleSite::Check(check));
+                        let expected = if matches!(condition, Choose(..)) {
+                            e.site(RuleSite::Child(2))
+                        } else {
+                            e.site(RuleSite::Child(0)).site(RuleSite::Child(1))
+                        };
+                        assert_eq!(answer, Err(expected));
                     }
                 }
             }
@@ -1146,7 +1283,10 @@ mod tests {
             Ok(List((1..=3).map(|x| List(vec![int(x)])).collect()))
         );
         assert_eq!(env.locals, vec![int(1)]);
-        assert_eq!(env.eval(&Local(1)), Err(invalid()));
+        assert_eq!(
+            env.eval(&Local(1)),
+            Err(invalid().site(RuleSite::Check("local")))
+        );
     }
 
     #[test]
@@ -1172,7 +1312,7 @@ mod tests {
                     if s == 1 {
                         Ok(vec![int(2)])
                     } else {
-                        Err(invalid())
+                        Err(invalid().site(RuleSite::Check("view span")))
                     }
                 );
             }
@@ -1200,7 +1340,7 @@ mod tests {
         settings[0] = Some(Setting::Number(DType::Bool, vec![0]));
         assert_eq!(
             arity(&choice, &settings),
-            Err(error("PortMismatch", "open count"))
+            Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
         );
     }
 
@@ -1238,7 +1378,12 @@ mod tests {
             let expected = if hit == 513 {
                 Ok(false)
             } else {
-                Err(invalid())
+                Err(invalid()
+                    .site(RuleSite::Check("mod divisor"))
+                    .site(RuleSite::Child(1))
+                    .site(RuleSite::Scalar(1))
+                    .site(RuleSite::Round(hit as usize))
+                    .site(RuleSite::Instruction(instructions.len())))
             };
             assert_eq!(
                 check(&program, std::slice::from_ref(&key), &outputs, &settings),
@@ -1280,7 +1425,12 @@ mod tests {
                 std::slice::from_ref(&input),
                 &[Some(Setting::Axes(vec![3]))]
             ),
-            Err(invalid())
+            Err(invalid()
+                .site(RuleSite::Check("at index"))
+                .site(RuleSite::Child(1))
+                .site(RuleSite::Iteration(0))
+                .site(RuleSite::Child(0))
+                .site(RuleSite::Reduction))
         );
         let matmul = meaning("core.tensor/matmul@1").unwrap().bytes();
         assert_eq!(

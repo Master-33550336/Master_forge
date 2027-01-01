@@ -282,7 +282,7 @@ fn arity_needs_a_closed_count() {
     let open = Some(Setting::Length(Dim::Length(0)));
     assert_eq!(
         table::arity(&Expr::Setting(0), &[open]),
-        Err(error("PortMismatch", "open count"))
+        Err(error("PortMismatch", "open count").site(RuleSite::Check("open count")))
     );
 }
 
