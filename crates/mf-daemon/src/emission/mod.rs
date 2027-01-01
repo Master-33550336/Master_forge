@@ -1,5 +1,7 @@
 //! Source generators. Generated code is data here.
 
+mod graphs;
+pub use graphs::{F32Vector, Initializer, Lowering, Node, Onnx, Source, StableHlo, Target};
 mod scalar;
 mod scan;
 pub use scalar::{RustPackage, rust};

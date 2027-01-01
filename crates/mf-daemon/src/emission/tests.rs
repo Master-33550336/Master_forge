@@ -235,3 +235,69 @@ fn scalar_source_is_repeatable_and_checked_before_reads() {
         }
     }
 }
+
+#[test]
+fn named_state_graphs_keep_prefill_and_operand_order() {
+    use super::{Lowering, Source, Target};
+    let d = two_tap(7, 5);
+    let plan = super::plan(&d).unwrap();
+    for target in [Target::Onnx, Target::StableHlo, Target::Rust] {
+        assert!(target.supports(&d).is_ok());
+        let package = target.emit(&plan, 100_000).unwrap();
+        assert_eq!(target.emit(&plan, 100_000).unwrap(), package);
+        assert!(target.emit(&plan, 0).is_err());
+        match package {
+            Source::Onnx(graph) => {
+                assert_eq!(graph.opset, 18);
+                assert_eq!(graph.prefill.words, &[0; 20]);
+                assert_eq!(graph.prefill.name, "state_out");
+                assert_eq!(graph.inputs[0].name, "state_in");
+                assert_eq!(graph.outputs[0].name, "state_out");
+                assert_eq!(graph.outputs[1].name, "output");
+                assert_eq!(graph.inputs[1].width, 5);
+                assert_eq!(
+                    graph.nodes.iter().map(|n| n.op).collect::<Vec<_>>(),
+                    ["Mul", "Add", "Div", "Identity", "Identity"]
+                );
+                assert_eq!(graph.nodes[1].args, ["v3", "state_in"]);
+                assert_eq!(graph.nodes[3].args, ["frame"]);
+                assert_eq!(graph.nodes[4].args, ["v6"]);
+                assert_eq!(graph.rounds, 7);
+                assert!(!graph.reverse);
+            }
+            Source::StableHlo(graph) => {
+                assert!(graph.module.contains("func.func @prefill("));
+                assert!(
+                    graph.module.contains(
+                        "func.func @step(%state_in: tensor<5xf32>, %frame: tensor<5xf32>"
+                    )
+                );
+                assert!(graph.module.contains("stablehlo.add %v3, %state_in"));
+                assert!(graph.module.contains("return %state_out, %output"));
+                assert_eq!(graph.rounds, 7);
+            }
+            Source::Rust(package) => assert_eq!(package, super::rust(&plan, 100_000).unwrap()),
+        }
+    }
+}
+
+#[test]
+fn graph_words_and_direction_are_preserved() {
+    use super::{Lowering, Source, Target};
+    let mut d = two_tap(0, 1);
+    d.regions[1].rows[1].attributes.settings[3] = Some(Setting::Number(DType::Bool, vec![1]));
+    d.regions[0].rows[0].attributes.settings[0] =
+        Some(Setting::Literal((-0f32).to_le_bytes().into()));
+    let p = super::plan(&d).unwrap();
+    let Source::StableHlo(h) = Target::StableHlo.emit(&p, 5000).unwrap() else {
+        panic!()
+    };
+    assert!(h.reverse && h.rounds == 0);
+    assert!(h.module.contains("0x00000080"));
+    assert!(Target::StableHlo.emit(&p, h.module.len() - 1).is_err());
+    let Source::Onnx(g) = Target::Onnx.emit(&p, 5000).unwrap() else {
+        panic!()
+    };
+    assert!(g.reverse && g.rounds == 0);
+    assert_eq!(g.initializers[0].words, (-0f32).to_le_bytes());
+}
