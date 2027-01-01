@@ -1,0 +1,38 @@
+version = 1
+
+[record]
+ComparisonRequest = """
+candidate:ProgramRef reference:ProgramRef policy:bytes generator_version:u32
+seed:u64 cases:+ComparisonCase"""
+
+[tuple]
+ComparisonCase = "case:u64 repeat:u32 workload:ComparisonWorkload run:ComparisonRun"
+ComparisonWorkload = """
+id:text op:text t:u64 d:u64 c:u64 dtype:text device:text implementation:text
+population:*ComparisonParameter"""
+ComparisonParameter = "key:text value:ComparisonPopulation"
+ComparisonRun = """
+subject:text attempt:u64 epoch:u64 input:text reference:text carry:text
+provenance:text evaluator:text"""
+
+[sum]
+ComparisonPopulation = "Number:f64 Bounds:*f64 Categories:*text"
+
+# Command.object is the blob ObjectId of the complete versioned record.
+# Use plain BLAKE3-256 over u64_le(16), ASCII "mf-object/1 blob",
+# u64_le(record byte length) and the record bytes, in that order.
+# policy is the raw Policy::definition() from policy/definition.toml, one
+# byte per code point in the J1 definition, never the UTF-8 of that text.
+# It supplies the policy id, revision and ordered outputs with their checks.
+#
+# Decode: generator_version must be nonzero. Require strictly increasing
+# numeric (case, repeat) pairs and, within each workload, strictly increasing
+# population keys by UTF-8 bytes. Preserve bounds and category list order.
+# The cases list count is the plan count. Each J1 Run takes its workload
+# from workload.id and its complete seeds list is [seed].
+#
+# At admission verify the policy bytes against the reviewed definition.
+# Resolve run.subject and run.reference as the J1 execution names for the
+# candidate and reference respectively. Check both against their ProgramRef
+# bindings, including both schedule and program identities. Check every run
+# and workload before use. Captures and trusted evidence arrive separately.
