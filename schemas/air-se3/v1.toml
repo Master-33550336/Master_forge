@@ -45,6 +45,7 @@ view_algorithm = "nan-canonical/1"
 view_projection = "nan-as-a-fact/1"
 code = "BLAKE3-256, plain mode, over the exact bytes"
 
+# proof_steps is a trial limit, measured before frozen.
 [limit]
 text = 1024
 rule_text = 4096
@@ -71,6 +72,7 @@ rule_items = 256
 rule_operations = 4194304
 rule_visits = 2097152
 rule_live_bytes = 1048576
+proof_steps = 1048576
 faults = 16
 commuting_pairs = 256
 promises = 28561
@@ -921,7 +923,7 @@ when = "Element variables, unit classes or lengths do not follow the order of fi
 phase = 4
 name = "DefinitionInvalid"
 reason = "rule"
-when = "A table is untyped or incomplete, has a reference to a slot that does not exist, or a view that may read outside its operand."
+when = "A rule is untyped or incomplete, refers to an absent slot, or a reached nonempty view reads outside its operand on an admitted assignment under section 6.6.1."
 [[refusal]]
 phase = 4
 name = "DefinitionInvalid"
@@ -1000,12 +1002,122 @@ when = "A signature port has a floor where none is allowed or a floor that is no
 phase = 4
 name = "LimitExceeded"
 reason = "count or length"
-when = "A metadata list or shape generated while checking a definition exceeds rule_items, including in a repeat or emit count."
+when = "A reached generated metadata list or shape exceeds rule_items on an admitted assignment under section 6.6.1, including in either count."
 [[refusal]]
 phase = 4
 name = "PortMismatch"
 reason = "count"
-when = "A repeat or emit count in a definition is zero, exceeds results or disagrees with the rule."
+when = "A repeat or emit count is outside 1 through results, the counts disagree with the signature, or the body data yield count disagrees with the required data arity under section 6.6.1, excluding all token ports and including fixed results without a counted emit."
+[[refusal]]
+phase = 4
+name = "RuleSettingOverflow"
+reason = "setting"
+when = "A reached integer setting read cannot be represented as i64."
+[[refusal]]
+phase = 4
+name = "RuleItemOverflow"
+reason = "setting item"
+when = "A member of a reached numbers setting read cannot be represented as i64."
+[[refusal]]
+phase = 4
+name = "NegativeRangeEnd"
+reason = "range end"
+when = "A reached range end is negative."
+[[refusal]]
+phase = 4
+name = "RuleIndexOutside"
+reason = "at index"
+when = "A reached at index is not a position in its list."
+[[refusal]]
+phase = 4
+name = "StrideIndexOutside"
+reason = "stride index"
+when = "A reached stride index is not a position in its list."
+[[refusal]]
+phase = 4
+name = "RuleValueNotFound"
+reason = "find"
+when = "A reached find has no matching item."
+[[refusal]]
+phase = 4
+name = "RuleAddOverflow"
+reason = "add"
+when = "The result of a reached add is outside i64."
+[[refusal]]
+phase = 4
+name = "RuleSubtractOverflow"
+reason = "sub"
+when = "The result of a reached sub is outside i64."
+[[refusal]]
+phase = 4
+name = "RuleDivisorInvalid"
+reason = "mod divisor"
+when = "The divisor of a reached mod is less than one."
+[[refusal]]
+phase = 4
+name = "NegativeExponent"
+reason = "power exponent"
+when = "The exponent of a reached power is negative."
+[[refusal]]
+phase = 4
+name = "RulePowerOverflow"
+reason = "power result"
+when = "A reached power with a nonnegative exponent has a result outside i64."
+[[refusal]]
+phase = 4
+name = "NegativeBitField"
+reason = "bits field"
+when = "The field of a reached bits is negative."
+[[refusal]]
+phase = 4
+name = "NegativeBitStart"
+reason = "bits start"
+when = "The starting bit of a reached bits is negative."
+[[refusal]]
+phase = 4
+name = "NegativeBitCount"
+reason = "bits count"
+when = "The count of a reached bits is negative."
+[[refusal]]
+phase = 4
+name = "BitStartOutside"
+reason = "bits start"
+when = "After the sign checks of a reached bits, the starting bit is 64 or greater, even for a count of zero."
+[[refusal]]
+phase = 4
+name = "BitCountOutside"
+reason = "bits count"
+when = "After the sign and start checks of a reached bits, the count exceeds 64 minus the starting bit."
+[[refusal]]
+phase = 4
+name = "NegativeDigitExtent"
+reason = "digit extent"
+when = "The extent of a reached digit is negative."
+[[refusal]]
+phase = 4
+name = "NegativeDigitStep"
+reason = "digit step"
+when = "The step of a reached digit is negative."
+[[refusal]]
+phase = 4
+name = "NegativeGivenAxis"
+reason = "gives axis"
+when = "A reached gives produces a negative axis length."
+[[refusal]]
+phase = 4
+name = "NegativeReductionLength"
+reason = "reduction length"
+when = "A reached reduction length is negative."
+[[refusal]]
+phase = 4
+name = "EmptyRuleDomain"
+reason = "no assignment"
+when = "Section 6.6.1 proves that the signature admits no assignment."
+[[refusal]]
+phase = 4
+name = "LimitExceeded"
+reason = "definition proof"
+when = "Checking one definition would exceed proof_steps in section 6.6.1."
 [[refusal]]
 phase = 5
 name = "Unsupported"
@@ -1015,7 +1127,12 @@ when = "An operation or a form this profile does not hold."
 phase = 5
 name = "PortMismatch"
 reason = "count"
-when = "Another number of operands, results, children or settings than the signature gives, or a repeat or emit count outside 1 through results."
+when = "Another number of operands, results, children or settings than the signature gives, or a repeat or emit count at row step 5 has no value, lies outside 1 through results or disagrees with the required arity."
+[[refusal]]
+phase = 5
+name = "PortMismatch"
+reason = "open count"
+when = "At row step 5 a repeat or emit count remains an open expression under section 5.7."
 [[refusal]]
 phase = 5
 name = "PortMismatch"

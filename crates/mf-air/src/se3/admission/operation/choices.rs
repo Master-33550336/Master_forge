@@ -103,26 +103,7 @@ impl Choices {
             Some(OperandRule::One(p)) => elements(p),
             _ => vec![],
         };
-        let inputs: Vec<_> = if tag(rule) == 3 {
-            let emit = items(field(arg(rule, 0), 1)).last().ok_or_else(invalid)?;
-            items(arg(emit, 1))
-                .map(|a| {
-                    let k = arg(a, 0);
-                    if tag(a) == 0 {
-                        let i = unsigned(k) as usize;
-                        if i >= sig.operands.len() {
-                            vec![Concrete(DType::U32)]
-                        } else {
-                            operand(i)
-                        }
-                    } else {
-                        vec![Concrete(decode::dtype(k))]
-                    }
-                })
-                .collect()
-        } else {
-            (0..sig.operands.len()).map(operand).collect()
-        };
+        let inputs = super::body_inputs(rule, sig.operands.len(), operand)?;
         let outputs = sig
             .results
             .iter()
