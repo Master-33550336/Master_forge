@@ -124,51 +124,76 @@ fn verify(request: &mut Message, response: &Message) -> Result<(), Error> {
     }
 }
 
+// A local transport failure carries an error source. A peer's explicit
+// refusal or a malformed frame must reach the caller unchanged.
+fn disconnected(status: &tonic::Status) -> bool {
+    use std::error::Error;
+    use tonic::Code;
+    status.source().is_some()
+        && matches!(
+            status.code(),
+            Code::Cancelled | Code::Unknown | Code::Internal | Code::Unavailable
+        )
+}
+
 pub(crate) async fn call(
     directory: &Path,
     mut body: Message,
     mut emit: impl FnMut(&Message) -> io::Result<()>,
 ) -> Result<(), Error> {
-    let mut session = connect(directory).await?;
     let (feature, id) = match &body {
         Message::Submit(intent) => (SUBMIT, intent.request),
         Message::Watch { .. } => (WATCH, RequestId::from_raw(2)),
         Message::GetView { .. } => (VIEW, RequestId::from_raw(2)),
         _ => return Err("Unsupported command. Check the client version".into()),
     };
-    if !session.features.contains(&feature) {
-        return Err("Command unavailable on this service. Check the negotiated features".into());
-    }
-    let timeout = Limits::default().deadline();
-    let mut req = Request::new(Frame {
-        request: id,
-        body: body.clone(),
-    });
-    req.metadata_mut().insert_bin(SESSION, session.nonce);
-    let mut accept = |frame: Frame| -> Result<(), Error> {
-        if frame.request != id {
-            return Err("Response belongs to a different request".into());
+    loop {
+        let mut session = connect(directory).await?;
+        if !session.features.contains(&feature) {
+            return Err(
+                "Command unavailable on this service. Check the negotiated features".into(),
+            );
         }
-        verify(&mut body, &frame.body)?;
-        emit(&frame.body)?;
-        Ok(())
-    };
-    let client = &mut session.client;
-    if feature == WATCH {
+        let timeout = Limits::default().deadline();
+        let mut req = Request::new(Frame {
+            request: id,
+            body: body.clone(),
+        });
+        req.metadata_mut().insert_bin(SESSION, session.nonce);
+        let mut accept = |frame: Frame| -> Result<(), Error> {
+            if frame.request != id {
+                return Err("Response belongs to a different request".into());
+            }
+            verify(&mut body, &frame.body)?;
+            emit(&frame.body)?;
+            Ok(())
+        };
+        let client = &mut session.client;
+        if feature != WATCH {
+            let reply = if feature == SUBMIT {
+                tokio::time::timeout(timeout, client.submit(req)).await??
+            } else {
+                tokio::time::timeout(timeout, client.get_view(req)).await??
+            };
+            return accept(reply.into_inner());
+        }
         let mut stream = tokio::time::timeout(timeout, client.watch(req))
             .await??
             .into_inner();
-        while let Some(frame) = tokio::time::timeout(timeout, stream.message()).await?? {
-            accept(frame)?;
+        // Resume only after delivering a verified event on this connection.
+        // Each reconnect negotiates a new nonce and starts at that exact cursor.
+        let mut delivered = false;
+        loop {
+            match tokio::time::timeout(timeout, stream.message()).await? {
+                Ok(Some(frame)) => {
+                    accept(frame)?;
+                    delivered = true;
+                }
+                Ok(None) => return Ok(()),
+                Err(status) if delivered && disconnected(&status) => break,
+                Err(status) => return Err(status.into()),
+            }
         }
-        Ok(())
-    } else {
-        let reply = if feature == SUBMIT {
-            tokio::time::timeout(timeout, client.submit(req)).await??
-        } else {
-            tokio::time::timeout(timeout, client.get_view(req)).await??
-        };
-        accept(reply.into_inner())
     }
 }
 
@@ -181,6 +206,20 @@ mod tests {
         assert!(peer_allowed(501, Some(501)));
         assert!(!peer_allowed(501, Some(502)));
         assert!(!peer_allowed(501, None));
+    }
+
+    #[test]
+    fn explicit_errors_are_not_disconnects() {
+        for status in [
+            tonic::Status::permission_denied("revoked"),
+            tonic::Status::unavailable("recovery only"),
+            tonic::Status::internal("bad frame"),
+            tonic::Status::unknown("request failed"),
+        ] {
+            assert!(!disconnected(&status));
+        }
+        let lost = io::Error::from(io::ErrorKind::BrokenPipe);
+        assert!(disconnected(&tonic::Status::from_error(Box::new(lost))));
     }
 
     #[test]
