@@ -978,3 +978,93 @@ fn dynamic_call_publishes_only_after_both_results_match() {
         }
     }
 }
+
+// Exercise the local source interface. This signature has no registration.
+fn prefix_checks() -> mf_air::inspection::v3_types::Checks {
+    let mut sig = indices();
+    sig.operands[0] = OperandRule::One(rule(ty(&[3])));
+    sig.results.truncate(1);
+    sig.lengths = vec![vec![builtin("prefix", 0, Fault::ShapeMismatch)]];
+    let result = vector(Dim::Length(0));
+    let scope = Scope {
+        lengths: vec![Length::Fresh(range(3))],
+        ..Default::default()
+    };
+    let checks = sig
+        .bind(&[ty(&[3]), ty(&[])], &[result], &[], &scope)
+        .unwrap();
+    assert!(checks.can_stop());
+    checks
+}
+
+#[test]
+fn prefix_checks_before_allocation_with_and_without_a_reader() {
+    let checks = prefix_checks();
+    let data = [8, 5, 3];
+    for live in [false, true] {
+        for k in [-1, 0, 2, 3, 4] {
+            let args = [ints(&[3], &data), ints(&[], &[k])];
+            let mut visits = 0;
+            let values = run_producer(&checks, &args, &[], &[], |name, selected| {
+                visits += 1;
+                assert_eq!(name, "prefix");
+                assert_eq!(selected.len(), 1);
+                let Number::Int(n) = selected[0].data[0] else {
+                    panic!("expected an integer length")
+                };
+                Ok(n as i64)
+            });
+            assert_eq!(visits, 1);
+            if !(0..=3).contains(&k) {
+                assert_eq!(values.unwrap_err(), Error::ShapeMismatch);
+                continue;
+            }
+            let n = values.unwrap().extent(&Dim::Length(0)).unwrap();
+            assert_eq!(n, Some(k as i64));
+            if live {
+                let y = prefix(&args[0], &args[1]).unwrap();
+                assert_eq!(y.ty, Type::Array(Element::I32, vec![k as usize]));
+                assert_eq!(y.data, ints(&[k as usize], &data[..k as usize]).data);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dead_prefix_in_a_map_stops_at_the_negative_lane() {
+    let mut seen = vec![];
+    let out = run_control(
+        Control::Map { sliced: 1, axis: 0 },
+        &[ints(&[3], &[2, -1, 1]), ints(&[3], &[8, 5, 3])],
+        &[Type::Array(Element::I32, vec![3])],
+        &[child(vec![ty(&[]), ty(&[3])], vec![ty(&[])])],
+        |_, j, frame| {
+            seen.push(j);
+            prefix(&frame[1], &frame[0])?;
+            Ok(vec![frame[0].clone()])
+        },
+    );
+    assert_eq!(out.unwrap_err(), Error::ShapeMismatch);
+    assert_eq!(seen, [0, 1]);
+}
+
+#[test]
+fn exact_positions_extents_and_reduction_edges() {
+    for n in [0, 2, 3] {
+        let x = positions(n).unwrap();
+        assert_eq!(x.ty, Type::Array(Element::I64, vec![n as usize]));
+        let expected: Vec<_> = (0..n).map(|i| Number::Int(i.into())).collect();
+        assert_eq!(x.data.as_ref(), expected);
+    }
+    for n in [0, 4] {
+        let width = extent(&Dim::Literal(n), &[]).unwrap();
+        assert_eq!(width.data.as_ref(), [Number::Int(n.into())]);
+    }
+    let z = Tensor::floats(vec![2], [-0.0, 0.0]);
+    let Number::Float(best) = reduce_max(&z, &[0]).unwrap().data[0] else {
+        panic!("expected a float maximum")
+    };
+    assert_eq!(best.to_bits(), 0);
+    let empty = Tensor::floats(vec![0], []);
+    assert_eq!(reduce_max(&empty, &[0]).unwrap_err(), Error::EmptyAxis);
+}

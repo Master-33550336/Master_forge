@@ -53,7 +53,8 @@ def main():
     with TemporaryFile() as direct, TemporaryFile() as local, TemporaryFile() as mixed:
         for name in ('inputs', 'cross', 'whole', 'registration', 'views', 'generated'):
             generate(direct, name)
-        for name in ('counts', 'binders', 'boundaries', 'stages', 'local_rows', 'uses', 'scenario_checks'):
+        for name in ('counts', 'binders', 'boundaries', 'stages', 'local_rows', 'uses',
+                     'scenario_checks', 'expressions'):
             generate(local, name)
         for name in ('definitions', 'readers'):
             generate(mixed, name)
