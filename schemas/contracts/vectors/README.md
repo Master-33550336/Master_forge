@@ -1,9 +1,11 @@
 # Contract byte vectors
 
-Run `python3 -B tools/contract-vectors/generate.py` from the repository root.
-Use `--write` to replace the two JSON Lines files after a schema change.
+Run `python3 -I -B tools/contract-vectors/generate.py` from the repository root.
+Use `--write` to replace the JSON Lines files after a schema change.
 This needs Python 3.11+, a C compiler and the locked blake3 crate in the
 Cargo cache. It fetches nothing and calls no product code.
+
+## positive.jsonl and negative.jsonl
 
 Each row names its `record` and has a unique `id`. Decode `hex` as one
 complete record. Positive rows must decode to `value` and encode back to
@@ -21,7 +23,33 @@ Reject every negative row. Its `source` names the positive row before
 mutation. The `path` locates the changed part and `reason` describes the
 expected failure. Readers need no particular diagnostic wording.
 
-The generator checks all family digests against the parent directory's
-`digests.txt`. A separate reader checks framing, coverage, scalar and local
-Decode rules. These examples test bytes only. Opaque fields use synthetic
-data. Admission, authority, execution and proofs require separate checks.
+The reader checks framing, coverage, scalars and local Decode rules.
+Opaque fields use synthetic data. Decode alone establishes no authority.
+
+## delivery-admission.jsonl
+
+For each `case`, decode both `baseline_hex` and `mutated_hex` as `record`.
+Only `field` changes. Check `disposition` at admission with the baseline
+binding and the following fixture state. The generator checks the bytes
+and the single change. It does not run a dispatcher or recipient.
+
+* The six `change_*` cases compare with a verified baseline event. Record
+  the difference and withhold the response. For `same_id_other_bytes`
+  the recipient has already applied the baseline occurrence.
+* The dispatcher and recipient are pinned. For `comparison_query` the
+  replacement dispatcher names the comparison execution. The operation
+  is a live query. For `comparison_dispatch` it is a publish request.
+* Fence and lease 1 have expired. Fence and lease 2 are current. The
+  next contiguous position is 1. A gap cannot advance the continuation.
+* Recovery references stand for fixture objects. The changed evidence
+  points only to a worker report. The changed settlement has no final
+  settlement behind it. In `retry_new_draw` the replacement keys point
+  to the state after another draw. Keep unresolved work pending.
+
+## policy-id.jsonl
+
+`definition_hex` holds raw bytes captured from `Policy::definition()`.
+The two checker examples in `tests/revisions.rs` are p@1 with flag f
+and p@200 with continuous x and token outputs t and z. Use the raw bytes
+with `schema_digest` to reproduce `policy_id` under `w1 policy/1`.
+The generator checks both published digest lists before writing vectors.
