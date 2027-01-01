@@ -4,7 +4,7 @@ from hashlib import sha256
 from itertools import cycle
 import struct
 
-from schema import FAMILY, FIELDS, KINDS, LITERALS, cases, digest, frame
+from schema import FAMILY, FIELDS, KINDS, LITERALS, version, cases, digest, frame
 
 
 def encode(t, value, path='', replace=None):
@@ -29,7 +29,7 @@ def encode(t, value, path='', replace=None):
         label, target = cases(t)[tag]
         return struct.pack('<I', tag) + frame(part(target, v, label) for v in args)
     if kind in ('tuple', 'record'):
-        header = [(t + '@1').encode()] if kind == 'record' else []
+        header = [version(t)] if kind == 'record' else []
         return frame(header + [part(k, value[n], n) for n, k in FIELDS[t]])
     if t in ('digest', 'handle', 'uuid', 'bytes'):
         return bytes.fromhex(value.removeprefix('0x'))
@@ -61,6 +61,10 @@ def scalar(t, path):
 def samples(t, hashes, path):
     if t == 'Arithmetic':
         path = t
+    if t == 'DirectoryIdentity':
+        # Only the platform tag differs, including for high-bit file IDs.
+        return [dict(platform=[platform], device=0xf1234567, file=0xfedcba9889abcdef)
+                for platform in ('Unix', 'Windows')]
     if t == 'Codec':
         return [{'name': r + '@1', 'schema': '0x' + hashes[FAMILY[r]].hex()}
                 for r in ('WorkerEffect', 'WorkerContinuation')]

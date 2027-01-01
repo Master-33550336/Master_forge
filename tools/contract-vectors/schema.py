@@ -27,6 +27,11 @@ for filename, data in FILES.items():
                 FIELDS[name] = [part.partition(':')[::2] for part in spec.split()]
 
 
+def version(t):
+    aliases = {'PreviewRecord': 'Preview', 'ConsentRecord': 'Consent'}
+    return (aliases.get(t, t) + '@1').encode()
+
+
 def cases(t):
     return [('Absent', ''), ('Present', t[1:])] if t.startswith('?') else FIELDS[t]
 
@@ -51,7 +56,8 @@ def primitive():
 #include "blake3.h"
 void derive(const char *ctx, const void *data, size_t len, uint8_t *out) {
     blake3_hasher h;
-    blake3_hasher_init_derive_key(&h, ctx);
+    if (ctx) blake3_hasher_init_derive_key(&h, ctx);
+    else blake3_hasher_init(&h);
     blake3_hasher_update(&h, data, len);
     blake3_hasher_finalize(&h, out, 32);
 }
@@ -66,11 +72,14 @@ void derive(const char *ctx, const void *data, size_t len, uint8_t *out) {
         return derive
 
 
-def digest(context, *parts):
-    data = frame(parts)
+def blake3(data, context=None):
     out = ctypes.create_string_buffer(32)
-    primitive()(context.encode(), data, len(data), out)
+    primitive()(context, data, len(data), out)
     return out.raw
+
+
+def digest(context, *parts):
+    return blake3(frame(parts), context.encode())
 
 
 def fingerprints():

@@ -8,7 +8,7 @@ from pathlib import Path
 if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from schema import BASE, FIELDS, KINDS, LITERALS, cases
+from schema import BASE, FIELDS, KINDS, LITERALS, version, cases
 
 
 def require(ok, reason):
@@ -88,7 +88,7 @@ def read(t, raw, coverage, site):
     if KINDS.get(t) in ('record', 'tuple'):
         parts = fields(raw)
         if KINDS[t] == 'record':
-            require(parts and parts.pop(0) == (t + '@1').encode(), 'version')
+            require(parts and parts.pop(0) == version(t), 'version')
         require(len(parts) == len(FIELDS[t]), 'field count')
         obj = {k: child(kind, part, (t, k)) for (k, kind), part in zip(FIELDS[t], parts)}
         local_checks(t, obj)
