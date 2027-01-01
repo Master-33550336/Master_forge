@@ -67,7 +67,14 @@ def defects(t, v, path):
     elif t == 'text':
         yield 'utf8', 'utf8', b'\xc0\x80'
     elif t in LITERALS:
-        yield 'literal', 'literal', v.upper().encode()
+        changed = v.upper() if v.upper() != v else v.lower()
+        if changed != v:
+            yield 'literal', 'literal', changed.encode()
+        # Mutate a numeric setting or version suffix without changing its width.
+        if v[-1:].isdecimal():
+            digit = int(v[-1])
+            other = digit - 1 if digit > 4 else digit + 1
+            yield 'digit', 'literal', (v[:-1] + str(other)).encode()
 
 
 def local(t, obj):
@@ -108,7 +115,8 @@ def refusals(t, positives):
         value = row['value']
         for kind, item, path, site in walk(t, value):
             # Keep the split case separate from the existing text mutation.
-            by_field = kind[0] in '?%+' or site == ('DataSource', 'split')
+            by_field = (kind[0] in '?%+' or site == ('DataSource', 'split')
+                        or (site and site[0] == 'ParquetProfile'))
             target = '.'.join(site) if by_field else kind
             for case, reason, bad in defects(kind, item, path):
                 label = target + '.' + case

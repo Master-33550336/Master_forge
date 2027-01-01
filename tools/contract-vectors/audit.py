@@ -174,6 +174,17 @@ def check_refusals(negative):
     labels = {row['id'] for row in negative}
     required = {'DataManifest.Quarantine.extra', 'DataManifest.Quarantine.short',
                 'DataManifest.DataSource.split.utf8', 'DataManifest.DataSource.split.missing'}
+    # Check each setting independently, including repeated literals and flags.
+    for name, kind in FIELDS['ParquetProfile']:
+        prefix = f'ParquetProfile.ParquetProfile.{name}.'
+        if kind == 'false':
+            required.update(prefix + error for error in ('short', 'long', 'invalid'))
+        else:
+            value = LITERALS[kind]
+            if any(c.isalpha() for c in value):
+                required.add(prefix + 'literal')
+            if any(c.isdigit() for c in value):
+                required.add(prefix + 'digit')
     targets = set()
     for t, kind in KINDS.items():
         if kind == 'record':
