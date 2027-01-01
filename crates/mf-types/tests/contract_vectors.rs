@@ -98,7 +98,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1202);
+    assert_eq!(ids.len(), 1204);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
