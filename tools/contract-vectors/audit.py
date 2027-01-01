@@ -2,8 +2,13 @@
 import json
 import math
 import struct
+import sys
+from pathlib import Path
 
-from schema import FIELDS, KINDS, LITERALS, cases
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from schema import BASE, FIELDS, KINDS, LITERALS, cases
 
 
 def require(ok, reason):
@@ -140,7 +145,7 @@ def audit(positive, negative, encode):
 
 def check_refusals(negative):
     labels = {row['id'] for row in negative}
-    required = set()
+    required = {'DataManifest.Quarantine.extra', 'DataManifest.Quarantine.short'}
     targets = set()
     for t, kind in KINDS.items():
         if kind == 'record':
@@ -153,7 +158,20 @@ def check_refusals(negative):
             for error in {'%': ['duplicate', 'descending'], '?': ['tag', 'bare', 'payload'],
                           '+': ['empty']}.get(k[:1], []):
                 targets.add((t + '.' + name, error))
-    require(required <= labels, f'missing record tests {required - labels}')
+    require(required <= labels, f'missing refusal tests {required - labels}')
     actual = {label.split('.', 1)[1] for label in labels}
     missing = {t + '.' + error for t, error in targets} - actual
     require(not missing, f'missing rejection tests {missing}')
+
+
+if __name__ == '__main__':
+    from examples import encode
+
+    def rows(name):
+        path = BASE / 'vectors' / (name + '.jsonl')
+        return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+    positive, negative = rows('positive'), rows('negative')
+    audit(positive, negative, encode)
+    check_refusals(negative)
+    print(f'{len(positive)} positive, {len(negative)} negative')

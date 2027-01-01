@@ -35,6 +35,10 @@ def defects(t, v, path):
             yield 'count', 'excessive count', b'\xff' * 8 + raw[8:]
             yield 'length', 'impossible length', raw[:8] + b'\xff' * 8 + raw[16:]
             yield 'trailing', 'trailing byte', raw + b'\x00'
+    elif t == 'Quarantine':
+        shard = encode('digest', v['shard'])
+        yield 'extra', 'field count', frame([shard, bytes(32)])
+        yield 'short', 'width', frame([shard[:-1]])
     elif t.startswith('?') or KINDS.get(t) == 'sum':
         raw = encode(t, v)
         yield 'tag', 'unknown tag', struct.pack('<I', len(cases(t))) + frame([])
