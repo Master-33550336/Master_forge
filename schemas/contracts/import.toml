@@ -2,7 +2,11 @@ version = 1
 
 [record]
 ImportRequest = "source:ImportInput toolchain:digest"
-ImportResult = "outcome:ImportOutcome"
+ImportResult = "outcome:ImportOutcome actual_toolchain:digest"
+
+# Bind the recorded interpreter path and exact package versions used by
+# the worker, including on denial. A mismatch with ImportRequest.toolchain
+# requires Denied with a named reason. Keep the detailed record at the worker.
 
 [sum]
 ImportInput = "Torch:TraceInput Jaxpr:TraceInput Onnx:bytes StableHlo:bytes Package:bytes"
