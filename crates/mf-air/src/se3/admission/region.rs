@@ -316,6 +316,5 @@ pub(super) fn check(
     if reading.is_some() {
         numbering.check(b)?;
     }
-    drop(sources);
     Ok(summary)
 }
