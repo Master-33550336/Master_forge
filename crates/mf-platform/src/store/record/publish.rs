@@ -70,7 +70,7 @@ impl Store {
         buckets: &mut BTreeSet<std::path::PathBuf>,
     ) -> store::Result<VerifiedObject> {
         let path = self.files.path(spec.expected);
-        self.files.reserve(spec, ceiling)?;
+        self.files.reserve_part(spec, ceiling)?;
         let bucket = path.parent().unwrap();
         if !bucket.try_exists().map_err(io_error)? {
             buckets.insert(bucket.to_owned());

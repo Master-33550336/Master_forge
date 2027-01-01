@@ -30,8 +30,32 @@ pub(super) struct Files {
     /// first use and again after a collection, a failed publication or a use
     /// that seems too large.
     pub(super) used: Option<u64>,
-    /// The limit of the last reservation.
-    quota: u64,
+    /// Keep the source of the limit through the last peak check.
+    limit: Limit,
+}
+
+#[derive(Clone, Copy)]
+enum Limit {
+    Domain(u64),
+    Reservation(u64),
+}
+
+impl Limit {
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Domain(n) | Self::Reservation(n) => n,
+        }
+    }
+
+    fn exceeded(self) -> Diagnostic {
+        match self {
+            Self::Domain(_) => full(),
+            Self::Reservation(_) => error(
+                53,
+                "The upload exceeded its storage reservation. The published store is unchanged. Reserve more space for the upload.",
+            ),
+        }
+    }
 }
 
 /// The storage held by one file or folder. A missing one holds nothing.
@@ -201,7 +225,7 @@ impl Files {
                     objects: lease.objects.clone(),
                     incoming: lease.incoming.clone(),
                     used: None,
-                    quota: 0,
+                    limit: Limit::Domain(0),
                 },
                 true,
             ));
@@ -268,7 +292,7 @@ impl Files {
             objects,
             incoming,
             used: None,
-            quota: 0,
+            limit: Limit::Domain(0),
         })
     }
 
@@ -298,7 +322,7 @@ impl Files {
     }
 
     /// The use with these new bytes and with the folders as they are now, given
-    /// the use and the folders before. It is an error beyond the quota.
+    /// the use and the folders before. It is an error beyond the active limit.
     fn grown(
         &self,
         used: Option<u64>,
@@ -311,8 +335,8 @@ impl Files {
             .saturating_sub(before)
             .saturating_add(self.folders(id)?)
             .saturating_add(bytes);
-        if used > self.quota {
-            return Err(full());
+        if used > self.limit.bytes() {
+            return Err(self.limit.exceeded());
         }
         Ok(Some(used))
     }
@@ -333,8 +357,22 @@ impl Files {
     /// Return the absolute ceiling for the per-upload peak checks.
     pub(super) fn reserve_uploads(
         &mut self,
-        mut specs: impl Iterator<Item = ObjectSpec>,
+        specs: impl Iterator<Item = ObjectSpec>,
         quota: u64,
+    ) -> Result<u64> {
+        self.reserve_under(specs, Limit::Domain(quota))
+    }
+
+    /// Each part must still fit within the batch that was admitted.
+    pub(super) fn reserve_part(&mut self, spec: ObjectSpec, ceiling: u64) -> Result<()> {
+        self.reserve_under(std::iter::once(spec), Limit::Reservation(ceiling))
+            .map(drop)
+    }
+
+    fn reserve_under(
+        &mut self,
+        mut specs: impl Iterator<Item = ObjectSpec>,
+        limit: Limit,
     ) -> Result<u64> {
         let unit = mf_os::storage_unit(&self.incoming).map_err(io_error)?;
         let growth = specs
@@ -342,24 +380,24 @@ impl Files {
                 let bytes = spec.length.get().checked_next_multiple_of(unit)?;
                 sum.checked_add(bytes)?.checked_add(unit.checked_mul(4)?)
             })
-            .ok_or_else(full)?;
-        let used = self.room(growth, quota)?;
+            .ok_or_else(|| limit.exceeded())?;
+        let used = self.room(growth, limit)?;
         Ok(used + growth)
     }
 
-    /// Check that this growth fits the quota and the volume, and give the use
+    /// Check that this growth fits the active limit and the volume, and give the use
     /// before it.
-    fn room(&mut self, growth: u64, quota: u64) -> Result<u64> {
-        let fits = |used: u64| used.checked_add(growth).is_some_and(|n| n <= quota);
+    fn room(&mut self, growth: u64, limit: Limit) -> Result<u64> {
+        let fits = |used: u64| used.checked_add(growth).is_some_and(|n| n <= limit.bytes());
         // The trash may have been swept since the last measure.
         let used = match self.used.filter(|&used| fits(used)) {
             Some(used) => used,
             None => self.measure()?,
         };
         self.used = Some(used);
-        self.quota = quota;
+        self.limit = limit;
         if !fits(used) {
-            return Err(full());
+            return Err(limit.exceeded());
         }
         if growth > mf_os::free_bytes(&self.incoming).map_err(io_error)? {
             return Err(volume_full());
@@ -393,7 +431,7 @@ impl Files {
             growing += u64::from(!folder.try_exists().map_err(io_error)?);
         }
         let unit = mf_os::storage_unit(&domain).map_err(io_error)?;
-        let used = self.room(growing * unit, quota)?;
+        let used = self.room(growing * unit, Limit::Domain(quota))?;
         let before = folders()?;
         // Unknown again until this move has ended well.
         self.used = None;
@@ -558,8 +596,8 @@ impl Files {
                 Ok(object)
             }
             Err(e) => {
-                // Beyond the quota, take back what this upload brought.
-                if e.code == full().code {
+                // Undo the upload for either limit.
+                if e.code == self.limit.exceeded().code {
                     let bucket = dest.parent().unwrap();
                     if moved {
                         fs::remove_file(&dest).map_err(io_error)?;

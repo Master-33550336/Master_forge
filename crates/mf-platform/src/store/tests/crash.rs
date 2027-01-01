@@ -1213,6 +1213,7 @@ fn record_reserves_all_uploads_before_staging() {
     publication::reset_events();
     let err = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap_err();
     assert_eq!(err.code.get(), 6008);
+    assert!(err.message.contains("domain quota"));
     publication::assert_sync_count(Path::new("before stage"), 0);
     assert_unchanged(&mut s, Head::EMPTY, before);
     s.db.execute("UPDATE domain SET quota_bytes=?", [limit as i64])
@@ -1394,4 +1395,20 @@ fn record_upload_reservation_stops_growth_with_spare_quota() {
         err.message,
         "The upload exceeded its storage reservation. The published store is unchanged. Reserve more space for the upload."
     );
+}
+
+#[test]
+fn record_reservation_checks_each_remaining_upload() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let before = s.files.measure().unwrap();
+    let unit = mf_os::storage_unit(&root.0).unwrap();
+    // Earlier parts left one byte less than the last upload needs.
+    let ceiling = before + 5 * unit - 1;
+    assert!(ceiling < s.quota().unwrap());
+    let err = s.files.reserve_part(blob(), ceiling).unwrap_err();
+    assert_eq!(err.code.get(), 6053);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+    s.files.reserve_part(blob(), ceiling + 1).unwrap();
 }
