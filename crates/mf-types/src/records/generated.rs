@@ -311,6 +311,56 @@ structure!(FiniteResponse, Some(FiniteResponse::NAME), 3,
     answers: Vec<FiniteAnswer>,
 );
 
+structure!(ComparisonCase, None, 4,
+    case: u64,
+    repeat: u32,
+    workload: ComparisonWorkload,
+    run: ComparisonRun,
+);
+
+structure!(ComparisonWorkload, None, 9,
+    id: String,
+    op: String,
+    t: u64,
+    d: u64,
+    c: u64,
+    dtype: String,
+    device: String,
+    implementation: String,
+    population: Vec<ComparisonParameter>,
+);
+
+structure!(ComparisonParameter, None, 2,
+    key: String,
+    value: ComparisonPopulation,
+);
+
+structure!(ComparisonRun, None, 8,
+    subject: String,
+    attempt: u64,
+    epoch: u64,
+    input: String,
+    reference: String,
+    carry: String,
+    provenance: String,
+    evaluator: String,
+);
+
+alternatives!(ComparisonPopulation,
+    0 => Number(v: f64),
+    1 => Bounds(v: Vec<f64>),
+    2 => Categories(v: Vec<String>),
+);
+
+structure!(ComparisonRequest, Some(ComparisonRequest::NAME), 7,
+    candidate: ProgramRef,
+    reference: ProgramRef,
+    policy: Box<[u8]>,
+    generator_version: u32,
+    seed: u64,
+    cases: NonEmpty<ComparisonCase>,
+);
+
 structure!(RegionChoice, None, 6,
     region: [u8; 32],
     pathway: String,
@@ -1814,6 +1864,7 @@ messages!(
     Slot => CLAIMS_SCHEMA,
     FiniteRequest => CLAIMS_SCHEMA,
     FiniteResponse => CLAIMS_SCHEMA,
+    ComparisonRequest => COMPARISON_SCHEMA,
     CompileRequest => COMPILE_SCHEMA,
     CompilePlan => COMPILE_SCHEMA,
     CompileResult => COMPILE_SCHEMA,
