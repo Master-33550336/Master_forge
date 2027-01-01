@@ -655,12 +655,11 @@ impl Signature {
         body: Option<&RowSources>,
     ) -> Result<Checks> {
         let mut out = Checks::default();
-        let mut produced = BTreeSet::new();
+        let mut produced = BTreeMap::new();
         let mut declared = Scope {
             lengths: vec![Length::Open(None); self.lengths.len()],
             constraints: self.constraints.clone(),
         };
-        let mut owners = BTreeMap::new();
         for (i, sites) in self.lengths.iter().enumerate() {
             let k = i as u64;
             let [site] = sites.as_slice() else {
@@ -705,8 +704,8 @@ impl Signature {
                         let n = body
                             .and_then(|b| b.producer(*row, *result, path))
                             .ok_or_else(err)?;
-                        if !produced.insert(n) {
-                            return Err(MULTIPLE.at(k, sites));
+                        if let Some(first) = produced.insert(n, &sites[0]) {
+                            return Err(MULTIPLE.at(k, &[first.clone(), sites[0].clone()]));
                         }
                         out.producers.push((
                             k,
@@ -728,29 +727,6 @@ impl Signature {
                             return Err(err());
                         }
                         declared.lengths[i] = Length::Fresh(range.clone());
-                    }
-                    // The registered producer supplies the value even
-                    // when no result exposes a bare axis for it.
-                    for (j, actual) in results.iter().enumerate() {
-                        let rule = match self.results.as_slice() {
-                            [repeat @ ResultRule::Repeat(..)] => Some(repeat),
-                            rules => rules.get(j),
-                        };
-                        if let Some(p) = rule.and_then(ResultRule::first) {
-                            p.ty.walk_axes(|path, x| {
-                                if x == &Dim::Length(k)
-                                    && let Dim::Length(n) = actual.axis(path)?
-                                    && matches!(
-                                        caller.lengths.get(index(*n)?),
-                                        Some(Length::Fresh(_))
-                                    )
-                                {
-                                    out.receive(&mut owners, k, *n)
-                                        .map_err(|_| MULTIPLE.at(k, sites))?;
-                                }
-                                Ok(())
-                            })?;
-                        }
                     }
                     out.local.insert(k);
                     Dim::Length(LOCAL + k)
@@ -783,6 +759,32 @@ impl Signature {
             return Err(COUNT);
         }
         let pairs = self.pairs(args, results)?;
+        // Walk each result once, even with many independent producers.
+        // A bare fresh name receives the value. Other axes are checks.
+        if !out.local.is_empty() {
+            let mut owners = BTreeMap::new();
+            for (j, actual) in results.iter().enumerate() {
+                let rule = match self.results.as_slice() {
+                    [repeat @ ResultRule::Repeat(..)] => Some(repeat),
+                    rules => rules.get(j),
+                };
+                if let Some(p) = rule.and_then(ResultRule::first) {
+                    p.ty.walk_axes(|path, x| {
+                        if let Dim::Length(k) = x
+                            && out.local.contains(k)
+                            && let Ok(Dim::Length(n)) = actual.axis(path)
+                            && matches!(caller.lengths.get(index(*n)?), Some(Length::Fresh(_)))
+                            && let Err(e) = out.receive(&mut owners, *k, *n)
+                        {
+                            let first = &self.lengths[index(owners[n])?][0];
+                            let second = &self.lengths[index(*k)?][0];
+                            return Err(e.at(*n, &[first.clone(), second.clone()]));
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
         let mut matcher = Match {
             definition: Some(self),
             ..Default::default()
@@ -826,9 +828,10 @@ impl Signature {
                     for n in end.variables()? {
                         if n < LOCAL {
                             out.required.push(Dim::Length(n));
-                        } else if !matches!(&self.lengths[index(n-LOCAL)?][0],
-                            Source::Fresh(Fresh::Builtin{site:earlier,..}) if earlier<site)
-                        {
+                        } else if !matches!(
+                            self.lengths.get(index(n - LOCAL)?).and_then(|sources|sources.first()),
+                            Some(Source::Fresh(Fresh::Builtin { site: earlier, .. })) if earlier < site
+                        ) {
                             return Err(UNBOUND.at(k, sites));
                         }
                     }
