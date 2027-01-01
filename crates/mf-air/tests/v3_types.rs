@@ -2832,3 +2832,143 @@ fn body_open_ranges_can_read_the_first_bare_yield() {
         }
     }
 }
+
+// Two private producers, with the shared one guarded first. Give sibling
+// children different aliases so using the first child's ledger twice fails.
+fn private_producers(b: &Boundary, shared: u64) -> RowSources<'_> {
+    let mut sig = signature();
+    for k in 0..2 {
+        let first = k == shared;
+        sig.lengths.push(vec![Source::Fresh(Fresh::Builtin {
+            computation: "count".into(),
+            inputs: vec![],
+            range: Range {
+                low: Literal(2),
+                high: Some(Literal(4)),
+            },
+            guard: Guard::WithinRange,
+            fault: if first {
+                Fault::IndexOutside
+            } else {
+                Fault::NotExact
+            },
+            site: if first { 0 } else { 1 },
+        })]);
+    }
+    sig.results = [0, shared, 1]
+        .map(|k| ResultRule::One(port(array(&[Length(k)]))))
+        .to_vec();
+    let names = [0, 1, 2].map(|k| array(&[Length(k)]));
+    let mut rows = b.rows().unwrap();
+    let checked = sig.bind(&[], &names, &[], &b.scope).unwrap();
+    rows.admit(&[], &names, &[], &checked).unwrap();
+    rows
+}
+
+#[test]
+fn private_aliases_keep_equality_and_guard_order_in_every_child() {
+    let scalar = array(&[]);
+    let boolean = tensor(DType::Bool, &[]);
+    let sliced = array(&[Literal(2)]);
+    let b = Boundary {
+        parameters: vec![scalar.clone()],
+        yields: vec![scalar.clone()],
+        scope: Scope {
+            lengths: vec![Declaration::Fresh(fresh_range(10)); 3],
+            constraints: vec![],
+        },
+        entry: vec![],
+    };
+    let pred = Boundary {
+        yields: vec![boolean.clone()],
+        ..b.clone()
+    };
+    let first = private_producers(&b, 1);
+    let second = private_producers(&b, 0);
+    let test = private_producers(&pred, 1);
+    let mut failures = vec![];
+    for (op, args, result, children) in [
+        (Control::Call, vec![scalar.clone()], &scalar, vec![&first]),
+        (
+            Control::Cond,
+            vec![boolean, scalar.clone()],
+            &scalar,
+            vec![&first, &second],
+        ),
+        (
+            Control::Switch,
+            vec![scalar.clone(), scalar.clone()],
+            &scalar,
+            vec![&first, &second],
+        ),
+        (
+            Control::While {
+                carries: 1,
+                maximum: Some(2),
+            },
+            vec![scalar.clone()],
+            &scalar,
+            vec![&test, &second],
+        ),
+        (
+            Control::Map { sliced: 1, axis: 0 },
+            vec![sliced.clone()],
+            &sliced,
+            vec![&first],
+        ),
+        (
+            Control::Scan {
+                carries: 0,
+                sequences: 1,
+                axis: 0,
+                reverse: false,
+            },
+            vec![sliced.clone()],
+            &sliced,
+            vec![&first],
+        ),
+    ] {
+        let c = op
+            .check_row_with_sources(
+                &args,
+                std::slice::from_ref(result),
+                &children,
+                None,
+                &open(0),
+            )
+            .unwrap();
+        assert_eq!(c.children.len(), children.len());
+        for (i, child) in c.children.iter().enumerate() {
+            let (source, alias, other) = if i == 0 { (1, 2, 0) } else { (0, 1, 2) };
+            let outside = Err(Stop::Fault(Fault::IndexOutside));
+            for (case, values, expected) in [
+                (
+                    "conflict",
+                    vec![(source, 2), (alias, 3), (other, 2)],
+                    Err(Stop::Fault(Fault::ShapeMismatch)),
+                ),
+                ("alias guard", vec![(alias, 1), (other, 2)], outside),
+                ("guard order", vec![(other, 1), (alias, 1)], outside),
+                (
+                    "second guard",
+                    vec![(alias, 2), (other, 1)],
+                    Err(Stop::Fault(Fault::NotExact)),
+                ),
+                ("alias only", vec![(alias, 2), (other, 3)], Ok(())),
+                (
+                    "agreement",
+                    vec![(source, 2), (alias, 2), (other, 3)],
+                    Ok(()),
+                ),
+            ] {
+                let actual = child.run_with_fresh(&[], &values);
+                if actual != expected {
+                    failures.push(format!(
+                        "{op:?} child {i} {case}: got {actual:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
