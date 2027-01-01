@@ -155,13 +155,12 @@ fn decoded(i: &Json, e: &Json) -> &'static str {
         .flat_map(|word| bytes(word).into_iter().rev())
         .collect();
     assert_eq!(numeric(&words), bytes(&i["numeric_hex"]));
-    assert_eq!(layout.dtype, "f64");
-    if layout.shape == [bits.len() as u64] {
-        assert!(e["reason"].is_null());
-        "Accepted"
-    } else {
-        assert_eq!(e["reason"], "shape");
+    let reason = layout.rejection_reason("f64", &[bits.len() as u64]);
+    assert_eq!(e["reason"], json!(reason));
+    if reason.is_some() {
         "Rejected"
+    } else {
+        "Accepted"
     }
 }
 
@@ -282,9 +281,9 @@ fn source(i: &Json, e: &Json) -> &'static str {
                 assert_eq!(bytes(&row["normalized_hex"]), normalized);
                 if let SchemaKind::Numeric(layout) = &schema
                     && let FrameKind::TextLines(Some(names)) = &frame
-                    && layout.shape != [names.0.len() as u64]
+                    && let Some(why) = layout.rejection_reason("f64", &[names.0.len() as u64])
                 {
-                    ("Rejected", Some("shape"))
+                    ("Rejected", Some(why))
                 } else {
                     keys.push(*blake3::hash(&normalized).as_bytes());
                     ("Accepted", None)
@@ -393,5 +392,5 @@ fn admission_matches_each_recipe_vector() {
         };
         assert_eq!(result, row["disposition"], "{case}");
     }
-    assert_eq!(cases.len(), 69);
+    assert_eq!(cases.len(), 72);
 }
