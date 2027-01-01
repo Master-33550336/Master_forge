@@ -2,12 +2,18 @@
 //! Malformed stage fixtures are test failures, never expected refusals.
 use super::*;
 
-fn value(kind: &str, hex: &str) -> Vec<u8> {
+mod uses;
+
+fn unhex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2));
-    let bytes = (0..hex.len())
+    (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn value(kind: &str, hex: &str) -> Vec<u8> {
+    let bytes = unhex(hex);
     assert_eq!(Value::read(kind, &bytes).unwrap().encode(), bytes);
     bytes
 }
@@ -248,6 +254,7 @@ fn check(site: &str, args: &[&str]) -> Result<()> {
         ..Default::default()
     };
     match site {
+        "split" => uses::split(args)?,
         "closure" => exchange::replay_closure(&value("exchange", args[0]))?,
         "counted" => {
             let sig = decode::signature(&value("signature", args[0]));
@@ -465,10 +472,14 @@ fn local_corpus() {
         let [name, "local", site, want, args @ ..] = &*line.split('\t').collect::<Vec<_>>() else {
             panic!("malformed test line")
         };
-        let got = check(site, args).map_or_else(
-            |e| format!("{}/{}", e.name, e.reason),
-            |()| "accept".to_owned(),
-        );
+        let got = if *site == "rotate" {
+            uses::rotate(args)
+        } else {
+            check(site, args).map_or_else(
+                |e| format!("{}/{}", e.name, e.reason),
+                |()| "accept".to_owned(),
+            )
+        };
         println!("{name}\t{want}\t{got}");
         mismatches += usize::from(got != *want);
         total += 1;
