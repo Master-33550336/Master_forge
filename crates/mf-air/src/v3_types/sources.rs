@@ -1,10 +1,14 @@
 //! Source availability is checked in submitted order, including dead rows.
-//! Version 1 has no operation that can supply a fresh length.
+//! Each region owns its own ledger. Only a successful row publishes lengths.
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct RowSources<'a> {
     scope: &'a Scope,
+    next: u64,
     constants: super::control::Constants,
+    supplied: BTreeSet<u64>,
+    producers: BTreeMap<(u64, u64, Vec<u64>), u64>,
 }
 impl Scope {
     pub fn rows(&self) -> Result<RowSources<'_>> {
@@ -12,33 +16,33 @@ impl Scope {
     }
     pub fn rows_with_entry(&self, entry: &[Constraint]) -> Result<RowSources<'_>> {
         self.validate(entry)?;
-        Ok(RowSources {
-            scope: self,
-            constants: Default::default(),
-        })
-    }
-    /// A completed region, including any unused declarations, must have
-    /// a source for each slot. Check rows first to preserve error order.
-    pub(super) fn require_open(&self) -> Result<()> {
-        if let Some(k) = self
+        let supplied = self
             .lengths
             .iter()
-            .position(|l| matches!(l, Length::Fresh(_)))
-        {
-            return Err(UNBOUND.at(k as u64, &[]));
-        }
-        Ok(())
+            .enumerate()
+            .filter_map(|(i, l)| matches!(l, Length::Open(_)).then_some(i as u64))
+            .collect();
+        Ok(RowSources {
+            scope: self,
+            next: 0,
+            constants: Default::default(),
+            supplied,
+            producers: BTreeMap::new(),
+        })
     }
-    pub(super) fn check_sources(
-        &self,
+}
+impl RowSources<'_> {
+    pub fn admit(
+        &mut self,
         args: &[Type],
         results: &[Type],
         settings: &[Option<Setting>],
         checks: &Checks,
     ) -> Result<()> {
+        let mut new = BTreeMap::new();
         let available = |d: &Dim| -> Result<()> {
             for k in d.variables()? {
-                if !matches!(self.lengths.get(index(k)?), Some(Length::Open(_))) {
+                if !self.supplied.contains(&k) {
                     return Err(UNBOUND.at(k, &[]));
                 }
             }
@@ -52,25 +56,48 @@ impl Scope {
                 available(d)?;
             }
         }
+        // A Result source, like an operand, must have a value before
+        // this row can propose any fresh lengths.
         for d in &checks.required {
             available(d)?;
         }
-        for t in results {
-            t.walk_axes(|_, d| available(d))?;
+        for &(producer, k) in &checks.fresh {
+            if self.supplied.contains(&k) || new.insert(k, producer).is_some() {
+                return Err(MULTIPLE.at(k, &[]));
+            }
+            let Some(Length::Fresh(range)) = self.scope.lengths.get(index(k)?) else {
+                return Err(UNBOUND.at(k, &[]));
+            };
+            available(&range.low)?;
+            if let Some(h) = &range.high {
+                available(h)?;
+            }
         }
-        Ok(())
-    }
-}
-impl RowSources<'_> {
-    pub fn admit(
-        &mut self,
-        args: &[Type],
-        results: &[Type],
-        settings: &[Option<Setting>],
-        checks: &Checks,
-    ) -> Result<()> {
-        self.scope.check_sources(args, results, settings, checks)?;
+        let mut found = BTreeSet::new();
+        let mut places = vec![];
+        for (i, t) in results.iter().enumerate() {
+            t.walk_axes(|path, d| {
+                if let Dim::Length(k) = d
+                    && let Some(&producer) = new.get(k)
+                {
+                    found.insert(*k);
+                    places.push(((self.next, i as u64, path.to_vec()), producer));
+                }
+                for k in d.variables()? {
+                    if !self.supplied.contains(&k) && !new.contains_key(&k) {
+                        return Err(UNBOUND.at(k, &[]));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(&k) = new.keys().find(|k| !found.contains(k)) {
+            return Err(UNBOUND.at(k, &[]));
+        }
+        self.next = self.next.checked_add(1).ok_or(LIMIT)?;
         self.constants.merge(checks.constants);
+        self.producers.extend(places);
+        self.supplied.extend(new.into_keys());
         Ok(())
     }
     /// Run after state links and before checking key uses.
@@ -82,6 +109,16 @@ impl RowSources<'_> {
         self.constants.tokens()
     }
     pub fn finish(&self) -> Result<()> {
-        self.scope.require_open()
+        for i in 0..self.scope.lengths.len() as u64 {
+            if !self.supplied.contains(&i) {
+                return Err(UNBOUND.at(i, &[]));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<(u64, u64)> {
+        self.producers
+            .get(&(row, result, path.to_vec()))
+            .map(|&k| (row, k))
     }
 }

@@ -1120,8 +1120,10 @@ fn empty_fresh_ranges_are_refused_on_calls_even_when_unused() {
     );
     let checks = child.bind(&[array(&[Literal(2)])], &[array(&[])]).unwrap();
     assert!(checks.can_stop());
-    assert!(checks.guards.is_empty());
-    assert_eq!(checks.run(&[]), Ok(()));
+    assert_eq!(checks.run_entry(&[]), Ok(()));
+    assert!(checks.run_with_fresh(&[], &[]).is_err());
+    assert_eq!(checks.run_with_fresh(&[], &[(1, 2)]), Ok(()));
+    assert!(checks.run_with_fresh(&[], &[(1, 3)]).is_err());
 }
 
 #[test]

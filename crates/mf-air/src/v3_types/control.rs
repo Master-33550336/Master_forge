@@ -151,8 +151,10 @@ impl Control {
         let mut out = Checks::default();
         match (self, children) {
             (Call, [child]) => {
-                let check = child.bind_ports(args, results)?;
+                let check = child.bind_ports(args, results, caller)?;
                 out.call = true;
+                out.fresh.clone_from(&check.fresh);
+                out.local.clone_from(&check.local);
                 out.children.push(check);
             }
             (Cond | Switch, branches)
@@ -180,7 +182,7 @@ impl Control {
                     return Err(SHAPE);
                 }
                 for child in branches {
-                    let checks = child.bind_ports(rest, results)?;
+                    let checks = child.bind_ports(rest, results, None)?;
                     out.children.push(checks);
                 }
                 out.stops = *self == Switch;
@@ -220,8 +222,9 @@ impl Control {
                     },
                     vec![],
                 );
-                out.children.push(test.bind_ports(&ordinary, &[boolean])?);
-                out.children.push(body.bind_ports(args, results)?);
+                out.children
+                    .push(test.bind_ports(&ordinary, &[boolean], None)?);
+                out.children.push(body.bind_ports(args, results, None)?);
                 out.stops = true;
             }
             _ => return Err(COUNT),
@@ -235,9 +238,9 @@ impl Control {
         for child in &out.children {
             child.sources()?;
             out.required.extend_from_slice(&child.required);
-        }
-        if let Some(scope) = caller {
-            scope.check_sources(args, results, &[], &out)?;
+            if *self != Call && child.exports {
+                return Err(MULTIPLE);
+            }
         }
         if *self == Switch && literal.is_some_and(|i| i < 0 || i >= children.len() as i128) {
             return Err(Refusal::new("SwitchIndexOutside", "index"));
@@ -317,7 +320,7 @@ impl Checks {
             same(x, y, self)?;
         }
         self.constants.record(&args[end..]);
-        let checks = body.bind_ports(&params, &yields)?;
+        let checks = body.bind_ports(&params, &yields, None)?;
         self.children.push(checks);
         Ok(())
     }

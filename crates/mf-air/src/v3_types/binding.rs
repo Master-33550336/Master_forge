@@ -3,8 +3,9 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-// Reserve symbols above the 65,536 caller slots for unresolved child
-// lengths during port comparison. They never survive source admission.
+// In the transient substitution only, place local variables beyond the
+// schema's 65,536 caller slots. They are never serialized or looked up in
+// caller lengths. A producer supplies them on return.
 const LOCAL: u64 = 65536;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -13,36 +14,56 @@ pub struct Checks {
     pub guards: Vec<(Constraint, Fault)>,
     /// Entry guards run only on visits to this child.
     pub children: Vec<Checks>,
+    /// (producer, receiving name), once per distinct name.
+    pub fresh: Vec<(u64, u64)>,
+    pub(super) exports: bool,
     pub(super) call: bool,
+    scope: bool,
+    producers: Vec<(u64, Producer)>,
     pub(super) stops: bool,
     pub(super) constants: super::control::Constants,
     pub(super) required: Vec<Dim>,
     pub(super) source_error: Option<Refusal>,
+    pub(super) local: BTreeSet<u64>,
     // A product limit never creates a strict edge.
     shapes: Vec<Vec<Dim>>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Producer {
+    Builtin {
+        computation: String,
+        inputs: Vec<u64>,
+        range: Range,
+        fault: Fault,
+    },
+    Body {
+        row: u64,
+        binder: u64,
+    },
+}
+
+mod visit;
+pub use visit::VisitLengths;
+
 impl Checks {
     pub fn can_stop(&self) -> bool {
-        self.stops || !self.guards.is_empty() || self.children.iter().any(Self::can_stop)
-    }
-    pub fn run(&self, lengths: &[i64]) -> std::result::Result<(), Stop> {
-        for shape in &self.shapes {
-            Dim::specialise(shape, lengths)?;
-        }
-        for (constraint, fault) in &self.guards {
-            constraint.enforce(lengths, *fault)?;
-        }
-        // A call always visits its child. Other controls check each
-        // selected child when entering it.
-        if self.call {
-            self.children.first().ok_or(COUNT)?.run(lengths)?;
-        }
-        Ok(())
+        self.stops
+            || !self.producers.is_empty()
+            || !self.guards.is_empty()
+            || self.children.iter().any(Self::can_stop)
     }
     pub(super) fn scope_limits(scope: &Scope) -> Result<Self> {
-        let mut checks = Self::default();
-        for length in &scope.lengths {
-            if let Length::Open(Some(r)) = length {
+        let mut checks = Self {
+            scope: true,
+            ..Self::default()
+        };
+        for (i, length) in scope.lengths.iter().enumerate() {
+            if matches!(length, Length::Fresh(_)) {
+                let k = i as u64;
+                checks.local.insert(k);
+                checks.fresh.push((k, k));
+            }
+            if let Length::Open(Some(r)) | Length::Fresh(r) = length {
                 r.keep_products(&mut checks)?;
             }
         }
@@ -55,6 +76,35 @@ impl Checks {
         if let Some(e) = &self.source_error {
             return Err(e.clone());
         }
+        Ok(())
+    }
+    fn receive(&mut self, owners: &mut BTreeMap<u64, u64>, k: u64, n: u64) -> Result<()> {
+        match owners.get(&n) {
+            Some(&other) if other != k => return Err(MULTIPLE.at(n, &[])),
+            Some(_) => (),
+            None => {
+                owners.insert(n, k);
+                self.fresh.push((k, n));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn receiving_ranges(&mut self, caller: &Scope) -> Result<()> {
+        for (k, n) in self.fresh.clone() {
+            let Some(Length::Fresh(r)) = caller.lengths.get(index(n)?) else {
+                return Err(UNBOUND);
+            };
+            self.range_guard(LOCAL + k, r)?;
+        }
+        Ok(())
+    }
+    fn range_guard(&mut self, k: u64, range: &Range) -> Result<()> {
+        range.check()?;
+        range.keep_products(self)?;
+        self.guards.push((
+            Constraint::Within(Dim::Length(k), range.clone()),
+            Fault::ShapeMismatch,
+        ));
         Ok(())
     }
     pub(super) fn shape(&mut self, dims: &[Dim]) -> Result<()> {
@@ -341,40 +391,53 @@ impl Boundary {
     }
     pub fn check_root(&self) -> Result<()> {
         self.scope.validate(&self.entry)?;
-        self.scope.require_open()?;
         let mut supplied = BTreeSet::new();
         for ty in &self.parameters {
             ty.walk_axes(|_, x| {
+                for k in x.variables()? {
+                    if matches!(
+                        self.scope.lengths.get(index(k)?).ok_or(DANGLING)?,
+                        Length::Fresh(_)
+                    ) {
+                        return Err(UNBOUND.at(k, &[]));
+                    }
+                }
                 if let Dim::Length(k) = x {
                     supplied.insert(*k);
                 }
                 Ok(())
             })?;
         }
-        for i in 0..self.scope.lengths.len() {
-            if !supplied.contains(&(i as u64)) {
+        for (i, l) in self.scope.lengths.iter().enumerate() {
+            if !matches!(l, Length::Fresh(_)) && !supplied.contains(&(i as u64)) {
                 return Err(UNBOUND.at(i as u64, &[]));
             }
         }
         Ok(())
     }
     pub fn bind(&self, args: &[Type], results: &[Type]) -> Result<Checks> {
-        let out = self.bind_ports(args, results)?;
+        let out = self.bind_ports(args, results, None)?;
         out.sources()?;
         Ok(out)
     }
-    pub(super) fn bind_ports(&self, args: &[Type], results: &[Type]) -> Result<Checks> {
+    pub(super) fn bind_ports(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        caller: Option<&Scope>,
+    ) -> Result<Checks> {
         if self.parameters.len() != args.len() || self.yields.len() != results.len() {
             return Err(COUNT);
         }
         self.scope.validate(&self.entry)?;
-        self.scope.require_open()?;
         let pairs = self
             .parameters
             .iter()
             .zip(args)
             .chain(self.yields.iter().zip(results));
         let mut bound = vec![None; self.scope.lengths.len()];
+        let mut owners = BTreeMap::new();
+        let mut inputs = BTreeSet::new();
         let mut out = Checks::default();
         for (i, (formal, actual)) in pairs.clone().enumerate() {
             actual.walk_axes(|_, d| {
@@ -382,30 +445,55 @@ impl Boundary {
                 if variables.iter().any(|&n| n >= LOCAL) {
                     return Err(DANGLING);
                 }
+                if i < args.len() {
+                    inputs.extend(variables);
+                }
                 Ok(())
             })?;
             formal.walk_axes(|path, x| {
                 for k in x.variables()? {
                     let slot = bound.get_mut(index(k)?).ok_or(DANGLING)?;
-                    if !matches!(x, Dim::Length(_)) || slot.is_some() {
+                    let fresh = matches!(self.scope.lengths[index(k)?], Length::Fresh(_));
+                    if fresh {
+                        if i < args.len() {
+                            out.source_error.get_or_insert(UNBOUND.at(k, &[]));
+                        }
+                        out.exports = true;
+                    }
+                    if !matches!(x, Dim::Length(_)) || (!fresh && slot.is_some()) {
                         continue;
                     }
                     // Constructor and rank failures belong to the ordered
                     // port pass below, before missing sources.
                     let Ok(d) = actual.axis(path) else { continue };
-                    if i >= args.len() {
-                        out.required.push(d.clone());
+                    if fresh {
+                        let Dim::Length(n) = d else { continue };
+                        if inputs.contains(n)
+                            || caller.is_some_and(|scope| {
+                                !matches!(scope.lengths.get(*n as usize), Some(Length::Fresh(_)))
+                            })
+                        {
+                            continue;
+                        }
+                        if let Err(e) = out.receive(&mut owners, k, *n) {
+                            out.source_error.get_or_insert(e);
+                        }
+                    } else {
+                        if i >= args.len() {
+                            out.required.push(d.clone());
+                        }
+                        *slot = Some(d.clone());
                     }
-                    *slot = Some(d.clone());
                 }
                 Ok(())
             })?;
         }
         for (i, d) in bound.into_iter().enumerate() {
             let k = i as u64;
-            let value = match d {
-                Some(x) => x,
-                None => {
+            let value = match (&self.scope.lengths[i], d) {
+                (Length::Fresh(_), _) => Dim::Length(LOCAL + k),
+                (_, Some(x)) => x,
+                (_, None) => {
                     out.source_error.get_or_insert(UNBOUND.at(k, &[]));
                     Dim::Length(LOCAL + k)
                 }
@@ -416,15 +504,28 @@ impl Boundary {
         for (x, y) in pairs {
             matcher.pair(x, y, &mut out)?;
         }
-        for (i, length) in self.scope.lengths.iter().enumerate() {
-            if let Length::Open(Some(r)) = length {
-                let range = r.replace(&|k| out.substitute(k))?;
-                out.predicate(Constraint::Within(out.bindings[i].clone(), range))?;
+        for (i, l) in self.scope.lengths.iter().enumerate() {
+            match l {
+                Length::Open(Some(r)) => {
+                    let range = r.replace(&|k| out.substitute(k))?;
+                    out.predicate(Constraint::Within(out.bindings[i].clone(), range))?;
+                }
+                Length::Fresh(r) => {
+                    let range = r.replace(&|k| out.substitute(k))?;
+                    // Even a private or unused producer must run on this visit.
+                    out.local.insert(i as u64);
+                    out.range_guard(LOCAL + i as u64, &range)?;
+                }
+                _ => (),
             }
         }
         for c in self.entry.iter().chain(&self.scope.constraints) {
             out.predicate(c.replace(&|k| out.substitute(k), 1)?)?;
         }
+        if let Some(caller) = caller {
+            out.receiving_ranges(caller)?;
+        }
+
         Ok(out)
     }
 }
@@ -501,8 +602,8 @@ impl Signature {
         }
         Ok(pairs)
     }
-    /// Settings have had defaults applied. The source ledger checks
-    /// the row after its operation-specific rules.
+    /// Settings have had defaults applied. The caller exposes only lengths
+    /// already in scope and those made at this row.
     pub fn bind(
         &self,
         args: &[Type],
@@ -520,22 +621,50 @@ impl Signature {
         caller: &Scope,
         entry: &[Constraint],
     ) -> Result<Checks> {
+        self.resolve(args, results, settings, caller, entry, None)
+    }
+    pub fn bind_body(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        settings: &[Option<Setting>],
+        caller: &Scope,
+        body: &RowSources,
+    ) -> Result<Checks> {
+        self.bind_body_with_entry(args, results, settings, caller, &[], body)
+    }
+    pub fn bind_body_with_entry(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        settings: &[Option<Setting>],
+        caller: &Scope,
+        entry: &[Constraint],
+        body: &RowSources,
+    ) -> Result<Checks> {
+        body.finish()?;
+        self.resolve(args, results, settings, caller, entry, Some(body))
+    }
+    fn resolve(
+        &self,
+        args: &[Type],
+        results: &[Type],
+        settings: &[Option<Setting>],
+        caller: &Scope,
+        entry: &[Constraint],
+        body: Option<&RowSources>,
+    ) -> Result<Checks> {
         let mut out = Checks::default();
-        // No v1 definition registers a producer. Reject unavailable
-        // sources before multiple sources or any range substitution.
-        for (k, sites) in self.lengths.iter().enumerate() {
-            if sites.is_empty() || sites.iter().any(|site| matches!(site, Source::Fresh(_))) {
-                return Err(UNBOUND.at(k as u64, sites));
-            }
-        }
-        let declared = Scope {
+        let mut produced = BTreeSet::new();
+        let mut declared = Scope {
             lengths: vec![Length::Open(None); self.lengths.len()],
             constraints: self.constraints.clone(),
         };
+        let mut owners = BTreeMap::new();
         for (i, sites) in self.lengths.iter().enumerate() {
             let k = i as u64;
             let [site] = sites.as_slice() else {
-                return Err(MULTIPLE.at(k, sites));
+                return Err(if sites.is_empty() { UNBOUND } else { MULTIPLE }.at(k, sites));
             };
             let err = || UNBOUND.at(k, sites);
             let value = match site {
@@ -571,19 +700,85 @@ impl Signature {
                     };
                     d.clone()
                 }
-                Source::Fresh(_) => return Err(err()),
+                Source::Fresh(producer) => {
+                    if let Fresh::Row { row, result, path } = producer {
+                        let n = body
+                            .and_then(|b| b.producer(*row, *result, path))
+                            .ok_or_else(err)?;
+                        if !produced.insert(n) {
+                            return Err(MULTIPLE.at(k, sites));
+                        }
+                        out.producers.push((
+                            k,
+                            Producer::Body {
+                                row: n.0,
+                                binder: n.1,
+                            },
+                        ));
+                    }
+                    if let Fresh::Builtin {
+                        computation,
+                        inputs,
+                        range,
+                        ..
+                    } = producer
+                    {
+                        if computation.is_empty() || inputs.iter().any(|n| *n >= args.len() as u64)
+                        {
+                            return Err(err());
+                        }
+                        declared.lengths[i] = Length::Fresh(range.clone());
+                    }
+                    // The registered producer supplies the value even
+                    // when no result exposes a bare axis for it.
+                    for (j, actual) in results.iter().enumerate() {
+                        let rule = match self.results.as_slice() {
+                            [repeat @ ResultRule::Repeat(..)] => Some(repeat),
+                            rules => rules.get(j),
+                        };
+                        if let Some(p) = rule.and_then(ResultRule::first) {
+                            p.ty.walk_axes(|path, x| {
+                                if x == &Dim::Length(k)
+                                    && let Dim::Length(n) = actual.axis(path)?
+                                    && matches!(
+                                        caller.lengths.get(index(*n)?),
+                                        Some(Length::Fresh(_))
+                                    )
+                                {
+                                    out.receive(&mut owners, k, *n)
+                                        .map_err(|_| MULTIPLE.at(k, sites))?;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    out.local.insert(k);
+                    Dim::Length(LOCAL + k)
+                }
             };
             if matches!(site, Source::Result { .. }) {
                 out.required.push(value.clone());
             }
             for n in value.variables()? {
-                if n >= caller.lengths.len() as u64 {
+                if !out.local.contains(&k) && n >= caller.lengths.len() as u64 {
                     return Err(err());
                 }
             }
             out.bindings.push(value);
         }
         declared.validate_scope(&[])?;
+        for arg in &self.operands {
+            if let OperandRule::One(p) = arg {
+                p.ty.walk_axes(|_, d| {
+                    for k in d.variables()? {
+                        if out.local.contains(&k) {
+                            return Err(UNBOUND.at(k, &self.lengths[index(k)?]));
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         if self.settings.len() != settings.len() {
             return Err(COUNT);
         }
@@ -614,28 +809,50 @@ impl Signature {
         for c in &self.constraints {
             out.predicate(c.replace(&|k| out.substitute(k), 1)?)?;
         }
+        let mut guards = BTreeMap::new();
+        for (i, sites) in self.lengths.iter().enumerate() {
+            let k = i as u64;
+            if let Source::Fresh(Fresh::Builtin {
+                computation,
+                inputs,
+                range,
+                fault,
+                guard: Guard::WithinRange,
+                site,
+            }) = &sites[0]
+            {
+                let range = range.replace(&|v| out.substitute(v))?;
+                for end in range.ends() {
+                    for n in end.variables()? {
+                        if n < LOCAL {
+                            out.required.push(Dim::Length(n));
+                        } else if !matches!(&self.lengths[index(n-LOCAL)?][0],
+                            Source::Fresh(Fresh::Builtin{site:earlier,..}) if earlier<site)
+                        {
+                            return Err(UNBOUND.at(k, sites));
+                        }
+                    }
+                }
+                range.check()?;
+                range.keep_products(&mut out)?;
+                let producer = Producer::Builtin {
+                    computation: computation.clone(),
+                    inputs: inputs.clone(),
+                    range,
+                    fault: *fault,
+                };
+                if guards.insert(*site, (k, producer)).is_some() {
+                    return Err(UNBOUND.at(k, sites));
+                }
+            }
+        }
+        for (i, (site, (k, producer))) in guards.into_iter().enumerate() {
+            if site != i as u64 {
+                return Err(UNBOUND.at(k, &self.lengths[index(k)?]));
+            }
+            out.producers.push((k, producer));
+        }
+        out.receiving_ranges(caller)?;
         Ok(out)
-    }
-    pub fn bind_body(
-        &self,
-        args: &[Type],
-        results: &[Type],
-        settings: &[Option<Setting>],
-        caller: &Scope,
-        body: &RowSources,
-    ) -> Result<Checks> {
-        self.bind_body_with_entry(args, results, settings, caller, &[], body)
-    }
-    pub fn bind_body_with_entry(
-        &self,
-        args: &[Type],
-        results: &[Type],
-        settings: &[Option<Setting>],
-        caller: &Scope,
-        entry: &[Constraint],
-        body: &RowSources,
-    ) -> Result<Checks> {
-        body.finish()?;
-        self.bind_with_entry(args, results, settings, caller, entry)
     }
 }
