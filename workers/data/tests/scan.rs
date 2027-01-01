@@ -1,3 +1,4 @@
+use mf_data::counts::Row;
 use mf_data::records::{Decoder, Error, FieldSchema, Number, scan};
 use mf_types::{ObjectType, records::Completeness};
 use std::io::{BufReader, Read};
@@ -104,7 +105,7 @@ fn partial_numeric_and_structured_data_never_become_a_complete_source() {
 }
 
 #[test]
-fn limits_schema_mismatch_and_output_failure_abort_the_scan() {
+fn limits_and_output_failure_abort_the_scan() {
     let numeric = Decoder::Numeric {
         dtype: Number::F64,
         shape: &[u64::MAX],
@@ -122,18 +123,77 @@ fn limits_schema_mismatch_and_output_failure_abort_the_scan() {
         scan(b"x\n".as_slice(), Decoder::Utf8, 4, |_| Err(Error::Read)),
         Err(Error::Read)
     ));
+}
+
+#[test]
+fn decoded_wrong_schema_is_rejected_without_a_normalized_payload() {
     let schema = FieldSchema::new(b"single", 1);
     let row = schema
         .encode(ObjectType::BLOB.id_of(b"single"), &[None], 256)
         .unwrap();
     let other = FieldSchema::new(b"other", 1);
-    assert!(matches!(
-        scan(
-            row.as_slice(),
-            Decoder::Structured(&other),
-            256,
-            |_| panic!("wrong schema")
-        ),
-        Err(Error::Schema)
-    ));
+    let mut seen = 0;
+    let report = scan(row.as_slice(), Decoder::Structured(&other), 256, |record| {
+        assert_eq!(record.raw, row);
+        assert_eq!(record.normalized, Err(Error::Schema));
+        assert!(matches!(record.disposition, Row::Rejected(_)));
+        seen += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, 1);
+    assert_eq!(report.totals.framed, 1);
+    assert_eq!(report.totals.rejected, 1);
+    assert_eq!(report.totals.quarantined, 0);
+    assert_eq!(report.totals.accepted, 0);
+}
+
+#[test]
+fn malformed_layout_precedes_schema_rejection_and_all_rows_reconcile() {
+    let id = ObjectType::BLOB.id_of(b"one");
+    let schema = FieldSchema::new(b"one", 1);
+    let good = schema.encode(id, &[None], 256).unwrap();
+    let two = FieldSchema::new(b"one", 2)
+        .encode(id, &[None, None], 256)
+        .unwrap();
+    let wrong = FieldSchema::new(b"else", 1)
+        .encode(ObjectType::BLOB.id_of(b"else"), &[None], 256)
+        .unwrap();
+    let mut malformed = wrong.clone();
+    // The option tag does not decode, even though the schema also differs.
+    malformed[88] = 3;
+    let joined = [good.clone(), two, malformed, wrong, good].concat();
+    let mut seen = Vec::new();
+    let report = scan(
+        joined.as_slice(),
+        Decoder::Structured(&schema),
+        256,
+        |row| {
+            assert!(matches!(
+                (row.ordinal, row.disposition),
+                (0 | 4, Row::Accepted) | (1 | 3, Row::Rejected(_)) | (2, Row::Quarantined(_))
+            ));
+            seen.push((row.ordinal, row.normalized.err()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        seen,
+        [
+            (0, None),
+            (1, Some(Error::FieldCount)),
+            (2, Some(Error::Layout)),
+            (3, Some(Error::Schema)),
+            (4, None)
+        ]
+    );
+    assert_eq!(report.completeness, Completeness::Complete);
+    let t = report.totals;
+    assert_eq!(
+        (t.framed, t.accepted, t.rejected, t.quarantined),
+        (5, 2, 2, 1)
+    );
+    assert_eq!(t.framed, t.accepted + t.rejected + t.quarantined);
+    assert_eq!(t.reasons.0.len(), 3);
 }

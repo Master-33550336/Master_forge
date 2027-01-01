@@ -403,17 +403,16 @@ impl FieldSchema {
         if count(&mut bytes)? != 3 || field(&mut bytes)? != b"fields/1" {
             return Err(Error::Layout);
         }
-        if field(&mut bytes)? != self.id.as_bytes() {
-            return Err(Error::Schema);
-        }
+        let reference: &[u8; 32] = field(&mut bytes)?.try_into().map_err(|_| Error::Layout)?;
         let mut fields = field(&mut bytes)?;
         if !bytes.is_empty() {
             return Err(Error::Layout);
         }
-        if count(&mut fields)? != self.count {
-            return Err(Error::FieldCount);
+        let field_count = count(&mut fields)?;
+        if field_count > fields.len() / 8 {
+            return Err(Error::Layout);
         }
-        for _ in 0..self.count {
+        for _ in 0..field_count {
             let (tag, mut payload) = field(&mut fields)?
                 .split_first_chunk::<4>()
                 .ok_or(Error::Layout)?;
@@ -430,6 +429,14 @@ impl FieldSchema {
         }
         if !fields.is_empty() {
             return Err(Error::Layout);
+        }
+        // Only a fully decoded tuple can fail the declared schema. A
+        // malformed tuple remains quarantined even if the reference differs.
+        if reference != self.id.as_bytes() {
+            return Err(Error::Schema);
+        }
+        if field_count != self.count {
+            return Err(Error::FieldCount);
         }
         Ok(())
     }
@@ -498,13 +505,14 @@ pub enum Decoder<'a> {
     Wine(&'a [&'a str]),
 }
 
-/// Both slices expire together. The sink receives a quarantine reason
-/// instead of a payload for malformed rows, never a partial encoding.
+/// Both slices expire together. A rejected or quarantined row has a reason
+/// and its original bytes, never a partial normalized encoding.
 pub struct Prepared<'a> {
     pub ordinal: u64,
     pub span: Range<u64>,
     pub raw: &'a [u8],
     pub normalized: Result<&'a [u8], Error>,
+    pub disposition: Row<'static>,
 }
 
 pub struct Scan {
@@ -565,8 +573,13 @@ pub fn scan(
                 encoded.as_deref().map_err(|e| *e)
             }
         };
+        // JOIN: O4 ValidationReport reason list.
         let row = match normalized {
             Ok(_) => Row::Accepted,
+            Err(Error::Schema) => Row::Rejected("schema_reference"),
+            Err(Error::FieldCount) if matches!(decoder, Decoder::Structured(_)) => {
+                Row::Rejected("field_count")
+            }
             Err(Error::MalformedText) => Row::Quarantined("invalid_utf8"),
             Err(Error::FieldCount) => Row::Quarantined("field_count"),
             Err(Error::Layout) => Row::Quarantined("invalid_layout"),
@@ -580,6 +593,7 @@ pub fn scan(
             span: frame.span,
             raw: frame.raw,
             normalized,
+            disposition: row,
         })?;
     };
     Ok(Scan {

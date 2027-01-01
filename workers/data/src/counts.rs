@@ -5,6 +5,7 @@ use std::{
     fmt,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row<'a> {
     Accepted,
     Rejected(&'a str),
