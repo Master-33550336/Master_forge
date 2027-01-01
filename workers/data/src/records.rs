@@ -1,0 +1,330 @@
+//! Frame prepared data without changing it. Raw spans refer to the concatenated
+//! source. The duplicate key covers only the normalized payload.
+use mf_types::{ObjectId, ObjectType};
+use std::{fmt, io::BufRead, ops::Range};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Limit,
+    Read,
+    Incomplete,
+    MalformedText,
+    Width,
+    NonFinite,
+    Schema,
+    FieldCount,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Limit => "Record exceeds the byte or position limit. Check the size and quota.",
+            Self::Read => "Source read failed. Reopen the verified source before retrying.",
+            Self::Incomplete => "Source ends inside a record. Supply the complete input.",
+            Self::MalformedText => "Invalid UTF-8. Quarantine the raw row.",
+            Self::Width => "Invalid record width. Check the shape, type and byte count.",
+            Self::NonFinite => "Non-finite value in a finite column. Quarantine the raw row.",
+            Self::Schema => "Schema reference changed. Use the frozen ordered schema.",
+            Self::FieldCount => {
+                "Wrong field count. Supply one entry per field, including missing fields."
+            }
+        })
+    }
+}
+impl std::error::Error for Error {}
+
+/// Within the same normalized schema, compare bytes on every key match.
+pub fn duplicate_key(normalized: &[u8]) -> [u8; 32] {
+    *blake3::hash(normalized).as_bytes()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Framing {
+    Lines,
+    Fixed(usize),
+}
+
+#[derive(Debug)]
+pub struct Frame<'a> {
+    pub ordinal: u64,
+    pub span: Range<u64>,
+    pub raw: &'a [u8],
+    payload: &'a [u8],
+}
+
+impl<'a> Frame<'a> {
+    /// Malformed text is a framed row. Its original bytes remain available
+    /// for quarantine, and the next row keeps its own ordinal.
+    pub fn text(&self) -> Result<&'a [u8], Error> {
+        std::str::from_utf8(self.payload).map_err(|_| Error::MalformedText)?;
+        Ok(self.payload)
+    }
+}
+
+pub struct Frames<R> {
+    input: R,
+    framing: Framing,
+    limit: usize,
+    raw: Vec<u8>,
+    offset: u64,
+    ordinal: u64,
+    stopped: Option<Error>,
+}
+
+impl<R: BufRead> Frames<R> {
+    /// The raw byte budget includes the delimiter.
+    pub fn new(input: R, framing: Framing, limit: usize) -> Self {
+        Self {
+            input,
+            framing,
+            limit,
+            raw: Vec::new(),
+            offset: 0,
+            ordinal: 0,
+            stopped: None,
+        }
+    }
+
+    fn fill(&mut self) -> Result<(), Error> {
+        if let Framing::Fixed(width) = self.framing {
+            if width == 0 {
+                return Err(Error::Width);
+            }
+            if width > self.limit {
+                return Err(Error::Limit);
+            }
+        }
+        self.raw.clear();
+        loop {
+            let buf = self.input.fill_buf().map_err(|_| Error::Read)?;
+            if buf.is_empty() {
+                if !self.raw.is_empty() && matches!(self.framing, Framing::Fixed(_)) {
+                    return Err(Error::Incomplete);
+                }
+                return Ok(());
+            }
+            let (n, complete) = match self.framing {
+                Framing::Lines => {
+                    let available = self.limit - self.raw.len();
+                    let prefix = &buf[..available.min(buf.len())];
+                    match prefix.iter().position(|&b| b == b'\n') {
+                        Some(i) => (i + 1, true),
+                        None if buf.len() > available => return Err(Error::Limit),
+                        None => (buf.len(), false),
+                    }
+                }
+                Framing::Fixed(width) => {
+                    let need = width - self.raw.len();
+                    (need.min(buf.len()), need <= buf.len())
+                }
+            };
+            self.raw.try_reserve(n).map_err(|_| Error::Limit)?;
+            self.raw.extend_from_slice(&buf[..n]);
+            self.input.consume(n);
+            if complete {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A failed read may have consumed a partial record. Do not retry on
+    /// the suffix, even when the next byte happens to be a delimiter.
+    pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, Error> {
+        if let Some(error) = self.stopped {
+            return Err(error);
+        }
+        if let Err(error) = self.fill() {
+            self.stopped = Some(error);
+            return Err(error);
+        }
+        if self.raw.is_empty() {
+            return Ok(None);
+        }
+        let start = self.offset;
+        let ordinal = self.ordinal;
+        let Some(end) = start.checked_add(self.raw.len() as u64) else {
+            self.stopped = Some(Error::Limit);
+            return Err(Error::Limit);
+        };
+        self.offset = end;
+        // Every frame consumes at least one byte, so ordinal < end.
+        self.ordinal += 1;
+        let raw = self.raw.as_slice();
+        let payload = match self.framing {
+            Framing::Lines => raw
+                .strip_suffix(b"\r\n")
+                .or_else(|| raw.strip_suffix(b"\n"))
+                .unwrap_or(raw),
+            Framing::Fixed(_) => raw,
+        };
+        Ok(Some(Frame {
+            ordinal,
+            span: start..end,
+            raw,
+            payload,
+        }))
+    }
+}
+
+/// A counted tuple or list. Field sizes are filled in place, so nested
+/// payloads draw on one output budget and never require a second copy.
+struct Tuple {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Tuple {
+    fn start(count: usize, limit: usize) -> Result<Self, Error> {
+        let mut out = Self {
+            bytes: Vec::new(),
+            limit,
+        };
+        out.count(count)?;
+        Ok(out)
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(Error::Limit);
+        }
+        self.bytes
+            .try_reserve(bytes.len())
+            .map_err(|_| Error::Limit)?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn count(&mut self, n: usize) -> Result<(), Error> {
+        self.put(&(n as u64).to_le_bytes())
+    }
+
+    fn field(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.count(bytes.len())?;
+        self.put(bytes)
+    }
+
+    fn nested(&mut self, write: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        let pos = self.bytes.len();
+        self.count(0)?;
+        write(self)?;
+        let len = (self.bytes.len() - pos - 8) as u64;
+        self.bytes[pos..pos + 8].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Number {
+    F32,
+    F64,
+    U16,
+    U32,
+}
+
+impl Number {
+    /// Input words are already little-endian in row-major order. Never
+    /// parse and reformat them, including when testing for finite values.
+    pub fn encode(
+        self,
+        shape: &[u64],
+        words: &[u8],
+        finite_only: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let (name, width) = match self {
+            Self::F32 => ("f32", 4u64),
+            Self::F64 => ("f64", 8),
+            Self::U16 => ("u16", 2),
+            Self::U32 => ("u32", 4),
+        };
+        let expected = if shape.contains(&0) {
+            0
+        } else {
+            shape
+                .iter()
+                .try_fold(width, |n, &dim| n.checked_mul(dim))
+                .ok_or(Error::Width)?
+        };
+        if expected != words.len() as u64 {
+            return Err(Error::Width);
+        }
+        if finite_only {
+            let invalid = match self {
+                Self::F32 => words
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|&w| !f32::from_le_bytes(w).is_finite()),
+                Self::F64 => words
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .any(|&w| !f64::from_le_bytes(w).is_finite()),
+                Self::U16 | Self::U32 => false,
+            };
+            if invalid {
+                return Err(Error::NonFinite);
+            }
+        }
+        let mut out = Tuple::start(4, limit)?;
+        out.field(b"numeric/1")?;
+        out.field(name.as_bytes())?;
+        out.nested(|list| {
+            list.count(shape.len())?;
+            for dim in shape {
+                list.field(&dim.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
+        out.field(words)?;
+        Ok(out.bytes)
+    }
+}
+
+/// Frozen once from the supplied schema and its decoded field count,
+/// independently of the reference and payloads presented by each row.
+pub struct FieldSchema {
+    id: ObjectId,
+    count: usize,
+}
+
+impl FieldSchema {
+    pub fn new(schema: &[u8], count: usize) -> Self {
+        Self {
+            id: ObjectType::BLOB.id_of(schema),
+            count,
+        }
+    }
+
+    pub fn encode(
+        &self,
+        reference: ObjectId,
+        values: &[Option<&[u8]>],
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
+        if reference != self.id {
+            return Err(Error::Schema);
+        }
+        if values.len() != self.count {
+            return Err(Error::FieldCount);
+        }
+        let mut out = Tuple::start(3, limit)?;
+        out.field(b"fields/1")?;
+        out.field(self.id.as_bytes())?;
+        out.nested(|list| {
+            list.count(values.len())?;
+            for &value in values {
+                list.nested(|option| {
+                    option.put(&u32::from(value.is_some()).to_le_bytes())?;
+                    option.count(usize::from(value.is_some()))?;
+                    if let Some(bytes) = value {
+                        option.field(bytes)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(out.bytes)
+    }
+}
