@@ -42,6 +42,9 @@ fn write_and_hold(path: &Path) -> ! {
 }
 
 fn kill_after_seal(path: &Path, bytes: &[u8]) -> SegmentHandle {
+    // Guard against a hung writer. A healthy run on a busy disk took nearly 52 s.
+    const HANG_WATCHDOG: Duration = Duration::from_secs(10 * 60);
+
     let mut child = Command::new(env::current_exe().unwrap())
         .args(["--exact", "recover_and_check", "--nocapture"])
         .env(WRITER, path)
@@ -61,14 +64,23 @@ fn kill_after_seal(path: &Path, bytes: &[u8]) -> SegmentHandle {
             }
         }
     });
-    let marker = receive.recv_timeout(Duration::from_secs(30));
+    // EOF drops the only sender, so an early exit wakes us immediately.
+    let marker = receive.recv_timeout(HANG_WATCHDOG);
     let killed = child.kill();
     let status = child.wait().unwrap();
     drop(barrier);
     reader.join().unwrap();
+    let marker = match marker {
+        Ok(marker) => marker,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("writer stdout ended before the SEALED marker ({status})")
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("writer watchdog expired after {HANG_WATCHDOG:?} without SEALED ({status})")
+        }
+    };
     killed.unwrap();
     assert_eq!(status.signal(), Some(9), "writer was not killed by SIGKILL");
-    let marker = marker.expect("writer did not acknowledge a durable seal");
     let (id, pin) = marker.split_once(' ').unwrap();
     let expected = ObjectType::AIR_SEGMENT.id_of(bytes);
     assert_eq!(id, expected.to_hex());
