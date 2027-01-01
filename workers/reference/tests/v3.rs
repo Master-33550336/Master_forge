@@ -613,17 +613,24 @@ fn one_visit_per_shared_result_with_and_without_expectations() {
                     assert_eq!(r.unwrap_err(), Error::ShapeMismatch);
                 }
             }
-            let r = run_control(
-                Control::Call,
-                &[],
-                &expected,
-                std::slice::from_ref(&b),
-                |_, _, _| {
-                    visits += 1;
+            // At a symbolic row the earlier fault wins. With literal
+            // declarations a known contradiction fails admission (§5.7).
+            for lengths in [&[][..], &[n as i64; 2][..]] {
+                let r = call.run(&[], &expected, lengths, |_, _, _| {
                     Err(Error::IntegerOverflow)
-                },
-            );
-            assert_eq!(r.unwrap_err(), Error::IntegerOverflow);
+                });
+                assert_eq!(r.unwrap_err(), Error::IntegerOverflow);
+            }
+            if expected[0] != expected[1] {
+                let r = run_control(
+                    Control::Call,
+                    &[],
+                    &expected,
+                    std::slice::from_ref(&b),
+                    |_, _, _| panic!("inconsistent literals"),
+                );
+                assert_eq!(r.unwrap_err(), Error::ShapeMismatch);
+            }
         }
     }
 }
