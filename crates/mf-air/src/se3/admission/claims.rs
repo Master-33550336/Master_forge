@@ -873,7 +873,9 @@ mod mutations {
             body: Some(&summary),
         };
         row.counts(0, 1).unwrap();
-        let (checks, stops) = row.check(&[], &ys, &b, None).unwrap();
+        let (checks, stops) = row
+            .check(&[], &ys, &b, None, &mut Default::default())
+            .unwrap();
         assert!(stops.any());
         assert_eq!(checks.fresh, [(0, 0)]);
     }
@@ -954,7 +956,13 @@ mod mutations {
             let mut dims = vec![Dim::Literal(1); rank];
             dims[rank - 1] = Dim::Literal(n);
             let args = [ty(dims)];
-            let check = row.check(&args, &args, &Boundary::default(), None);
+            let check = row.check(
+                &args,
+                &args,
+                &Boundary::default(),
+                None,
+                &mut Default::default(),
+            );
             if n == 2 {
                 check.unwrap();
             } else {
