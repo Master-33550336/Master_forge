@@ -53,6 +53,21 @@ fn push_tensor(
     Ok(())
 }
 
+// An argument clone owns its shape. A tuple clone shares its member Arc.
+fn reserve_arguments(
+    budget: &mut ReferenceBudget,
+    names: &[String],
+    env: &BTreeMap<&str, Value>,
+) -> Result<()> {
+    budget.reserve::<Value>(names.len())?;
+    for name in names {
+        if let Value::Tensor(t) = env.get(name.as_str()).ok_or(InvalidProgram)? {
+            budget.reserve::<usize>(t.ty.array()?.1.len())?;
+        }
+    }
+    Ok(())
+}
+
 struct Run<'a> {
     program: &'a Program,
     inputs: &'a [Tensor],
@@ -117,7 +132,7 @@ impl Run<'_> {
     // Reserve all live results before evaluating a node. Results stay in the
     // region environment until it exits. The caller already reserved the
     // declared returns, but state written by a child outlives that region.
-    fn prepare(&mut self, n: &Node) -> Result<()> {
+    fn prepare(&mut self, n: &Node, env: &BTreeMap<&str, Value>) -> Result<usize> {
         let Some(budget) = &mut self.budget else {
             self.fuel = self.fuel.checked_sub(1).ok_or(Budget)?;
             for ty in &n.types {
@@ -125,12 +140,12 @@ impl Run<'_> {
                     self.fuel = self.fuel.checked_sub(count(d)?).ok_or(Budget)?;
                 }
             }
-            return Ok(());
+            return Ok(0);
         };
         budget.check()?;
         budget.reserve::<(&str, Value)>(n.types.len())?;
         if n.op == "tuple" {
-            budget.reserve::<Value>(n.args.len())?;
+            reserve_arguments(budget, &n.args, env)?;
         }
         let mut scratch = 0;
         for ty in &n.types {
@@ -141,12 +156,16 @@ impl Run<'_> {
                 scratch = scratch.max(len);
             }
         }
-        // Temporary argument vector and the Vec still live during conversion
-        // to the result's immutable Arc. They expire before the next node.
+        // The temporary arguments and loop frame stay live across child calls.
+        // Only tuple members and other results persist after this node.
+        let before = budget.memory_bytes;
+        reserve_arguments(budget, &n.args, env)?;
+        if matches!(n.op.as_str(), "scan" | "while") {
+            reserve_arguments(budget, &n.args, env)?;
+        }
         let mut peak = *budget;
-        peak.reserve::<Value>(n.args.len())?;
         peak.reserve::<Number>(scratch)?;
-        Ok(())
+        Ok(before - budget.memory_bytes)
     }
 
     fn region(&mut self, name: &str, params: &[Value], depth: usize) -> Result<Vec<Value>> {
@@ -157,13 +176,21 @@ impl Run<'_> {
         let mut env = BTreeMap::<&str, Value>::new();
         for n in &region.nodes {
             n.setting()?;
-            self.prepare(n)?;
-            let args = n
-                .args
-                .iter()
-                .map(|s| env.get(s.as_str()).cloned().ok_or(InvalidProgram))
-                .collect::<Result<Vec<_>>>()?;
+            let temporary = self.prepare(n, &env)?;
+            let mut args = Vec::new();
+            args.try_reserve_exact(n.args.len())
+                .map_err(|_| ReferenceTooLarge)?;
+            for name in &n.args {
+                args.push(env.get(name.as_str()).ok_or(InvalidProgram)?.clone());
+            }
             let ys = self.apply(n, &args, params, depth + 1)?;
+            drop(args);
+            if let Some(budget) = &mut self.budget {
+                budget.memory_bytes = budget
+                    .memory_bytes
+                    .checked_add(temporary)
+                    .ok_or(ReferenceTooLarge)?;
+            }
             if ys.len() != n.results.len() || ys.len() != n.types.len() {
                 return Err(ShapeMismatch);
             }
