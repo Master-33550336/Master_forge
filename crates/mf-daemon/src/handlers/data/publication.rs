@@ -1,8 +1,11 @@
 //! Candidate checks before broker publication and on reuse. This module
 //! accepts only metadata and hashes, never the source or quarantine bytes.
+use super::{Access, SourceError, register_source};
+use mf_platform::broker;
 use mf_types::records::{
     Completeness, DataManifest, DataSource, Fraction, NonEmpty, Transform, Validation,
 };
+use mf_types::{ObjectId, ObjectType};
 use std::fmt;
 
 // JOIN: O4 ManifestSpec. Use the shared record and decoder when available.
@@ -18,6 +21,9 @@ pub struct ManifestSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicationError {
+    Broker(broker::Error),
+    Source(SourceError),
+    WrongObject,
     Malformed,
     Spec,
     Version,
@@ -30,6 +36,9 @@ pub enum PublicationError {
 impl fmt::Display for PublicationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Broker(reason) => return reason.fmt(f),
+            Self::Source(reason) => return reason.fmt(f),
+            Self::WrongObject => "Published object differs from the checked manifest. Reconcile the job receipt.",
             Self::Malformed => "Invalid manifest. Check its format, counts and input limits.",
             Self::Spec => "Manifest differs from the approved inputs. Rebuild from the approved specification.",
             Self::Version => "A transform has no version. Record the version used to prepare the data.",
@@ -90,13 +99,60 @@ pub(super) fn check_publishable(v: &Validation, eligible: u64) -> Result<(), Pub
 pub fn read_candidate(
     spec: &ManifestSpec,
     bytes: &[u8],
-    eligible: u64,
+    verify: impl FnOnce(&DataManifest) -> broker::Result<u64>,
     limit: usize,
     depth: usize,
 ) -> Result<DataManifest, PublicationError> {
     let manifest =
         DataManifest::decode(bytes, limit, depth).map_err(|_| PublicationError::Malformed)?;
     check_spec(spec, &manifest)?;
+    let eligible = verify(&manifest).map_err(PublicationError::Broker)?;
     check_publishable(&manifest.validation, eligible)?;
     Ok(manifest)
+}
+
+/// JOIN: L1 composition root facade. One short-lived command, with fresh
+/// authorization at every operation, including publication inside the writer.
+pub trait MaterialiseCommand {
+    /// Resolve the source through the connector and the current purpose registry.
+    fn observe(&mut self, source: &DataSource) -> broker::Result<(DataSource, Access<'_>)>;
+    /// Run the fenced job and return only the captured manifest bytes.
+    fn prepare(&mut self, spec: &ManifestSpec) -> broker::Result<Vec<u8>>;
+    /// Resolve the referenced evidence and return the verified eligible count.
+    fn verify_evidence(&mut self, manifest: &DataManifest) -> broker::Result<u64>;
+    /// Publish these exact bytes under the current attempt and request.
+    fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId>;
+}
+
+fn check_sources(
+    spec: &ManifestSpec,
+    command: &mut impl MaterialiseCommand,
+) -> Result<(), PublicationError> {
+    for source in &spec.sources.0 {
+        let (observed, access) = command.observe(source).map_err(PublicationError::Broker)?;
+        register_source(source.clone(), &observed)
+            .and_then(|registered| registered.check(&observed, &access))
+            .map_err(PublicationError::Source)?;
+    }
+    Ok(())
+}
+
+/// A job can outlive its original source approval. Reopen the binding
+/// after the job and evidence checks, before asking the writer to commit.
+pub fn materialise(
+    spec: &ManifestSpec,
+    command: &mut impl MaterialiseCommand,
+    limit: usize,
+    depth: usize,
+) -> Result<ObjectId, PublicationError> {
+    check_sources(spec, command)?;
+    let bytes = command.prepare(spec).map_err(PublicationError::Broker)?;
+    read_candidate(spec, &bytes, |m| command.verify_evidence(m), limit, depth)?;
+    check_sources(spec, command)?;
+    let expected = ObjectType::BLOB.id_of(&bytes);
+    let published = command.publish(&bytes).map_err(PublicationError::Broker)?;
+    if published != expected {
+        return Err(PublicationError::WrongObject);
+    }
+    Ok(published)
 }

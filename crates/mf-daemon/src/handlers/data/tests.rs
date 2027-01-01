@@ -302,18 +302,18 @@ mod publication {
         use super::super::read_candidate;
         let (spec, manifest) = example();
         let bytes = manifest.encode(4096, 32).unwrap();
-        let read = |data: &[u8]| read_candidate(&spec, data, 1, bytes.len(), 32);
+        let read = |data: &[u8]| read_candidate(&spec, data, |_| Ok(1), bytes.len(), 32);
         assert_eq!(read(&bytes), Ok(manifest.clone()));
         assert_eq!(
             read(&bytes[..bytes.len() - 1]),
             Err(PublicationError::Malformed)
         );
         assert_eq!(
-            read_candidate(&spec, &bytes, 1, bytes.len() - 1, 32),
+            read_candidate(&spec, &bytes, |_| Ok(1), bytes.len() - 1, 32),
             Err(PublicationError::Malformed)
         );
         assert_eq!(
-            read_candidate(&spec, &bytes, 1, bytes.len(), 1),
+            read_candidate(&spec, &bytes, |_| Ok(1), bytes.len(), 1),
             Err(PublicationError::Malformed)
         );
 
@@ -340,6 +340,152 @@ mod publication {
             let mut changed = manifest.clone();
             mutate(&mut changed.validation);
             assert!(changed.encode(4096, 32).is_err());
+        }
+    }
+
+    // This exercises the order of the handler calls. Only the composition
+    // root can supply a real grant or publish bytes to a project.
+    mod materialisation {
+        use super::super::super::{Access, MaterialiseCommand, SourceError, materialise};
+        use super::*;
+        use mf_platform::broker;
+        use mf_types::{ObjectId, ObjectType, records::DataSource};
+
+        #[derive(Default)]
+        struct Calls {
+            deny: Option<&'static str>,
+            seen: Vec<&'static str>,
+            changed: bool,
+            wrong_object: bool,
+            candidate: Vec<u8>,
+        }
+
+        impl Calls {
+            fn step(&mut self, name: &'static str) -> broker::Result<()> {
+                self.seen.push(name);
+                if self.deny == Some(name) {
+                    return Err(broker::Error::NotFound);
+                }
+                Ok(())
+            }
+        }
+
+        impl MaterialiseCommand for Calls {
+            fn observe(&mut self, source: &DataSource) -> broker::Result<(DataSource, Access<'_>)> {
+                let before = self.seen.is_empty();
+                self.step(if before { "start" } else { "recheck" })?;
+                let mut current = source.clone();
+                if self.changed && !before {
+                    current.content[0] ^= 1;
+                }
+                Ok((
+                    current,
+                    Access {
+                        purpose: "fixture",
+                        locality: [4; 32],
+                    },
+                ))
+            }
+            fn prepare(&mut self, _: &ManifestSpec) -> broker::Result<Vec<u8>> {
+                self.step("prepare")?;
+                Ok(self.candidate.clone())
+            }
+            fn verify_evidence(&mut self, manifest: &DataManifest) -> broker::Result<u64> {
+                self.step("evidence")?;
+                assert_eq!(manifest.validation.report, [9; 32]);
+                Ok(1)
+            }
+            fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId> {
+                self.step("publish")?;
+                assert_eq!(bytes, self.candidate);
+                Ok(ObjectType::BLOB.id_of(if self.wrong_object { b"other" } else { bytes }))
+            }
+        }
+
+        #[test]
+        fn a_lost_grant_stops_before_any_later_operation() {
+            let (spec, candidate) = example();
+            let bytes = candidate.encode(4096, 32).unwrap();
+            let path = ["start", "prepare", "evidence", "recheck", "publish"];
+            for (i, &name) in path.iter().enumerate() {
+                let mut calls = Calls {
+                    deny: Some(name),
+                    candidate: bytes.clone(),
+                    ..Calls::default()
+                };
+                assert_eq!(
+                    materialise(&spec, &mut calls, 4096, 32),
+                    Err(PublicationError::Broker(broker::Error::NotFound))
+                );
+                assert_eq!(calls.seen, &path[..=i]);
+            }
+            let mut calls = Calls {
+                candidate: bytes.clone(),
+                ..Calls::default()
+            };
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Ok(ObjectType::BLOB.id_of(&bytes))
+            );
+            assert_eq!(calls.seen, path);
+        }
+
+        #[test]
+        fn a_changed_source_or_invalid_result_never_reaches_publish() {
+            let (spec, mut candidate) = example();
+            let mut calls = Calls {
+                changed: true,
+                candidate: candidate.encode(4096, 32).unwrap(),
+                ..Calls::default()
+            };
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Err(PublicationError::Source(SourceError::Changed))
+            );
+            assert_eq!(calls.seen, ["start", "prepare", "evidence", "recheck"]);
+            candidate.validation.completeness = Completeness::Incomplete;
+            let mut calls = Calls {
+                candidate: candidate.encode(4096, 32).unwrap(),
+                ..Calls::default()
+            };
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Err(PublicationError::Incomplete)
+            );
+            assert!(!calls.seen.contains(&"publish"));
+            let mut calls = Calls::default();
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Err(PublicationError::Malformed)
+            );
+            assert_eq!(calls.seen, ["start", "prepare"]);
+        }
+
+        #[test]
+        fn a_receipt_for_different_bytes_never_returns_a_manifest_id() {
+            let (spec, candidate) = example();
+            let mut calls = Calls {
+                wrong_object: true,
+                candidate: candidate.encode(4096, 32).unwrap(),
+                ..Calls::default()
+            };
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Err(PublicationError::WrongObject)
+            );
+            assert_eq!(calls.seen.last(), Some(&"publish"));
+        }
+
+        #[test]
+        fn source_without_a_licence_stops_before_the_job() {
+            let (mut spec, _) = example();
+            spec.sources.0[0].licence = None;
+            let mut calls = Calls::default();
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Err(PublicationError::Source(SourceError::Licence))
+            );
+            assert_eq!(calls.seen, ["start"]);
         }
     }
 }
