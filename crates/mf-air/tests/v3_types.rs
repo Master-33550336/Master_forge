@@ -2492,19 +2492,58 @@ fn private_child_ranges_survive_a_body_even_on_an_unselected_arm() {
     };
     let caller = open(1);
     let sig = wrapper(&xs, &xs, 0);
-    for (control, args, children) in [
-        (Control::Call, xs.to_vec(), vec![child.clone()]),
+    let predicate = Boundary {
+        yields: vec![tensor(DType::Bool, &[])],
+        ..simple.clone()
+    };
+    let empty = [array(&[Literal(0), Length(0)])];
+    for (control, args, results, children) in [
+        (Control::Call, xs.to_vec(), &xs, vec![child.clone()]),
         (
             Control::Cond,
             vec![tensor(DType::Bool, &[]), xs[0].clone()],
-            vec![simple.clone(), child],
+            &xs,
+            vec![simple.clone(), child.clone()],
+        ),
+        (
+            Control::Switch,
+            vec![tensor(DType::I32, &[]), xs[0].clone()],
+            &xs,
+            vec![simple.clone(), child.clone()],
+        ),
+        (
+            Control::While {
+                carries: 1,
+                maximum: Some(1),
+            },
+            xs.to_vec(),
+            &xs,
+            vec![predicate, child.clone()],
+        ),
+        (
+            Control::Map { sliced: 1, axis: 0 },
+            empty.to_vec(),
+            &empty,
+            vec![child.clone()],
+        ),
+        (
+            Control::Scan {
+                carries: 0,
+                sequences: 1,
+                axis: 0,
+                reverse: false,
+            },
+            empty.to_vec(),
+            &empty,
+            vec![child],
         ),
     ] {
+        let literal = (control == Control::Switch).then_some(0);
         let c = control
-            .check_row(&args, &xs, &children, None, &caller)
+            .check_row(&args, results, &children, literal, &caller)
             .unwrap();
         let mut rows = simple.rows().unwrap();
-        rows.admit(&args, &xs, &[], &c).unwrap();
+        rows.admit(&args, results, &[], &c).unwrap();
         for n in [2, 1] {
             let actual = [array(&[Literal(n)])];
             let result = sig.bind_body(&actual, &actual, &[], &open(0), &rows);
