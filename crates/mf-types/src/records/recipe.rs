@@ -22,7 +22,13 @@ pub enum RecipeError {
 
 impl std::fmt::Display for RecipeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(self.message())
+    }
+}
+
+impl RecipeError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
             Self::UnknownPurposeText => "Unknown purpose text. Use a registered purpose.",
             Self::UnknownPurposeId => "Unknown purpose ID. Check the purpose registry.",
             Self::PurposeMismatch => "Purpose ID differs from its text. Use the registered pair.",
@@ -38,7 +44,7 @@ impl std::fmt::Display for RecipeError {
             Self::UnknownSplit => "Unknown revision or split. Check the source list.",
             Self::Unframed => "Unframed row. Check the zero-based ordinal.",
             Self::Gap => "Incomplete order. Include every framed row.",
-        })
+        }
     }
 }
 
@@ -86,6 +92,19 @@ impl Transform {
     pub const CSV_NUMERIC: &'static str = "csv→numeric/1";
 }
 
+impl NumericLayout {
+    /// Check a decoded numeric row. A failed transform has no row to check.
+    pub fn rejection_reason(&self, dtype: &str, shape: &[u64]) -> Option<&'static str> {
+        if self.dtype != dtype {
+            Some("dtype")
+        } else if self.shape != shape {
+            Some("shape")
+        } else {
+            None
+        }
+    }
+}
+
 impl FrameKind {
     /// Check the registered decoding step on already resolved inputs.
     /// Externally completed preparation steps are provenance only.
@@ -101,7 +120,7 @@ impl FrameKind {
             (Self::TextLines(None), [], SchemaKind::Text)
             | (Self::Structured(_), [], SchemaKind::Fields(_)) => Ok(()),
             (Self::Numeric(raw), [], SchemaKind::Numeric(declared)) => {
-                if raw != declared {
+                if declared.rejection_reason(&raw.dtype, &raw.shape).is_some() {
                     return Err(RecipeError::NumericLayout);
                 }
                 Ok(())

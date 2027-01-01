@@ -1,7 +1,7 @@
 //! Check the wire representation in both directions against named examples.
 mod named;
 
-use mf_types::{Reason, records::Record};
+use mf_types::{ObjectType, Reason, records::Record};
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
 
@@ -19,6 +19,8 @@ const DEPTH: usize = 64;
 fn every_record_round_trips_with_independent_identities() {
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
+    let mut objects = BTreeSet::new();
+    let mut comparisons = Vec::new();
     let (mut schedules, mut programs) = (0, 0);
     let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
     for row in rows.lines() {
@@ -57,24 +59,93 @@ fn every_record_round_trips_with_independent_identities() {
                     "{id}"
                 );
             }
+            Record::ComparisonRequest(_) => {
+                let object = ObjectType::BLOB.id_of(&bytes);
+                assert_eq!(row["object_id"], object.to_hex(), "{id}");
+                assert!(objects.insert(object), "duplicate object for {id}");
+                assert_eq!(id, format!("ComparisonRequest.{}", comparisons.len()));
+                comparisons.push(row["value"].clone());
+            }
             _ => assert_eq!(row.as_object().unwrap().len(), 4, "{id}"),
         }
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (70, 292, 25, 27)
+        (71, 299, 25, 27)
     );
+    let fields = [
+        "candidate",
+        "reference",
+        "policy",
+        "generator_version",
+        "seed",
+        "cases",
+    ];
+    assert_eq!(comparisons.len(), fields.len() + 1);
+    for (field, changed) in fields.into_iter().zip(&comparisons[1..]) {
+        let mut expected = comparisons[0].clone();
+        assert_ne!(expected[field], changed[field], "{field}");
+        expected[field] = changed[field].clone();
+        assert_eq!(&expected, changed, "only {field} may change");
+    }
 }
 
-fn matches_reason(reason: &str, actual: Reason) -> bool {
+#[test]
+fn comparison_writer_rejects_invalid_metadata_and_order() {
+    let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
+    let row = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .find(|row| row["id"] == "ComparisonRequest.6")
+        .unwrap();
+    let Record::ComparisonRequest(request) = named::record("ComparisonRequest", &row["value"])
+    else {
+        unreachable!()
+    };
+    let mut failures = Vec::new();
+    for change in 0..6 {
+        let mut invalid = request.clone();
+        let cases = &mut invalid.cases.0;
+        let population = &mut cases[1].workload.population;
+        match change {
+            0 => invalid.generator_version = 0,
+            1 => cases[1].repeat = cases[0].repeat,
+            2 => cases.swap(0, 1),
+            3 => cases.swap(1, 2),
+            4 => population[1].key = population[0].key.clone(),
+            _ => population.swap(0, 1),
+        }
+        if invalid.encode(usize::MAX, DEPTH) != Err(Reason::Malformed) {
+            failures.push(change);
+        }
+    }
+    assert!(failures.is_empty(), "expected malformed for {failures:?}");
+}
+
+fn matches_reason(reason: &str, path: &str, actual: Reason) -> bool {
     match reason {
         "version" => actual == Reason::Version,
-        "unknown tag"
-        | "unknown purpose text"
-        | "unknown purpose id"
-        | "purpose mismatch"
-        | "unknown normalization"
-        | "reason pair" => actual == Reason::UnknownEnum,
+        "unknown purpose text" => {
+            actual == Reason::UnknownPurposeText
+                && actual.to_string().contains("Unknown purpose text")
+        }
+        "unknown purpose id" => {
+            actual == Reason::UnknownPurposeId && actual.to_string().contains("Unknown purpose ID")
+        }
+        "purpose mismatch" => {
+            actual == Reason::PurposeMismatch
+                && actual
+                    .to_string()
+                    .contains("Purpose ID differs from its text")
+        }
+        "unknown normalization" => {
+            actual == Reason::UnknownNormalization
+                && actual.to_string().contains("Unknown normalization")
+        }
+        "empty required list" if path == "OrderedSchema.kind.Fields" => {
+            actual == Reason::EmptyFields && actual.to_string().contains("Empty field list")
+        }
+        "unknown tag" | "reason pair" => actual == Reason::UnknownEnum,
         "excessive count" | "field count" | "empty required list" => actual == Reason::Count,
         // An option checks arity up front. A sum consumes its named fields,
         // so an arity mismatch gives a missing field or one left over.
@@ -100,6 +171,7 @@ fn matches_reason(reason: &str, actual: Reason) -> bool {
         | "dedup total"
         | "quarantine reason"
         | "quarantine disposition" => actual == Reason::Malformed,
+        "case order" | "population order" | "zero generator version" => actual == Reason::Malformed,
         _ => panic!("unrecognized refusal class {reason}"),
     }
 }
@@ -116,7 +188,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
         let reason = row["reason"].as_str().unwrap();
         let bytes = unhex(row["hex"].as_str().unwrap());
         match Record::decode(&bytes, bytes.len(), DEPTH) {
-            Err(e) if matches_reason(reason, e) => (),
+            Err(e) if matches_reason(reason, row["path"].as_str().unwrap(), e) => (),
             Err(e) => failures.push(format!("{id}: expected {reason}, got {e:?}")),
             Ok(record) => failures.push(format!(
                 "{id}: expected {reason}, accepted {}",
@@ -124,7 +196,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1372);
+    assert_eq!(ids.len(), 1400);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

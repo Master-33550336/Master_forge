@@ -252,6 +252,13 @@ def wine_rows():
         yield case('wine_header_' + name, 'source', inputs, 'Refused')
     good = (row, 'Accepted', None, numeric_row(BITS))
     yield source('wine_header_quoted', framing, CSV, numeric(12), [good], header)
+    # Keep the decoded f64[12] row fixed. Check dtype before shape.
+    for name, schema, reason in [
+        ('wine_dtype', numeric(12, 'f32'), 'dtype'),
+        ('wine_dtype_and_shape', numeric(11, 'f32'), 'dtype'),
+        ('wine_declared_shape', numeric(11), 'shape'),
+    ]:
+        yield source(name, framing, CSV, schema, [(row, 'Rejected', reason, numeric_row(BITS))], header)
     short = (WINE.rsplit(';', 1)[0] + '\n').encode()
     for name, raw, reason in [
         ('quoted_cell', row.replace(b'7.1', b'"7.1"'), 'invalid_decimal'),

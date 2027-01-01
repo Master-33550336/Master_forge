@@ -53,8 +53,17 @@ def defects(t, v, path):
         a, b = [encode(t[1:], item) for item in v[:2]]
         yield 'duplicate', 'duplicate', frame([a, a])
         yield 'descending', 'descending', frame([b, a])
+    elif t == '*ComparisonParameter' and len(v) >= 2:
+        a, b, *rest = v
+        yield 'duplicate', 'population order', encode(t, [a, dict(b, key=a['key']), *rest])
+        yield 'descending', 'population order', encode(t, [b, a, *rest])
     elif t.startswith('+'):
         yield 'empty', 'empty required list', frame([])
+        if t == '+ComparisonCase' and len(v) == 3:
+            a, b, c = v
+            yield 'duplicate', 'case order', encode(t, [a, b, dict(c, case=b['case'], repeat=b['repeat'])])
+            yield 'case_order', 'case order', encode(t, [a, b, dict(c, case=254, repeat=257)])
+            yield 'repeat_order', 'case order', encode(t, [b, a, c])
     elif t in ('digest', 'handle', 'uuid', 'u64', 'i64', 'u32', 'f64', 'bool', 'false'):
         raw = encode(t, v)
         yield 'short', 'width', raw[:-1]
@@ -72,6 +81,8 @@ def defects(t, v, path):
 
 def local(t, obj):
     yield from recipe_defects(t, obj)
+    if t == 'ComparisonRequest':
+        yield 'generator_zero', 'zero generator version', dict(obj, generator_version=0)
     if t == 'CutManifest':
         for name, start, end in [('first', 1, 3), ('empty', 0, 0), ('gap', 4, 7),
                                  ('overlap', 2, 7), ('reverse', 3, 2)]:
@@ -107,8 +118,8 @@ def refusals(t, positives):
     for row in sorted(positives, key=lambda r: len(r['hex'])):
         value = row['value']
         for kind, item, path, site in walk(t, value):
-            # Keep the split case separate from the existing text mutation.
-            by_field = kind[0] in '?%+' or site == ('DataSource', 'split')
+            by_field = kind[0] in '?%+' or site in (('DataSource', 'split'),
+                                                   ('ComparisonWorkload', 'population'))
             target = '.'.join(site) if by_field else kind
             for case, reason, bad in defects(kind, item, path):
                 label = target + '.' + case

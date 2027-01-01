@@ -64,10 +64,20 @@ macro_rules! structure {
 
 macro_rules! local_check {
     (Purpose,$v:expr) => {
-        $v.check().map_err(|_| Reason::UnknownEnum)?
+        $v.check().map_err(|e| match e {
+            RecipeError::UnknownPurposeText => Reason::UnknownPurposeText,
+            RecipeError::UnknownPurposeId => Reason::UnknownPurposeId,
+            RecipeError::PurposeMismatch => Reason::PurposeMismatch,
+            _ => Reason::Malformed,
+        })?
     };
     (Normalization,$v:expr) => {
-        $v.check().map_err(|_| Reason::UnknownEnum)?
+        $v.check().map_err(|_| Reason::UnknownNormalization)?
+    };
+    (OrderedSchema,$v:expr) => {
+        if matches!(&$v.kind, SchemaKind::Fields(names) if names.0.is_empty()) {
+            return Err(Reason::EmptyFields);
+        }
     };
     (SuppliedOrder,$v:expr) => {
         $v.check_unique().map_err(|_| Reason::Duplicate)?
@@ -99,6 +109,21 @@ macro_rules! local_check {
     (CutManifest,$v:expr) => {
         super::ranges(&$v.ranges)?
     };
+    (ComparisonRequest,$v:expr) => {
+        if $v.generator_version == 0
+            || !$v
+                .cases
+                .0
+                .is_sorted_by(|a, b| (a.case, a.repeat) < (b.case, b.repeat))
+        {
+            return Err(Reason::Malformed);
+        }
+    };
+    (ComparisonWorkload,$v:expr) => {
+        if !$v.population.is_sorted_by(|a, b| a.key < b.key) {
+            return Err(Reason::Malformed);
+        }
+    };
     ($name:ident,$v:expr) => {};
 }
 
@@ -112,7 +137,7 @@ macro_rules! alternatives {
                 let (tag,bytes)=tag(bytes)?;
                 let mut fields=Fields::new(bytes)?;
                 let value=match tag {
-                    $($n=>Self::$case $((fields.field::<$ty>(_child)?))?,)+
+                    $($n=>Self::$case $((alternatives!(@read $name, $case, $ty, fields, _child)))?,)+
                     _=>return Err(Reason::UnknownEnum),
                 };
                 fields.end()?;
@@ -130,6 +155,14 @@ macro_rules! alternatives {
         }
     };
     (@payload $w:ident,$d:ident,$v:ident) => {{ $w.count(1)?; $w.field($v,$d) }};
+    // Let OrderedSchema report an empty list by name. Other list and
+    // framing errors retain their original codec reasons.
+    (@read SchemaKind, Fields, $ty:ty, $fields:ident, $d:ident) => {
+        <$ty>::read_required($fields.take()?, $d, Reason::EmptyFields)?
+    };
+    (@read $name:ident, $case:ident, $ty:ty, $fields:ident, $d:ident) => {
+        $fields.field::<$ty>($d)?
+    };
     (@payload $w:ident,$d:ident) => { $w.count(0) };
 }
 
