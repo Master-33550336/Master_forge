@@ -2207,3 +2207,101 @@ fn element_choices_concrete_signature_ports_narrow_operands_and_results() {
         assert_eq!((error.name, error.reason), ("Unsupported", "element type"));
     }
 }
+fn selector_program(op: &str) -> se3::Program {
+    use mf_air::v3_types::*;
+    let data = scalar(DType::F32);
+    let mut r = identity(data.clone());
+    r.parameters.push(variable_port(0));
+    r.rows.push(se3::Node {
+        operation: op.into(),
+        inputs: vec![se3::Input::Parameter(1), se3::Input::Parameter(0)],
+        results: vec![data.clone()],
+        children: vec![0, 0],
+        ..Default::default()
+    });
+    r.yields[0].1 = se3::Input::Result(0, 0);
+    se3::Program {
+        regions: vec![identity(data), r],
+    }
+}
+
+#[test]
+fn element_choices_cond_selector() {
+    check_selector("core.ctrl/cond@1", mf_air::v3_types::Control::Cond);
+}
+#[test]
+fn element_choices_switch_selector() {
+    check_selector("core.ctrl/switch@1", mf_air::v3_types::Control::Switch);
+}
+fn check_selector(op: &str, control: mf_air::v3_types::Control) {
+    use mf_air::v3_types::*;
+    let mut program = selector_program(op);
+    let param = scalar(DType::F32).ty;
+    let ports = std::slice::from_ref(&param);
+    let child = Boundary {
+        parameters: ports.to_vec(),
+        yields: ports.to_vec(),
+        ..Default::default()
+    };
+    let err = control
+        .check(
+            &[variable_port(0).ty, param.clone()],
+            ports,
+            &[child.clone(), child],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!((err.kind, err.reason), ("Unsupported", "element type"));
+    refuse(&program, "Unsupported", "open program");
+    program.regions[1].rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![se3::Input::Parameter(1)],
+        results: vec![variable_port(0)],
+        ..Default::default()
+    });
+    refuse(&program, "Unsupported", "element type");
+    // Whole-region element admission follows the last row.
+    program.regions[1].rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        ..Default::default()
+    });
+    refuse(&program, "PortMismatch", "count");
+}
+
+#[test]
+fn element_choices_of_an_unselected_child_restrict_its_caller() {
+    use se3::Input::{Parameter, Result};
+    let x = variable_port(0);
+    let mut branch = identity(x.clone());
+    branch.rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![Parameter(0)],
+        results: vec![x.clone()],
+        ..Default::default()
+    });
+    branch.yields[0].1 = Result(0, 0);
+    let mut parent = identity(x.clone());
+    parent.parameters.push(scalar(mf_air::DType::Bool));
+    parent.rows.push(se3::Node {
+        operation: "core.ctrl/cond@1".into(),
+        inputs: vec![Parameter(1), Parameter(0)],
+        children: vec![0, 1],
+        results: vec![x.clone()],
+        ..Default::default()
+    });
+    parent.rows.push(se3::Node {
+        operation: "core.scalar/mod@1".into(),
+        inputs: vec![Result(0, 0), Parameter(0)],
+        results: vec![x.clone()],
+        ..Default::default()
+    });
+    parent.yields[0].1 = Result(1, 0);
+    let mut program = se3::Program {
+        regions: vec![identity(x), branch, parent],
+    };
+    refuse(&program, "Unsupported", "element type");
+    program.regions[2].rows[0].children.reverse();
+    refuse(&program, "Unsupported", "element type");
+    program.regions[2].rows[1].operation = "core.scalar/add@1".into();
+    refuse(&program, "Unsupported", "open program");
+}

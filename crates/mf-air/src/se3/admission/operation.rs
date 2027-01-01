@@ -264,7 +264,14 @@ impl Row<'_> {
                     .iter()
                     .map(|c| (&c.boundary, &c.producers))
                     .collect::<Vec<_>>();
-                checks = ctrl.check_regions(args, results, &children, literal, &caller.scope)?;
+                checks = ctrl.check_regions(
+                    &operands,
+                    results,
+                    &children,
+                    literal,
+                    &caller.scope,
+                    true,
+                )?;
                 for (child, binding) in self.children.iter().zip(&checks.children) {
                     for (&k, domain) in &child.choices.domains {
                         choices.restrict(
