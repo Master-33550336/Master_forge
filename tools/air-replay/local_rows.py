@@ -27,13 +27,8 @@ GROUPS = {
 }
 
 
-def binding(v):
-    low, high = v['constraint range after substitution']
-    formal = port(tensor('f32', 4, unit='s'))
-    arg = port(tensor('f32', length(0), floor='f32'))
-    result = port(tensor('f32', floor='f32'))
-    sig = signature([arg, formal], [result, formal], lengths=[[['operand', 0, [0]]]])
-    sig[5] = [['within', ['literal', 1], [length(0), ['literal', high]]]]
+def row_types(v):
+    low, _ = v['constraint range after substitution']
     a = tensor(v['operand 0 numeric element'], low, floor=v['operand 0 floor required f32'])
     b = tensor('f32', 4, unit=v['operand 1 unit required s'])
     if v['operand 1 constructor'] == 'State':
@@ -41,7 +36,24 @@ def binding(v):
     x = tensor(v['result 0 bound to f32'], floor=v['result 0 floor required f32'])
     dims = [v['result 1 axis 0 required 4']] + [1] * (v['result 1 required rank 1'] - 1)
     y = tensor('f32', *dims, unit=v['result 1 unit required s'])
-    return raw('signature', sig), types([a, b]), types([x, y])
+    return [a, b], [x, y]
+
+
+def row_settings(v):
+    slot = ['length', length(0)] if v['slot 0 required length'] == 'length' else number('u8', 1)
+    slots = [slot, ['length', length(v['slot 1 length number of 3'])], ['axes', v['slot 2 axes']]]
+    return slots + [slot] * (v['settings required 3'] - 3)
+
+
+def binding(v):
+    _, high = v['constraint range after substitution']
+    formal = port(tensor('f32', 4, unit='s'))
+    arg = port(tensor('f32', length(0), floor='f32'))
+    result = port(tensor('f32', floor='f32'))
+    sig = signature([arg, formal], [result, formal], lengths=[[['operand', 0, [0]]]])
+    sig[5] = [['within', ['literal', 1], [length(0), ['literal', high]]]]
+    operands, results = row_types(v)
+    return raw('signature', sig), types(operands), types(results)
 
 
 def materialize(group, v):
@@ -50,10 +62,8 @@ def materialize(group, v):
     m[4] = signature([p, p], [p, p], settings=[['length', 0], ['length', 1], ['axes']])
     m[5] = [['required']] * 3
     if group == 'setting':
-        slot = ['length', length(0)] if v['slot 0 required length'] == 'length' else number('u8', 1)
-        slots = [slot, ['length', length(v['slot 1 length number of 3'])], ['axes', v['slot 2 axes']]]
-        slots += [slot] * (v['settings required 3'] - 3)
-        return raw('meaning', m), raw('attributes', [slots, v['instance without children']])
+        attrs = [row_settings(v), v['instance without children']]
+        return raw('meaning', m), raw('attributes', attrs)
     if group == 'counts':
         return raw('meaning', m), *(v[k] for k in GROUPS[group])
     if group == 'binding':

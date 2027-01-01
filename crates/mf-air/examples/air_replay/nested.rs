@@ -136,7 +136,6 @@ pub fn program(k: u64, order: u8, edit: u8) -> Program {
                     instance: Some((j - 2) as u64),
                     ..Default::default()
                 },
-                ..Default::default()
             },
         });
     }
