@@ -29,8 +29,6 @@ pub struct Decision {
 impl Decision {
     pub fn run(&self, lengths: &[i64]) -> std::result::Result<(), Stop> {
         self.limits.run(lengths)?;
-        // The query itself must be available, even if a product in a
-        // different scope constraint still depends on a later producer.
         for d in &self.compared {
             Dim::specialise(std::slice::from_ref(d), lengths)?;
         }
@@ -74,6 +72,7 @@ impl Scope {
         entry: &[Constraint],
     ) -> Result<Decision> {
         self.validate(entry)?;
+        self.require_open()?;
         self.check_axes(std::slice::from_ref(a), entry)?;
         self.check_axes(std::slice::from_ref(b), entry)?;
         let comparison = a.compare(b)?;
@@ -110,7 +109,7 @@ impl Scope {
         // does not change the check at entry or any stored comparison.
         assumptions.extend_from_slice(entry);
         for (i, length) in self.lengths.iter().enumerate() {
-            if let Length::Open(Some(r)) | Length::Fresh(r) = length {
+            if let Length::Open(Some(r)) = length {
                 assumptions.push(Within(Dim::Length(i as u64), r.clone()));
             }
         }

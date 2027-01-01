@@ -273,17 +273,6 @@ impl Range {
     }
 }
 impl Constraint {
-    pub(super) fn references(&self, variables: &mut BTreeSet<u64>) -> Result<()> {
-        for d in self.sides() {
-            variables.extend(d.variables()?);
-        }
-        if let Self::Conditioned { premises, .. } = self {
-            for p in premises {
-                p.references(variables)?;
-            }
-        }
-        Ok(())
-    }
     fn sides(&self) -> Vec<&Dim> {
         match self {
             Self::Equal(a, b)

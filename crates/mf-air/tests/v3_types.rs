@@ -1056,7 +1056,7 @@ fn unused_fresh_slots_are_refused_even_with_nonempty_ranges() {
         },
         entry: vec![],
     };
-    for n in [1, 2] {
+    for n in [0, 1, 2, 1, 0, 3, 0] {
         unbound(child.bind(&[array(&[Literal(n)])], &[array(&[])]));
     }
 }
@@ -1304,7 +1304,9 @@ fn product_limits_are_checked_also_in_true_premises_at_the_root() {
 }
 
 fn unbound<T>(result: std::result::Result<T, Refusal>) {
-    let error = result.err().expect("v1 has no fresh producer");
+    let Err(error) = result else {
+        panic!("v1 has no fresh producer")
+    };
     assert_eq!(
         (error.kind, error.reason),
         ("ShapeMismatch", "unbound length")
@@ -1430,14 +1432,13 @@ fn a_fresh_source_cannot_supply_a_result_on_this_or_an_earlier_row() {
         port: 1,
         path: vec![0],
     }]);
-    for _ in 0..2 {
-        unbound(sig.bind(&[], &outputs, &[], &caller));
-        sig.lengths.reverse();
-        sig.lengths[0] = vec![Source::Result {
-            port: 0,
-            path: vec![0],
-        }];
-    }
+    unbound(sig.bind(&[], &outputs, &[], &caller));
+    sig.lengths.reverse();
+    sig.lengths[0] = vec![Source::Result {
+        port: 0,
+        path: vec![0],
+    }];
+    unbound(sig.bind(&[], &outputs, &[], &caller));
     for swap in [false, true] {
         let mut b = fresh_child(vec![Length(0), Length(1)]);
         b.scope.lengths = vec![
@@ -1510,4 +1511,35 @@ fn private_lengths_and_products_cannot_bypass_admission() {
         &b.parameters,
         &[array(&[Length(0), Literal(2), Literal(0)])],
     ));
+}
+
+#[test]
+fn unavailable_sources_precede_duplicates_and_cannot_be_supplied_by_a_call() {
+    let mut sig = producing_signature();
+    sig.lengths[0].push(Source::Result {
+        port: 0,
+        path: vec![0],
+    });
+    let results = [array(&[Length(0)])];
+    unbound(sig.bind(&[], &results, &[], &open(1)));
+    let mut caller = fresh_child(vec![]).scope;
+    caller.lengths.push(Declaration::Open(None));
+    let child = Boundary {
+        scope: open(1),
+        yields: results.to_vec(),
+        ..Default::default()
+    };
+    let children = [child];
+    let mut rows = caller.rows_with_entry(&[]).unwrap();
+    for _ in 0..2 {
+        unbound(Control::Call.check_row(&[], &results, &children, None, &caller));
+        let checks = Control::Call.check(&[], &results, &children, None).unwrap();
+        unbound(rows.admit(&[], &results, &[], &checks));
+        let good = [array(&[Length(1)])];
+        let checks = Control::Call
+            .check_row(&[], &good, &children, None, &caller)
+            .unwrap();
+        rows.admit(&[], &good, &[], &checks).unwrap();
+        unbound(rows.finish());
+    }
 }

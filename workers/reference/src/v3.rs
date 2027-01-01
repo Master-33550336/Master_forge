@@ -4,8 +4,7 @@ use super::{
     Element, Error::*, MAX_ELEMENTS, Node, Number, Result, Tensor, Type, count, ops, types,
 };
 use mf_air::inspection::v3_types::{
-    Axis, AxisRole, Boundary, Control, Dim, Element as E, Length, Precision, Stop, Type as Port,
-    VisitLengths,
+    Axis, AxisRole, Boundary, Control, Dim, Element as E, Precision, Stop, Type as Port,
 };
 
 pub fn positions(n: i64) -> Result<Tensor> {
@@ -48,8 +47,7 @@ fn scalar(t: &Tensor) -> Result<i128> {
     };
     Ok(*n)
 }
-/// A guarded prefix for a registered producer. No new operation is
-/// registered in the public profile by this computation.
+/// Slice a concrete tensor. This helper does not bind a symbolic length.
 pub fn prefix(x: &Tensor, k: &Tensor) -> Result<Tensor> {
     input(x)?;
     input(k)?;
@@ -175,7 +173,7 @@ pub struct TypedControl<'a> {
     pub outputs: &'a [Port],
     pub children: &'a [Boundary],
 }
-fn matches_port(port: &Port, ty: &Type, lengths: &VisitLengths, output: bool) -> Result<()> {
+fn matches_port(port: &Port, ty: &Type, lengths: &[i64]) -> Result<()> {
     let Port::Tensor(p, axes) = port else {
         return Err(ShapeMismatch);
     };
@@ -184,10 +182,9 @@ fn matches_port(port: &Port, ty: &Type, lengths: &VisitLengths, output: bool) ->
         return Err(ShapeMismatch);
     }
     for (axis, &width) in axes.iter().zip(d) {
-        match lengths.extent(&axis.dim).map_err(stop)? {
-            Some(n) if n as u64 == width as u64 => (),
-            None if output => (),
-            _ => return Err(ShapeMismatch),
+        let n = axis.dim.extent(lengths).map_err(|e| stop(e.into()))?;
+        if n as u64 != width as u64 {
+            return Err(ShapeMismatch);
         }
     }
     Ok(())
@@ -206,40 +203,6 @@ impl TypedControl<'_> {
         lengths: &[i64],
         mut visit: impl FnMut(usize, usize, &[Tensor]) -> Result<Vec<Tensor>>,
     ) -> Result<Vec<Tensor>> {
-        self.run_with_fresh(args, results, lengths, |i, j, frame, produced| {
-            let ys = visit(i, j, frame)?;
-            // A bare result axis exposes a computed value directly. Do
-            // not infer a length by inverting an expression.
-            let boundary = &self.children[i];
-            let mut seen = std::collections::BTreeSet::new();
-            for (formal, y) in boundary.yields.iter().zip(&ys) {
-                let Port::Tensor(_, axes) = formal else {
-                    continue;
-                };
-                for (axis, &width) in axes.iter().zip(y.ty.array()?.1) {
-                    if let Dim::Length(k) = axis.dim
-                        && matches!(
-                            boundary.scope.lengths.get(k as usize),
-                            Some(Length::Fresh(_))
-                        )
-                        && seen.insert(k)
-                    {
-                        produced.push((k, i64::try_from(width).map_err(|_| Budget)?));
-                    }
-                }
-            }
-            Ok(ys)
-        })
-    }
-    /// Report each fresh binder used by a yield, range or constraint once,
-    /// including private binders that appear only inside expressions.
-    pub fn run_with_fresh(
-        &self,
-        args: &[Tensor],
-        results: &[Type],
-        lengths: &[i64],
-        mut visit: impl FnMut(usize, usize, &[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
-    ) -> Result<Vec<Tensor>> {
         let control = self.op;
         let children = self.children;
         let checks = control
@@ -253,29 +216,20 @@ impl TypedControl<'_> {
         if self.inputs.len() != args.len() || self.outputs.len() != results.len() {
             return Err(ShapeMismatch);
         }
-        let entry = checks.entry_values(lengths).map_err(stop)?;
+        checks.run(lengths).map_err(stop)?;
         for (p, t) in self.inputs.iter().zip(args) {
             input(t)?;
-            matches_port(p, &t.ty, &entry, false)?;
+            matches_port(p, &t.ty, lengths)?;
         }
         for (p, t) in self.outputs.iter().zip(results) {
-            matches_port(p, t, &entry, true)?;
+            matches_port(p, t, lengths)?;
         }
         let mut enter = |i: usize, j, frame: &[Tensor], expected: &[Type]| {
             let child = checks.children.get(i).ok_or(InvalidProgram)?;
             if control != Control::Call {
-                child.run_entry(lengths).map_err(stop)?;
+                child.run(lengths).map_err(stop)?;
             }
-            let mut produced = Vec::new();
-            let ys = visit(i, j, frame, &mut produced)?;
-            if control == Control::Call {
-                let values = checks.return_values(lengths, &produced).map_err(stop)?;
-                for (p, t) in self.outputs.iter().zip(results) {
-                    matches_port(p, t, &values, false)?;
-                }
-            } else {
-                child.run_with_fresh(lengths, &produced).map_err(stop)?;
-            }
+            let ys = visit(i, j, frame)?;
             verify(&ys, expected)?;
             Ok(ys)
         };
