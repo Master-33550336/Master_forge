@@ -7,7 +7,7 @@ from verify import pack
 
 class Bytes(unittest.TestCase):
     def test_freeze(self):
-        self.assertEqual(freeze(AIR).hex(), '06eaccd91df51368d686d7b8237f98bf9043cffff1c01d31e36f05699d826c3e')
+        self.assertEqual(freeze(AIR).hex(), '1286d52538ca0cd5fcbd8ab2936e32115e2f26edf6b5a405ef4b746a941a875f')
         self.assertEqual(freeze(STORE).hex(), 'e7e9615cc339f0fb2b9b5b5cc27498fddd6e4e30234b5f1b1e11ca221760989b')
         self.assertEqual(digest(b'').hex(), 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262')
 
@@ -35,12 +35,12 @@ class Records(unittest.TestCase):
     def test_worked(self):
         from records import worked, exchange
         for first, ordered, view, plain in [
-            (True, '64518afe0d339abb01576d57ad9a937cb29afb965ccdde33cc90d7b00d7b9cdb',
-             '767042f66e3e3f0d97e2ee29881809f60ee3eb07f73866346a77abbc38e7f0ae',
-             '33ebd14197a92587a9e213347d4098712f28b05d2f96eb43d837b2560d2cf0b8'),
-            (False, 'bb833d2709de658d611174438117d6cf711993e4a5328558db44e6ab7a6ca9a4',
-             '749724ae391da2df13f7a3937663531b176d1d63ed019e3db1956f504c77497f',
-             'f8aacf8b1cc7ac6096753845651b19620b24e770189c5e76f305a0ef829d86f2')]:
+            (True, '8420c3678509145e900c0177513fa57f84ce54d4db141972a1951f45c119cf28',
+             '7545e687b12228f58cdd163aef4b5d6663e18c896d04aa74049f18fda615b6cf',
+             '7b80e44b99b46162d5a955e2f90eb89d6ccb1d09702a7696841c0a451bf32864'),
+            (False, '799f6c4cb2ef1e4ffed1d7f5dd573c7d931b1d3da5940c8b9ebb8f9145382464',
+             '42f15a06a233415736e530cd1da0f11be082d58a8b972849dfe3d0c9a2698e72',
+             '69f87284419844b8d9932ee9aa9ff576e9b87838997fcbf1e1691c01d948af66')]:
             region = worked(first)
             self.assertEqual(region.root, '0x' + ordered)
             self.assertEqual(region.view, '0x' + view)
@@ -54,9 +54,9 @@ class Storage(unittest.TestCase):
         from storage import Store, chain
         from records import worked
         for graph, expected in [
-            (worked(True), '720dce40fee734bf21db5b4b11dcc28061ae77425faeb454b383032b47ec57ae'),
-            (worked(False), '6ab94d12d150db904b09ee3d7583186937a93694f2233dc99dd941435ad56f08'),
-            (chain(300, 7), 'fe9b8f5bf03d6656033262b9154031e877761b416c805dabc8195c411f18f76c')]:
+            (worked(True), 'e0122f8d620a13379e076d82266a2f82c3dd20283dc327234591b540b7b847a1'),
+            (worked(False), '4885163e71760a331282364a81f3bc78b08d3dffe7a301d53115f7b59d6e86a5'),
+            (chain(300, 7), 'ce1efdc21f86d0d375a95e44f1583955da932519e948d45f614fe8ff9d9b0f01')]:
             self.assertEqual(Store().region(graph).hex(), expected)
 
     def test_cuts(self):
@@ -103,8 +103,17 @@ class Corpus(unittest.TestCase):
             guards = {(check['name'],check['reason'],check['phase'])
                       for r in files['limits'] if r['schema']==schema
                       for check in r.get('refusals',[])}
-            self.assertEqual(refused-got, {('LimitExceeded','count or length',p)
-                                          for p in (4,5)} if schema=='air' else set())
+            if schema=='air':
+                proof = {(r['expected'].name,r['expected'].reason,r['phases']['expected'])
+                         for r in files['scenarios'] if r['family']=='proof'
+                         and 'phases' in r and 'expected' in r['phases']}
+                # The existing refusal corpus still covers every old wire condition.
+                self.assertEqual(len(proof-got-guards),22)
+                self.assertEqual(proof & guards,{('LimitExceeded','definition proof',4),
+                                                ('LimitExceeded','count or length',4),
+                                                ('LimitExceeded','count or length',5)})
+                self.assertEqual(refused-got-guards,proof-got-guards)
+                got |= proof
             self.assertEqual(refused,got|guards)
             kept = {(v['name'],v['reason'],v.get('phase')) for v in files['refusals']
                     if v['schema']==schema and 'also' not in v}
@@ -122,7 +131,7 @@ class Corpus(unittest.TestCase):
         # §13.4, including the one-byte excess even though slots cost eight.
         limits = {(r['limit'],r['value']):r for r in self.files['limits'] if r['schema']=='air'}
         for name,cap in [('rule_items',256),('rule_operations',4194304),
-                         ('rule_visits',2097152),('rule_live_bytes',1048576)]:
+                         ('rule_visits',2097152),('rule_live_bytes',1048576),('proof_steps',1048576)]:
             for value in (cap-1,cap,cap+1):
                 row = limits[name,value]
                 self.assertEqual(bytes.fromhex(row['hex']),pack('u64',value))
@@ -131,10 +140,131 @@ class Corpus(unittest.TestCase):
                     self.assertNotIn('refusals',row)
                     continue
                 sites = [('encoded',2),('definition',4),('row step 5',5),('row step 11',5)]
+                if name=='proof_steps':
+                    self.assertEqual(row['refusals'],[dict(site='definition',phase=4,
+                        name='LimitExceeded',reason='definition proof')])
+                    continue
                 if name!='rule_items':
                     sites = [('row step 11',5)]
                 self.assertEqual(row['refusals'],[dict(site=site,phase=phase,
                     name='LimitExceeded',reason='count or length') for site,phase in sites])
+
+    def test_proof_scenarios(self):
+        rows = {r['id']:r for r in self.files['scenarios'] if r['family']=='proof'}
+        for key,answer in [('setting','RuleSettingOverflow/setting'),
+                           ('item','RuleItemOverflow/setting item'),
+                           ('range','NegativeRangeEnd/range end'),
+                           ('at-low','RuleIndexOutside/at index'),
+                           ('at-high','RuleIndexOutside/at index'),
+                           ('stride','StrideIndexOutside/stride index'),
+                           ('find','RuleValueNotFound/find'),
+                           ('add','RuleAddOverflow/add'),
+                           ('sub','RuleSubtractOverflow/sub'),
+                           ('mod-negative','RuleDivisorInvalid/mod divisor'),
+                           ('exponent','NegativeExponent/power exponent'),
+                           ('power','RulePowerOverflow/power result'),
+                           ('extent','NegativeDigitExtent/digit extent'),
+                           ('step','NegativeDigitStep/digit step'),
+                           ('gives','NegativeGivenAxis/gives axis'),
+                           ('reduction','NegativeReductionLength/reduction length'),
+                           ('bits-negative-field','NegativeBitField/bits field'),
+                           ('bits-negative-start','NegativeBitStart/bits start'),
+                           ('bits-negative-count','NegativeBitCount/bits count'),
+                           ('bits-start','BitStartOutside/bits start'),
+                           ('bits-count','BitCountOutside/bits count'),
+                           ('bits-child-mod','RuleDivisorInvalid/mod divisor'),
+                           ('bits-child-add','RuleAddOverflow/add'),
+                           ('hn','DefinitionInvalid/rule'),
+                           ('ba','PortMismatch/count'),
+                           ('ab','LimitExceeded/count or length'),
+                           ('limited','LimitExceeded/definition proof'),
+                           ('domain-empty','EmptyRuleDomain/no assignment'),
+                           ('open-both','PortMismatch/open count')]:
+            self.assertEqual(rows[key]['expected'],answer,key)
+            self.assertEqual(rows[key]['phases']['expected'],5 if key=='open-both' else 4)
+        self.assertEqual(rows['hn']['witness'],[2,1])
+        self.assertEqual(rows['ba']['witness'],[1,0])
+        self.assertEqual(rows['ab']['witness'],[0,1])
+        self.assertEqual(rows['limited']['limit'],1048576)
+        for key,at in [('bits-child-mod',1),('bits-child-add',2)]:
+            control = rows[key+'-ok']
+            self.assertEqual(control['expr'],['bits',['int',63],['int',at],['int',1]])
+            self.assertEqual(control['value'],1)
+        for name in ('bits','digits','group_dequantize','codebook','codebook_scaled'):
+            for suffix in ('','-ok'):
+                row = rows['weight-'+name+suffix]
+                self.assertEqual(row['expected'],'accept' if suffix else 'ProductTooLarge/i64')
+                self.assertEqual(row['step'],11)
+                cols = row['declared'][1]
+                if name=='bits':
+                    values = [8*row['operands'][0][1],cols*row['settings'][0]]
+                    self.assertEqual(values[0],values[1])
+                else:
+                    width = row['operands'][int(name!='digits')][1]
+                    values = [(width-1)*8,width*8]
+                    self.assertLess(values[0],cols)
+                    self.assertLessEqual(cols,values[1])
+                self.assertEqual(row['products'],values)
+                self.assertEqual(max(values),2**63-(16 if name=='bits' else 8)
+                                 if suffix else 2**63)
+        self.assertEqual([rows['limited-'+str(n)]['expected'] for n in (6,5,4)],
+                         ['accept','ShapeMismatch/shape','AxisMissing/axis'])
+
+    def test_proof_inputs(self):
+        rows = {r['id']:r for r in self.files['scenarios'] if r['family']=='proof'}
+        for key,row in rows.items():
+            for field in ('expr','let','need','step','repeat','emit_count','extent'):
+                tree = row.get(field)
+                if isinstance(tree,list):
+                    self.assertEqual(encode('expr',tree),pack('expr',tree),(key,field))
+            for tree in row.get('lets',[]):
+                self.assertEqual(encode('expr',tree),pack('expr',tree),key)
+            if 'order' in row:
+                first,last = (rows[k] for k in row['order'])
+                self.assertEqual(row['expected'],first['expected'])
+                self.assertLessEqual(first['phases']['expected'],last['phases']['expected'])
+            if 'subject' in row:
+                self.assertIn(row['subject'],rows)
+        for key in ('bits-start','bits-count','bits-negative-field','bits-negative-start',
+                    'bits-negative-count','bits-wide','bits-empty','bits-first','bits-second'):
+            for suffix in ('','-ok'):
+                row = rows[key+suffix]
+                x,start,count = [arg[1] for arg in row['expr'][1:]]
+                checks = [(x<0,'NegativeBitField'),(start<0,'NegativeBitStart'),
+                          (count<0,'NegativeBitCount'),(start>=64,'BitStartOutside'),
+                          (count>64-start,'BitCountOutside')]
+                expected = next((name for bad,name in checks if bad),'accept')
+                self.assertEqual(row['expected'].split('/')[0],expected,key)
+        for key in ('setting','item','range','at-low','at-high','stride','find','add','sub',
+                    'mod-zero','mod-negative','exponent','power','extent','step','list',
+                    'bits-start','bits-count','bits-negative-field','bits-negative-start',
+                    'bits-negative-count','bits-wide','bits-empty','bits-child-add','bits-child-mod'):
+            for site in ('repeat','emit','reduction'):
+                self.assertEqual(rows[key+'-'+site]['expected'],rows[key]['expected'])
+            for suffix in ('-skip','-stop','-empty','-ok'):
+                self.assertEqual(rows[key+suffix]['expected'],'accept')
+
+    def test_small_proofs(self):
+        from itertools import product
+        rows = {r['id']:r for r in self.files['scenarios'] if r['family']=='proof'}
+        for key in ('ba','ba-at','ba-map','ba-keep','ba-nested','ba-index','ab'):
+            for a,b in product(range(2),repeat=2):
+                row = rows[f'{key}-{a}{b}']
+                expected = ('PortMismatch/count' if a else
+                            'LimitExceeded/count or length' if b else 'accept')
+                self.assertEqual(row['expected'],expected,row['id'])
+        for h,n in product(range(4),repeat=2):
+            row = rows[f'hn-{h}{n}']
+            expected = {(1,2):'LimitExceeded/count or length',(2,1):'DefinitionInvalid/rule'}
+            self.assertEqual(row['expected'],expected.get((h,n),'accept'),row['id'])
+        for width in (1,2,4,8,64):
+            row = rows[f'tree-{width}']
+            entries = 1
+            for _ in range(width):
+                entries = 1+2*entries
+            self.assertEqual(row['full_case_entries'],entries)
+            self.assertEqual(row['expected'],'accept' if entries<=1048576
+                             else 'LimitExceeded/definition proof')
 
     def test_weights(self):
         from weights import weights
@@ -228,7 +358,7 @@ class Corpus(unittest.TestCase):
         # Storage §8 includes the operation ID in the row window.
         # These neighbouring chains straddle the shared-row threshold.
         graphs = {g['id']:g for g in self.files['graphs']}
-        for fan,ends in [(6,[24,280,300]),(7,[256,300]),(8,[256,300])]:
+        for fan,ends in [(6,[256,300]),(7,[22,278,300]),(8,[25,281,300])]:
             self.assertEqual(graphs[f'chain-300-{fan}']['ends']['air-rows'],ends)
 
     def test_leaf_ends(self):
@@ -834,6 +964,7 @@ class Corpus(unittest.TestCase):
 import sys
 from pathlib import Path
 from types import ModuleType
+sys.path.insert(0,str(Path.cwd()))
 source = Path('rules.py').read_text()
 for key in ('signature_unit','signature_floor'):
     assert source.count(repr(key))==1
@@ -850,7 +981,7 @@ except ValueError as exc:
 else:
     raise AssertionError('The replay accepted transposed signature conditions')
 """
-        subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).parent,check=True)
+        subprocess.run([sys.executable,'-I','-c',code],cwd=Path(__file__).parent,check=True)
 
     def test_refuse_substitute_signature_control(self):
         from audit_doubles import audit
