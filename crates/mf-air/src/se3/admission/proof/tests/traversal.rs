@@ -348,7 +348,37 @@ fn every_rule_and_table_refusal_has_its_own_place() {
     sites.push(operation::child_count(&sig, 1).unwrap_err());
     sites.push(row.counts(1, 0).unwrap_err());
     sites.push(row.counts(0, 1).unwrap_err());
-    assert_eq!(sites.len(), 74);
+    for (source, expected) in [("int(2)", "declared count"), ("setting(0)", "multiplicity")] {
+        let emit = registry::test_instruction("emit", &format!("some({source}) []"));
+        let t = tuple(&[&1u64.to_le_bytes(), &tuple(&[&emit])]);
+        let m = claims::field_changed(base, 6, &boundary::sum(3, &[&t]));
+        let row = operation::Row {
+            m: &m,
+            sig: &sig,
+            settings: &[Some(Setting::Length(Dim::Length(0)))],
+            children: vec![],
+            body: None,
+        };
+        let err = table::expand(&row, &[], &[tensor(&[])], &mut Checks::default()).unwrap_err();
+        assert_eq!(err.place, [RuleSite::Check(expected), RuleSite::EmitCount]);
+        sites.push(err);
+    }
+
+    let terms = boundary::sum(1, &[&registry::test_expression("int(-1)")]);
+    let m = claims::field_changed(base, 10, &terms);
+    let test = operation::Row {
+        m: &m,
+        sig: &sig,
+        settings: &[],
+        children: vec![],
+        body: None,
+    };
+    let direct = claims::field_changed(&m, 6, &boundary::unit(1));
+    let bad = operation::Row { m: &direct, ..test };
+    let err = table::expand(&bad, &[], &[], &mut Checks::default()).unwrap_err();
+    assert_eq!(err.place, [RuleSite::Check("terms"), RuleSite::Reduction]);
+    sites.push(err);
+    assert_eq!(sites.len(), 77);
     let mut seen = vec![];
     for e in sites {
         assert!(
@@ -356,5 +386,112 @@ fn every_rule_and_table_refusal_has_its_own_place() {
             "{e:?} after {seen:?}"
         );
         seen.push(e.place);
+    }
+}
+
+#[test]
+fn list_products() {
+    let bad = choose(
+        Expr::Less(boxed(Slot(0)), n(0)),
+        Expr::Mod(n(1), n(0)),
+        Int(1),
+    );
+    let xs = int_list(vec![bad, Int(1 << 62), Int(4)]);
+    let mapped = Expr::Each(boxed(xs.clone()), boxed(Local(0)));
+    let kept = Expr::Keep(boxed(xs.clone()), boxed(yes()));
+    let picked = choose(yes(), xs.clone(), int_list(vec![]));
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    let results = [xs, mapped, kept, picked].map(|v| {
+        table::arity(&Expr::Product(boxed(v)), &values)
+            .unwrap_err()
+            .name
+    });
+    assert_eq!(results, ["ProductTooLarge"; 4]);
+}
+
+#[test]
+fn place_at_dimension_limit() {
+    let d = (1..crate::MAX_TYPE_DEPTH).fold(Dim::Length(0), |v, _| {
+        Dim::Add(Box::new(v), Box::new(Dim::Literal(0)))
+    });
+    let scope = Scope {
+        lengths: vec![Length::Open(None)],
+        constraints: vec![],
+    };
+    scope.check_axes(std::slice::from_ref(&d), &[]).unwrap();
+    let values = [Some(Setting::Length(d))];
+    let e = Expr::Add(boxed(Slot(0)), n(0));
+    let failure = |site| table::arity_at(&e, &values, Some((site, 1))).unwrap_err();
+    let r = failure(RuleSite::Repeat);
+    let s = failure(RuleSite::EmitCount);
+    assert_ne!(r.place, s.place, "{r:?} {s:?}");
+}
+
+#[test]
+fn no_value_reaches_no_body_or_arm() {
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    let test = || Expr::Less(boxed(Slot(0)), n(0));
+    let no_test = choose(
+        test(),
+        eq(Expr::Mod(n(1), n(0)), Int(0)),
+        eq(Int(1), Int(0)),
+    );
+    let no_list = choose(test(), Expr::Range(n(-1)), int_list(vec![]));
+    let e = choose(no_test, excess(), Int(1));
+    let f = Expr::Count(boxed(Expr::Each(boxed(no_list.clone()), boxed(excess()))));
+    let g = Expr::Count(boxed(Expr::Keep(
+        boxed(no_list),
+        boxed(eq(excess(), Int(1))),
+    )));
+    let names = [e, f, g].map(|expr| table::arity(&expr, &values).unwrap_err().name);
+    assert_eq!(names, ["PortMismatch"; 3]);
+}
+
+#[test]
+fn propagate_open_product() {
+    let x = choose(
+        Expr::Less(boxed(Slot(0)), n(0)),
+        Expr::Mul(n(1 << 62), n(4)),
+        Int(1),
+    );
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    let list = int_list(vec![x.clone(), Int(0)]);
+    let terms = [
+        Expr::Mul(boxed(x.clone()), n(1)),
+        Expr::Mul(boxed(x.clone()), n(0)),
+        Expr::Product(boxed(list.clone())),
+        Expr::Count(boxed(list.clone())),
+        Expr::At(boxed(list.clone()), n(1)),
+        Expr::Stride(boxed(list), n(0)),
+        Expr::Add(boxed(x), n(0)),
+    ];
+    for v in terms {
+        let e = choose(eq(v.clone(), v.clone()), Int(1), Int(2));
+        assert_eq!(
+            table::arity(&e, &values),
+            Err(error("PortMismatch", "open count").site(RuleSite::Check("open count"))),
+            "{v:?}"
+        );
+    }
+}
+
+#[test]
+fn product_must_still_check_formed_factors() {
+    let bad = choose(
+        Expr::Less(boxed(Slot(0)), n(0)),
+        Expr::Mul(n(1 << 62), n(4)),
+        Int(1),
+    );
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    for pos in 0..=2 {
+        let mut items = vec![Int(1 << 62), Int(4)];
+        items.insert(pos, bad.clone());
+        let xs = int_list(items);
+        let c = Expr::Product(boxed(Expr::Each(boxed(xs), boxed(Local(0)))));
+        assert_eq!(
+            table::arity(&c, &values).unwrap_err().name,
+            "ProductTooLarge",
+            "{pos}"
+        );
     }
 }

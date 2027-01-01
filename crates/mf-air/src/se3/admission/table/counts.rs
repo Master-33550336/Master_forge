@@ -269,3 +269,126 @@ fn only_reached_lists_must_fit_over_the_declared_setting_domain() {
             .site(RuleSite::Child(1)))
     );
 }
+
+#[test]
+fn view_parts() {
+    let settings = [Some(Setting::Length(Dim::Length(0)))];
+    let mut state = frame(&[tensor(1)], &[tensor(1)], &settings).unwrap();
+    let guard = "less(setting(0),int(0))";
+    let digit = "digit(int(1),int(1))";
+    let group = "list(digit,[digit(int(1),int(1))])";
+    let results = [
+        format!("choose({guard},{group},{group})"),
+        format!("list(digit,[choose({guard},{digit},{digit})])"),
+        format!("list(digit,[digit(int(1),choose({guard},mod(int(1),int(0)),int(1)))])"),
+    ]
+    .map(|g| {
+        let emit =
+            registry::test_instruction("emit", &format!("none [view(0,list(list(digit),[{g}]))]"));
+        state.run(&tuple(&[&emit]), &[tensor(1)], None)
+    });
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+#[test]
+fn step11_no_value() {
+    let settings = [Some(Setting::Length(Dim::Length(0)))];
+    let results = [
+        "choose(choose(less(setting(0),int(0)),equal(mod(int(1),int(0)),int(0)),equal(int(1),int(0))),count(range(int(257))),int(1))",
+        "each(choose(less(setting(0),int(0)),range(int(-1)),list(int,[])),range(int(257)))",
+        "keep(choose(less(setting(0),int(0)),range(int(-1)),list(int,[])),equal(count(range(int(257))),int(1)))",
+    ].map(|e| {
+        let mut state = frame(&[], &[], &settings).unwrap();
+        state.eval(&decode::expr(&registry::test_expression(e)))
+    });
+    assert!(
+        results.iter().all(|x| matches!(x, Ok(NoValue))),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn only_open_inputs_trigger_symbolic_loops() {
+    let settings = [Some(Setting::Length(Dim::Length(0)))];
+    for expr in [
+        "choose(choose(less(setting(0),int(0)),equal(mul(int(4611686018427387904),int(4)),int(0)),equal(int(1),int(0))),count(range(int(257))),int(1))",
+        "each(choose(less(setting(0),int(0)),range(mul(int(4611686018427387904),int(4))),list(int,[])),range(int(257)))",
+        "keep(choose(less(setting(0),int(0)),range(mul(int(4611686018427387904),int(4))),list(int,[])),equal(count(range(int(257))),int(1)))",
+    ] {
+        let mut state = frame(&[], &[], &settings).unwrap();
+        let answer = state.eval(&decode::expr(&registry::test_expression(expr)));
+        assert_eq!(answer, Ok(NoValue), "{expr}");
+    }
+}
+
+#[test]
+fn place_at_which_group() {
+    let settings = [Some(Setting::Length(Dim::Length(0)))];
+    let group = "list(digit,[digit(int(1),int(1))])";
+    let term = format!("choose(less(setting(0),int(0)),{group},{group})");
+    let results = [format!("{term},{group}"), format!("{group},{term}")].map(|g| {
+        let mut state = frame(&[tensor(1)], &[tensor(1)], &settings).unwrap();
+        let emit =
+            registry::test_instruction("emit", &format!("none [view(0,list(list(digit),[{g}]))]"));
+        state.run(&tuple(&[&emit]), &[tensor(1)], None)
+    });
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+#[test]
+fn place_at_which_digit() {
+    let settings = [Some(Setting::Length(Dim::Length(0)))];
+    let digit = "digit(int(1),int(1))";
+    let term = format!("choose(less(setting(0),int(0)),{digit},{digit})");
+    let results = [format!("{term},{digit}"), format!("{digit},{term}")].map(|g| {
+        let mut state = frame(&[tensor(1)], &[tensor(1)], &settings).unwrap();
+        let emit = registry::test_instruction(
+            "emit",
+            &format!("none [view(0,list(list(digit),[list(digit,[{g}])]))]"),
+        );
+        state.run(&tuple(&[&emit]), &[tensor(1)], None)
+    });
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+#[test]
+fn live_after_list_choice() {
+    let settings = [Some(Setting::Length(Dim::Length(0)))];
+    let mut state = frame(&[], &[], &settings).unwrap();
+    let before = state.meter.live;
+    let e = "choose(equal(int(1),int(1)),list(int,[choose(less(setting(0),int(0)),mul(int(4611686018427387904),int(4)),int(1)),int(2)]),list(int,[]))";
+    let v = state
+        .eval(&decode::expr(&registry::test_expression(e)))
+        .unwrap();
+    assert_eq!(state.meter.live - before, v.bytes().unwrap(), "{v:?}");
+}
+#[test]
+fn step11_product_after_each() {
+    let settings = [Some(Setting::Length(Dim::Length(0)))];
+    let mut state = frame(&[], &[], &settings).unwrap();
+    let e = "product(each(list(int,[choose(less(setting(0),int(0)),mul(int(4611686018427387904),int(4)),int(1)),int(4611686018427387904),int(4)]),local(0)))";
+    let answer = state.eval(&decode::expr(&registry::test_expression(e)));
+    assert!(
+        matches!(&answer,Err(e) if e.name=="ProductTooLarge"),
+        "{answer:?}"
+    );
+}
+#[test]
+fn depth_in_compare() {
+    let d = (1..crate::MAX_TYPE_DEPTH).fold(Dim::Length(0), |v, _| {
+        Dim::Add(Box::new(v), Box::new(Dim::Literal(0)))
+    });
+    let scope = Scope {
+        lengths: vec![Length::Open(None)],
+        constraints: vec![],
+    };
+    scope.check_axes(std::slice::from_ref(&d), &[]).unwrap();
+    let settings = [Some(Setting::Length(d))];
+    let e = "choose(equal(add(setting(0),int(0)),int(0)),int(1),int(2))";
+    let expr = decode::expr(&registry::test_expression(e));
+    let answer = arity_at(&expr, &settings, Some((RuleSite::Repeat, 1))).unwrap_err();
+    assert!(
+        answer.place.contains(&RuleSite::Repeat) && answer.place.contains(&RuleSite::Child(0)),
+        "{answer:?}"
+    );
+}
