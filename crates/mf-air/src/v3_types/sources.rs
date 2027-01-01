@@ -112,6 +112,7 @@ impl RowSources<'_> {
         if let Some(&k) = new.keys().find(|k| !found.contains(k)) {
             return Err(UNBOUND.at(k, &[]));
         }
+        checks.check_index()?;
         self.next = self.next.checked_add(1).ok_or(LIMIT)?;
         self.constants.merge(checks.constants);
         self.producers.sites.extend(places);

@@ -131,6 +131,7 @@ impl Control {
         caller: Option<&Scope>,
     ) -> Result<Checks> {
         let checks = self.check_ports(args, results, children, literal, caller)?;
+        checks.check_index()?;
         checks.constants.check()?;
         checks.constants.tokens()?;
         Ok(checks)
@@ -249,13 +250,15 @@ impl Control {
         for child in &out.children {
             child.sources()?;
             out.required.extend_from_slice(&child.required);
-            if *self != Call && child.exports {
-                return Err(MULTIPLE);
+            if *self != Call
+                && let Some(e) = &child.export_error
+            {
+                return Err(e.clone());
             }
         }
-        if *self == Switch && literal.is_some_and(|i| i < 0 || i >= children.len() as i128) {
-            return Err(Refusal::new("SwitchIndexOutside", "index"));
-        }
+        // A row checks source availability before its constant index.
+        out.invalid_index =
+            *self == Switch && literal.is_some_and(|i| i < 0 || i >= children.len() as i128);
         Ok(out)
     }
 }
@@ -296,6 +299,13 @@ impl Constants {
     }
 }
 impl Checks {
+    pub(super) fn check_index(&self) -> Result<()> {
+        if self.invalid_index {
+            return Err(Refusal::new("SwitchIndexOutside", "index"));
+        }
+        Ok(())
+    }
+
     fn rounds(
         &mut self,
         args: &[Type],
