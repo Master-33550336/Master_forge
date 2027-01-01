@@ -8,6 +8,7 @@ use ports::{Place, strict};
 #[derive(Default, Clone)]
 pub(super) struct Summary {
     pub boundary: Boundary,
+    pub producers: Producers,
     pub strict: bool,
     pub token: bool,
     pub stops: Stops,
@@ -291,6 +292,7 @@ pub(super) fn check(
     }
     ports::state_links(field(bytes, 3), &ps, &ys)?;
     values.check(&sources)?;
+    summary.producers = sources.into_producers();
     let mut n = 0;
     for p in b
         .parameters

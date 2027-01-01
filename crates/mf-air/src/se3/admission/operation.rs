@@ -229,9 +229,14 @@ impl Row<'_> {
     ) -> Result<(Checks, Stops)> {
         let name = text(field(self.m, 2));
         let rule = field(self.m, 6);
-        let mut checks =
-            self.sig
-                .bind_with_entry(args, results, self.settings, &caller.scope, &caller.entry)?;
+        let mut checks = self.sig.resolve(
+            args,
+            results,
+            self.settings,
+            &caller.scope,
+            &caller.entry,
+            self.body.map(|body| &body.producers),
+        )?;
         let mut stops = Stops {
             always: checks.can_stop(),
             ..Stops::default()
@@ -241,9 +246,9 @@ impl Row<'_> {
                 let children = self
                     .children
                     .iter()
-                    .map(|c| c.boundary.clone())
+                    .map(|c| (&c.boundary, &c.producers))
                     .collect::<Vec<_>>();
-                checks = ctrl.check_row(args, results, &children, literal, &caller.scope)?;
+                checks = ctrl.check_regions(args, results, &children, literal, &caller.scope)?;
                 stops.always |= checks.can_stop();
             } else {
                 stops.always |= special(name, args, results, self.settings)?
@@ -281,11 +286,23 @@ impl Row<'_> {
                 _ => return Err(unsupported()),
             }
         } else {
-            stops.always |= table::expand(self, args, results)?;
-            if tag(rule) == 2 {
-                stops.always |= elementwise(&[args, results].concat())?.can_stop();
-            }
+            stops.always |= table::expand(self, args, results, &mut checks)?;
             let body = self.body.ok_or_else(unsupported)?;
+            if tag(rule) == 2 {
+                let aligned = elementwise(&[args, results].concat())?;
+                stops.always |= aligned.can_stop();
+                body.producers
+                    .check_use(&mut checks, Some(&body.boundary), results, |_, _| {
+                        aligned.bindings.first().cloned()
+                    })?;
+            } else if tag(rule) == 1 {
+                body.producers.check_use(
+                    &mut checks,
+                    Some(&body.boundary),
+                    results,
+                    |i, path| args.get(i)?.axis(path).ok().cloned(),
+                )?;
+            }
             let types = variables(&body.boundary, args, results);
             if !self.promised(&types) {
                 stops.inherit(&body.stops, &types);
