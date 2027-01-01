@@ -43,7 +43,9 @@ Match OrderedSchema to the decoded records. Refuse every other pairing.
 | Numeric | none | Numeric with identical dtype and shape |
 | Structured | none | Fields with at least one field |
 
-* TextLines uses LF. CR is legal only in CRLF. Two delimiters produce an
+* TextLines uses LF. CR is legal only in CRLF. A lone CR anywhere in a
+  row, including at the end of input, makes the text malformed. Quarantine
+  the row with reason lone_cr. Two consecutive delimiters produce an
   empty row between them. A final delimiter adds no row. Keep a final
   unterminated row. Text is exact UTF-8 after the declared transform.
   Quarantine malformed text. Raw spans include delimiters.
@@ -80,7 +82,7 @@ input_complete must match the manifest. Use only the following pairs.
 | Disposition | Reason texts |
 | --- | --- |
 | Rejected | schema_reference, field_count, dtype, shape |
-| Quarantined | invalid_utf8, field_count, invalid_layout, invalid_decimal, non_finite |
+| Quarantined | invalid_utf8, lone_cr, field_count, invalid_layout, invalid_decimal, non_finite |
 
 Reject only decoded records that fail the schema. Quarantine a malformed
 row or failed transform, including a CSV field count error. Never accept

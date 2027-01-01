@@ -1,6 +1,6 @@
 version = 1
 
-# README digest = 080b0c5ee34341306f2bbd6887545124d7ab8d413b9760d8274b7c9d57437b2e
+# README digest = 5e75411ceceb7b16521eb6474c0e924bfea43839f18995e9a16b4686db69d1e8
 # See recipe/README.md. QuarantineShard has the wire name Quarantine@1.
 # The unversioned Quarantine tuple in data.toml holds its blob ID.
 [record]
