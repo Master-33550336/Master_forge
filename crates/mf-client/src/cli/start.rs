@@ -2,7 +2,7 @@
 //! project programs, searches PATH or passes its environment to the service.
 use mf_wire::service::Limits;
 use std::{
-    env, fs,
+    env,
     io::{self, Read},
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::Path,

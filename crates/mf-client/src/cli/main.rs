@@ -2,11 +2,8 @@
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
-    match mf_client::cli::run(std::env::args_os().skip(1)) {
-        Ok(output) => {
-            println!("{output}");
-            std::process::ExitCode::SUCCESS
-        }
+    match mf_client::cli::run(std::env::args_os().skip(1), &mut std::io::stdout().lock()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             std::process::ExitCode::FAILURE

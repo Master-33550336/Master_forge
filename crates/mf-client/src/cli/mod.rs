@@ -1,36 +1,165 @@
-//! Command-line adapter for the local service.
+//! Local service commands. A watch prints each confirmed event immediately.
 mod start;
-use std::{ffi::OsString, path::PathBuf};
+use mf_types::{Amount, Intent, ObjectId, ProjectId, RequestId, RevisionId, VERSION};
+use mf_wire::Message;
+use serde_json::json;
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    path::PathBuf,
+};
 
-fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool, bool), &'static str> {
-    let usage = "Expected a command and a private service directory. Usage: mf start|negotiate DATA_DIRECTORY [--json]";
-    let mut args = args.into_iter();
-    let (Some(command), Some(folder), option, None) =
-        (args.next(), args.next(), args.next(), args.next())
-    else {
-        return Err(usage);
-    };
-    if (command != "negotiate" && command != "start")
-        || folder.is_empty()
-        || option.as_ref().is_some_and(|o| o != "--json")
-    {
-        return Err(usage);
-    }
-    Ok((folder.into(), option.is_some(), command == "start"))
+const USAGE: &str = "Unknown command or arguments. Usage: mf start|negotiate DATA_DIRECTORY, mf submit DATA_DIRECTORY PROJECT REQUEST IF_MATCH OBJECT_HEX UNIT MANTISSA EXPONENT, mf watch DATA_DIRECTORY PROJECT INCARNATION AFTER_SEQ, or mf get-view DATA_DIRECTORY PROJECT VIEWPORT PAGE. Append --json for JSON output.";
+
+enum Action {
+    Start,
+    Negotiate,
+    Call(Box<Message>),
 }
 
-pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
-    let (folder, json, launch) = parse(args)?;
-    if launch {
-        let pid = start::start(&folder).map_err(|error| {
-            let message = format!("Service startup failed. {error}. Check the service installation and data directory.");
-            if json { serde_json::json!({"error":message}).to_string() } else { message }
-        })?;
-        return Ok(if json {
-            serde_json::json!({"pid":pid}).to_string()
+fn number<T: std::str::FromStr>(value: &str, name: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("Invalid {name}. Supply an integer in range."))
+}
+
+fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool, Action), String> {
+    let mut args = args.into_iter();
+    let command = args.next().ok_or(USAGE)?;
+    let folder = args
+        .next()
+        .filter(|f| !f.is_empty() && f != "--json")
+        .ok_or(USAGE)?;
+    let mut fields = args
+        .map(|a| a.into_string().map_err(|_| USAGE))
+        .collect::<Result<Vec<_>, _>>()?;
+    let json = fields.last().is_some_and(|s| s == "--json");
+    if json {
+        fields.pop();
+    }
+    let action = match (command.to_str(), fields.as_slice()) {
+        (Some("start"), []) => Action::Start,
+        (Some("negotiate"), []) => Action::Negotiate,
+        (Some("watch"), [p, i, s]) => Action::Call(Box::new(Message::Watch {
+            project: ProjectId::from_raw(number(p, "project")?),
+            incarnation: number(i, "incarnation")?,
+            after_seq: number(s, "sequence")?,
+        })),
+        (Some("get-view"), [p, v, n]) => Action::Call(Box::new(Message::GetView {
+            project: ProjectId::from_raw(number(p, "project")?),
+            // JOIN: decision 286. The broker interprets both fields.
+            viewport: number(v, "viewport")?,
+            page: number(n, "page")?,
+        })),
+        (Some("submit"), [p, r, h, o, u, m, e]) => {
+            let unit = match u.as_str() {
+                "bytes" => 1,
+                "tokens" => 2,
+                "joules" => 3,
+                "seconds" => 4,
+                _ => return Err(mf_types::Reason::Unit.to_string()),
+            };
+            let object = (o.len() == 64)
+                .then(|| crate::builder::unhex(o))
+                .flatten()
+                .and_then(|v| v.try_into().ok())
+                .ok_or("Invalid object ID. Supply exactly 64 hexadecimal digits.")?;
+            Action::Call(Box::new(Message::Submit(Intent {
+                project: ProjectId::from_raw(number(p, "project")?),
+                request: RequestId::from_raw(number(r, "request ID")?),
+                if_match: RevisionId::from_raw(number(h, "expected revision")?),
+                object: ObjectId::from_bytes(object),
+                amount: Amount::from_parts(unit, number(m, "mantissa")?, number(e, "exponent")?)
+                    .map_err(|e| e.to_string())?,
+            })))
+        }
+        _ => return Err(USAGE.into()),
+    };
+    Ok((folder.into(), json, action))
+}
+
+fn render(message: &Message, json: bool) -> String {
+    match message {
+        Message::Features(features) if json => {
+            json!({"version":VERSION,"features":features}).to_string()
+        }
+        Message::Features(features) if features.is_empty() => format!("Protocol version {VERSION}"),
+        Message::Features(features) => format!("Protocol version {VERSION}\nFeatures {features:?}"),
+        Message::Receipt(record) => {
+            let r = record.read();
+            let (project, request, revision, object) = (
+                r.project().raw(),
+                r.request().raw(),
+                r.revision().raw(),
+                r.object().to_hex(),
+            );
+            if json {
+                json!({"project":project,"request":request.to_string(),"revision":revision,"object":object}).to_string()
+            } else {
+                format!(
+                    "Project {project}, request {request}, revision {revision}, object {object}"
+                )
+            }
+        }
+        Message::Summary { objects, watermark } => {
+            let ids: Vec<_> = objects.iter().map(ObjectId::to_hex).collect();
+            if json {
+                json!({"watermark":watermark,"objects":ids}).to_string()
+            } else {
+                std::iter::once(format!("Watermark {watermark}"))
+                    .chain(ids)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        Message::Event {
+            project,
+            incarnation,
+            sequence,
+            detail,
+        } => {
+            let project = project.raw();
+            if json {
+                json!({"project":project,"incarnation":incarnation,"sequence":sequence,"detail":detail}).to_string()
+            } else {
+                format!(
+                    "Project {project}, catalog {incarnation}, sequence {sequence}  {}",
+                    detail.escape_debug()
+                )
+            }
+        }
+        _ => unreachable!("transport checked the response type"),
+    }
+}
+
+pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut impl Write) -> Result<(), String> {
+    let args: Vec<_> = args.into_iter().collect();
+    let json = args.last().is_some_and(|v| v == "--json");
+    execute(args, out).map_err(|error| {
+        if json {
+            json!({"error":error}).to_string()
+        } else {
+            error
+        }
+    })
+}
+
+fn execute(args: Vec<OsString>, out: &mut impl Write) -> Result<(), String> {
+    let (folder, json, action) = parse(args)?;
+    let mut print = |line: String| -> io::Result<()> {
+        writeln!(out, "{line}")?;
+        out.flush()
+    };
+    if matches!(action, Action::Start) {
+        let pid = start::start(&folder).map_err(|error|
+            format!("Service startup failed. {error}. Check the service installation and data directory."))?;
+        let line = if json {
+            json!({"pid":pid}).to_string()
         } else {
             format!("Service ready (PID {pid})")
-        });
+        };
+        return print(line)
+            .map_err(|e| format!("Service {pid} started but output failed. Check stdout. {e}"));
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -38,25 +167,21 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
         .map_err(|e| {
             format!("Cannot start the client. Check available resources and retry. {e}")
         })?;
-    let features = runtime
-        .block_on(crate::transport::negotiate(&folder))
-        .map_err(|e| {
-            let message = format!(
-                "Negotiation failed. {e}. Check the service directory and restart the client."
-            );
-            if json {
-                serde_json::json!({"error":message}).to_string()
-            } else {
-                message
+    let result = runtime.block_on(async {
+        match action {
+            Action::Negotiate => {
+                let features = crate::transport::negotiate(&folder).await?;
+                print(render(&Message::Features(features), json))?;
+                Ok(())
             }
-        })?;
-    let version = mf_types::VERSION;
-    Ok(if json {
-        serde_json::json!({"version":version,"features":features}).to_string()
-    } else if features.is_empty() {
-        format!("Protocol version {version}")
-    } else {
-        format!("Protocol version {version}\nFeatures {features:?}")
+            Action::Call(request) => {
+                crate::transport::call(&folder, *request, |reply| print(render(reply, json))).await
+            }
+            Action::Start => unreachable!(),
+        }
+    });
+    result.map_err(|error| {
+        format!("Local request failed. {error}. Check the service directory and available features. Resume from the last confirmed sequence or retry with the same request ID.")
     })
 }
 
@@ -71,11 +196,56 @@ mod tests {
             vec!["negotiate"],
             vec!["unknown", "data"],
             vec!["negotiate", "data", "--other"],
+            vec!["start", "--json"],
+            vec!["watch", "data", "1", "2", "-1"],
+            vec!["get-view", "data", "1", "2", "3", "4"],
+            vec!["submit", "data", "1", "2", "3", "ff", "bytes", "1", "0"],
         ] {
             assert!(parse(args.into_iter().map(std::ffi::OsString::from)).is_err());
         }
         let (_, json, _) =
             parse(["negotiate", "data", "--json"].map(std::ffi::OsString::from)).unwrap();
         assert!(json);
+    }
+
+    #[test]
+    fn invalid_input_in_json_mode_is_always_json() {
+        let error = run(["unknown", "--json"].map(OsString::from), &mut vec![]).unwrap_err();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&error).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("Usage")
+        );
+    }
+
+    #[test]
+    fn pages_and_events_keep_identity_and_watermark_in_both_modes() {
+        let event = Message::Event {
+            project: ProjectId::from_raw(9),
+            incarnation: 4,
+            sequence: 17,
+            detail: "revision\nsecond".into(),
+        };
+        assert_eq!(
+            render(&event, false),
+            r"Project 9, catalog 4, sequence 17  revision\nsecond"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&render(&event, true)).unwrap(),
+            json!({"project":9,"incarnation":4,"sequence":17,"detail":"revision\nsecond"})
+        );
+        let view = Message::Summary {
+            objects: vec![ObjectId::from_bytes([5; 32])],
+            watermark: 18,
+        };
+        assert_eq!(
+            render(&view, false),
+            format!("Watermark 18\n{}", "05".repeat(32))
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&render(&view, true)).unwrap(),
+            json!({"objects":["05".repeat(32)],"watermark":18})
+        );
     }
 }

@@ -7,18 +7,32 @@ use mf_wire::{
 };
 use std::{io, path::Path};
 use tokio::net::UnixStream;
-use tonic::transport::Endpoint;
+use tonic::{
+    Request,
+    metadata::{Binary, MetadataValue},
+    transport::{Channel, Endpoint},
+};
 use tower::service_fn;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+struct Session {
+    client: ControlClient<Channel>,
+    nonce: MetadataValue<Binary>,
+    features: Vec<u32>,
+}
+
 pub async fn negotiate(directory: &Path) -> Result<Vec<u32>, Error> {
+    Ok(connect(directory).await?.features)
+}
+
+async fn connect(directory: &Path) -> Result<Session, Error> {
     let limits = Limits::default();
     limits.validate()?;
     tokio::time::timeout(limits.deadline(), handshake(directory, limits)).await?
 }
 
-async fn handshake(directory: &Path, limits: Limits) -> Result<Vec<u32>, Error> {
+async fn handshake(directory: &Path, limits: Limits) -> Result<Session, Error> {
     let uid = UnixStream::pair()?.0.peer_cred()?.uid();
     let socket = directory.join(SOCKET);
     // The authority is for HTTP/2 only. Every connection, including a
@@ -55,8 +69,9 @@ async fn handshake(directory: &Path, limits: Limits) -> Result<Vec<u32>, Error> 
         })
         .await?;
     let mut values = reply.metadata().get_all_bin(SESSION).iter();
-    let nonce = values.next().ok_or("Missing session nonce")?.to_bytes()?;
-    if nonce.len() != mf_wire::service::NONCE_BYTES || values.next().is_some() {
+    let mut nonce = values.next().ok_or("Missing session nonce")?.clone();
+    nonce.set_sensitive(true);
+    if nonce.to_bytes()?.len() != mf_wire::service::NONCE_BYTES || values.next().is_some() {
         return Err("Invalid session nonce".into());
     }
     let frame = reply.into_inner();
@@ -69,7 +84,92 @@ async fn handshake(directory: &Path, limits: Limits) -> Result<Vec<u32>, Error> 
     Codec::new(max, MAX_DEPTH, &hello.offered)
         .and_then(|codec| codec.check_reply(&hello, &features))
         .map_err(|_| "Service returned unrequested features")?;
-    Ok(features)
+    Ok(Session {
+        client,
+        nonce,
+        features,
+    })
+}
+
+fn verify(request: &mut Message, response: &Message) -> Result<(), Error> {
+    match (request, response) {
+        (_, Message::Failure { code, detail }) => {
+            Err(format!("MF{}: {}", code.get(), detail.escape_debug()).into())
+        }
+        (Message::Submit(intent), Message::Receipt(record))
+            if record.read().project() == intent.project
+                && record.read().request() == intent.request
+                && record.read().object() == intent.object =>
+        {
+            Ok(())
+        }
+        (Message::GetView { .. }, Message::Summary { .. }) => Ok(()),
+        (
+            Message::Watch {
+                project,
+                incarnation,
+                after_seq,
+            },
+            Message::Event {
+                project: p,
+                incarnation: i,
+                sequence,
+                ..
+            },
+        ) if project == p && incarnation == i && after_seq.checked_add(1) == Some(*sequence) => {
+            *after_seq = *sequence;
+            Ok(())
+        }
+        _ => Err("Unexpected response or event sequence. Reload the project view".into()),
+    }
+}
+
+pub(crate) async fn call(
+    directory: &Path,
+    mut body: Message,
+    mut emit: impl FnMut(&Message) -> io::Result<()>,
+) -> Result<(), Error> {
+    let mut session = connect(directory).await?;
+    let (feature, id) = match &body {
+        Message::Submit(intent) => (SUBMIT, intent.request),
+        Message::Watch { .. } => (WATCH, RequestId::from_raw(2)),
+        Message::GetView { .. } => (VIEW, RequestId::from_raw(2)),
+        _ => return Err("Unsupported command. Check the client version".into()),
+    };
+    if !session.features.contains(&feature) {
+        return Err("Command unavailable on this service. Check the negotiated features".into());
+    }
+    let timeout = Limits::default().deadline();
+    let mut req = Request::new(Frame {
+        request: id,
+        body: body.clone(),
+    });
+    req.metadata_mut().insert_bin(SESSION, session.nonce);
+    let mut accept = |frame: Frame| -> Result<(), Error> {
+        if frame.request != id {
+            return Err("Response belongs to a different request".into());
+        }
+        verify(&mut body, &frame.body)?;
+        emit(&frame.body)?;
+        Ok(())
+    };
+    let client = &mut session.client;
+    if feature == WATCH {
+        let mut stream = tokio::time::timeout(timeout, client.watch(req))
+            .await??
+            .into_inner();
+        while let Some(frame) = tokio::time::timeout(timeout, stream.message()).await?? {
+            accept(frame)?;
+        }
+        Ok(())
+    } else {
+        let reply = if feature == SUBMIT {
+            tokio::time::timeout(timeout, client.submit(req)).await??
+        } else {
+            tokio::time::timeout(timeout, client.get_view(req)).await??
+        };
+        accept(reply.into_inner())
+    }
 }
 
 #[cfg(test)]
@@ -81,5 +181,35 @@ mod tests {
         assert!(peer_allowed(501, Some(501)));
         assert!(!peer_allowed(501, Some(502)));
         assert!(!peer_allowed(501, None));
+    }
+
+    #[test]
+    fn resume_requires_the_exact_next_event() {
+        use mf_types::ProjectId;
+        let project = ProjectId::from_raw(7);
+        let mut cursor = Message::Watch {
+            project,
+            incarnation: 3,
+            after_seq: 5,
+        };
+        let event = |project, incarnation, sequence| Message::Event {
+            project,
+            incarnation,
+            sequence,
+            detail: "revision".into(),
+        };
+        for invalid in [
+            event(project, 3, 5),
+            event(project, 3, 7),
+            event(project, 4, 6),
+            event(ProjectId::from_raw(8), 3, 6),
+        ] {
+            assert!(verify(&mut cursor, &invalid).is_err());
+        }
+        verify(&mut cursor, &event(project, 3, 6)).unwrap();
+        assert!(verify(&mut cursor, &event(project, 3, 6)).is_err());
+        verify(&mut cursor, &event(project, 3, 7)).unwrap();
+        assert!(matches!(cursor, Message::Watch { after_seq: 7, .. }));
+        assert!(verify(&mut cursor, &Message::Features(vec![])).is_err());
     }
 }
