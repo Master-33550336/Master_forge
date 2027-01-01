@@ -108,6 +108,12 @@ class Corpus(unittest.TestCase):
             self.assertEqual(refused,got|guards)
             kept = {(v['name'],v['reason'],v.get('phase')) for v in files['refusals']
                     if v['schema']==schema and 'also' not in v}
+            if schema=='air':
+                # Phase 6 rights need directly constructed definitions.
+                self.assertEqual(len(kept),61)
+                for test in files['definition-tests']:
+                    if test['source']=='refusals':
+                        kept.add((*test['expected'].split('/'),test['phase']))
             self.assertEqual(len(kept),63 if schema=='air' else 13)
         self.assertGreaterEqual(manifest['generated']['count'], 10000)
         self.assertEqual(len(files['generated']), 100)
@@ -991,3 +997,86 @@ else:
         with patch.object(generate,'lines',swapped):
             with self.assertRaisesRegex(ValueError,'writer-spelling-before-duplicate'):
                 generate.build()
+
+    def test_region_call_depth(self):
+        from audit_air import CALL
+        from verify import split,tag
+        nested, = [r for r in self.files['refusals'] if r['id']=='nesting']
+        records = {r['depth']:r for r in self.files['depth'] if r['type']=='region'}
+        self.assertEqual(nested['hex'],records[65]['exchange'])
+        self.assertEqual((nested['phase'],nested['name'],nested['reason']),
+                         (5,'LimitExceeded','nesting'))
+        for depth,r in records.items():
+            with self.subTest(depth=depth):
+                _,_,root,table = split(bytes.fromhex(r['exchange']))
+                entries = {(tag(k),h):split(data) for k,h,data in map(split,split(table))}
+                # §10.5. Follow one call per child edge. The root is at zero.
+                seen = set()
+                while True:
+                    self.assertNotIn(root,seen)
+                    seen.add(root)
+                    output, = split(entries[3,root][7])
+                    kind,key,_ = split(split(output)[1])
+                    if tag(kind)==1:
+                        break
+                    self.assertEqual(tag(kind),2)
+                    node = entries[2,key]
+                    self.assertEqual('0x'+node[1].hex(),CALL)
+                    root, = split(node[4])
+                self.assertEqual(len(seen)-1,depth)
+
+    def test_constraint_length_depth(self):
+        from verify import split,tag
+        for r in self.files['depth']:
+            if r['type']!='constraint':
+                continue
+            with self.subTest(depth=r['depth']):
+                data = bytes.fromhex(r['hex'])
+                wrappers = 0
+                while tag(data)==3:
+                    _,_,premises = split(data[4:])
+                    data, = split(premises)
+                    wrappers += 1
+                # §13.4. The final constraint and its dimension count together.
+                self.assertEqual(data,pack('constraint',['divisible',['length',0],2]))
+                self.assertEqual(wrappers+2,r['depth'])
+
+    def test_unregistered_definition_order(self):
+        import re
+        from verify import split,tag,table_check
+        # §1.1. Match registrations by M, even for modified definitions.
+        registered = {bytes.fromhex(h) for h in re.findall(
+            r'^meaning \S+ (\w+) bytes',(AIR/'examples-v1.txt').read_text(),re.M)}
+        self.assertEqual(len(registered),58)
+        cases = {r['id']:r for f in ('refusals','graphs') for r in self.files[f]}
+        early = {'definition-rule':'rule','definition-dependencies':'dependencies',
+                 'definition-claim':'claim','definition-rule-before-dependencies':'rule',
+                 'definition-dependencies-before-claim':'dependencies'}
+        late = {'unapproved-promise':'NotApproved/promise','key-right':'NotApproved/key',
+                'scan-observes':'accept','while-observes':'accept'}
+        for key in [*early,*late]:
+            with self.subTest(key=key):
+                row = cases[key]
+                data = bytes.fromhex(row.get('exchange') or row['hex'])
+                # All entries are reachable. The non-registered M is used by
+                # a node, so the phase-3 surplus refusal cannot apply.
+                self.assertIsNone(table_check(data))
+                table = split(data)[3]
+                entries = [(tag(k),h,split(b)) for k,h,b in map(split,split(table))]
+                unknown, = {h for k,h,_ in entries if k==0} - registered
+                self.assertTrue(any(k==2 and node[1]==unknown for k,_,node in entries))
+                if key in early:
+                    self.assertEqual((row['phase'],row['name'],row['reason']),
+                                     (4,'DefinitionInvalid',early[key]))
+                else:
+                    answer = row.get('expected') or row['name']+'/'+row['reason']
+                    self.assertEqual((row['phase'],answer),(5,'Unsupported/operation'))
+                    self.assertNotIn('inspect',row)
+        built = {r['id']:r for r in self.files['definition-tests']}
+        self.assertEqual(len(self.files['definition-tests']),len(late))
+        self.assertEqual({k:r['expected'] for k,r in built.items()},late)
+        for key,test in built.items():
+            self.assertEqual(test['source'],'graphs' if late[key]=='accept' else 'refusals')
+        for key in ('unapproved-promise','key-right'):
+            self.assertEqual((built[key]['phase'],built[key]['rights'],built[key]['inspect']),
+                             (6,[],'accept'))
