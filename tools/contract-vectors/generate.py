@@ -1,10 +1,18 @@
 """Regenerate in memory and check the corpus. Pass --write to save it."""
 import argparse
 import json
+import sys
+from pathlib import Path
+
+# Isolated Python omits even the script's own directory.
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from audit import audit, check_refusals, fields, require
+from delivery import admission
 from examples import encode, identity, samples
 from negatives import refusals
+from policy import policies
 from schema import BASE, KINDS, digest, fingerprints
 
 
@@ -42,15 +50,24 @@ def check_identities(rows, hashes):
     require(len(programs) == len(schedules) + 2, 'check placement and map variants')
 
 
+def check_digests(directory, hashes):
+    expected = ''.join(f'{h.hex()}  {name}\n' for name, h in hashes.items())
+    path = directory / 'digests.txt'
+    if expected.encode() != path.read_bytes():
+        raise SystemExit(f'Check {path}. Recomputed values follow.\n' + expected)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--write', action='store_true')
     args = parser.parse_args()
     hashes = fingerprints()
-    expected = ''.join(f'{h.hex()}  {name}\n' for name, h in hashes.items())
-    published = (BASE / 'digests.txt').read_text()
-    if expected != published:
-        raise SystemExit('Check schema digests. Recomputed values follow.\n' + expected)
+    check_digests(BASE, hashes)
+    policy = BASE / 'policy'
+    definition = (policy / 'definition.toml').read_bytes()
+    schema = digest('w1 contracts/1 schema', (BASE / 'README.md').read_bytes(), definition)
+    check_digests(policy, {'definition.toml': schema})
+    ids = policies(schema)
     positive, negative = generate(hashes)
     require(len({r['id'] for r in positive + negative}) == len(positive + negative), 'duplicate id')
     require(len({(r['record'], r['hex']) for r in positive + negative}) ==
@@ -58,8 +75,11 @@ def main():
     check_identities(positive, hashes)
     audit(positive, negative, encode)
     check_refusals(negative)
+    delivery = list(admission(hashes))
+    require(len(delivery) == len({r['case'] for r in delivery}) == 18, 'delivery cases')
     directory = BASE / 'vectors'
-    for name, rows in [('positive', positive), ('negative', negative)]:
+    for name, rows in [('positive', positive), ('negative', negative),
+                       ('delivery-admission', delivery), ('policy-id', ids)]:
         path = directory / (name + '.jsonl')
         data = ''.join(json.dumps(r, separators=(',', ':'), allow_nan=False) + '\n' for r in rows)
         if args.write:
@@ -67,8 +87,9 @@ def main():
             path.write_bytes(data.encode())
         if not path.exists() or path.read_bytes() != data.encode():
             raise SystemExit(f'Check {path.name} against regenerated vectors.')
-    print(f'{len(hashes)} digests, {len({r["record"] for r in positive})} records, '
-          f'{len(positive)} positive, {len(negative)} negative')
+    print(f'{len(hashes)} family digests + 1 policy digest, {len({r["record"] for r in positive})} records, '
+          f'{len(positive)} positive, {len(negative)} negative, '
+          f'{len(delivery)} delivery cases, {len(ids)} policy IDs')
 
 
 if __name__ == '__main__':
