@@ -11,6 +11,7 @@ if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from schema import BASE, digest
+from rust_fixture_lexer import lex
 
 ROOT = BASE / 'rust'
 
@@ -162,6 +163,111 @@ class RustGrammar(unittest.TestCase):
             with self.subTest(statement=statement):
                 self.assert_body_error(statement, reason, token)
 
+    def test_lexical_classes(self):
+        for literal in ['r#"foo"#', 'r"hi"', 'c"hi"', 'b"hi"', 'br##"x"#"##',
+                        'cr#"text"#', 'r' + '#' * 300 + '"raw"' + '#' * 300,
+                        '/* nested /* text */ tail */', '// comment', '"😀"']:
+            for expr in [literal, 'W::bits32(' + literal + ')']:
+                with self.subTest(expr=expr):
+                    self.assert_body_error('let v0: W::F32 = ' + expr + ';',
+                                           'Interpolation', literal)
+        for literal in ["'a'", "b'x'", '42usize', '1.25e-2f64', '0b1i8']:
+            with self.subTest(literal=literal):
+                self.assert_body_error('let v0: u32 = ' + literal + ';', 'Literal', literal)
+        for token in ['\ufeff', '#!/bin/rust\n', "'outer", 'r#let']:
+            with self.subTest(token=token):
+                self.assert_body_error(token, 'Unsupported', token)
+
+    def test_header_tokens(self):
+        for line in ['let v0: /*x*/u32 = 0x00000000;', 'let /*x*/mut v0: bool = v1;',
+                     'for v0 in /*x*/0x0000000000000000..v1 {', 'if /*x*/v0 {']:
+            with self.subTest(line=line):
+                self.assert_body_error(line, 'Interpolation', '/*x*/')
+        source = ('pub mod support;\npub fn entry<W: support::Words>(v0: u32, /*x*/v1: u32)'
+                  ' -> Result<(), support::Fault> {\nOk(())\n}\n')
+        with self.assertRaises(Refusal) as caught:
+            check_fixture(source, self.grammar, patterns(self.grammar))
+        self.assertEqual((str(caught.exception), caught.exception.position), ('Interpolation', 58))
+
+    def test_lossless_tokens(self):
+        parts = [
+            ('bom', '\ufeff'), ('shebang', '#!/usr/bin/rust'), ('space', '\n'),
+            ('comment', '/*😀/* */ */'), ('string', 'br##"abc"#"##'),
+            ('punct', ';'), ('string', 'c"a\\"b"'), ('punct', ','),
+            ('char', "b'\\n'"), ('lifetime', "'outer"), ('space', ' '),
+            ('raw_ident', 'r#mod'), ('punct', '::'), ('ident', 'λ'),
+            ('punct', '='), ('number', '1.0e-2f32'), ('punct', '..'),
+            ('number', '0b01usize'), ('comment', '// tail'), ('eof', ''),
+        ]
+        source = ''.join(word for _, word in parts)
+        tokens = lex(source)
+        self.assertEqual([t[:2] for t in tokens], parts)
+        offset = 0
+        for token in tokens:
+            self.assertEqual(token.byte, offset)
+            offset += len(token.text.encode())
+
+    def test_token_boundaries(self):
+        rules = patterns(self.grammar)
+        edits = [('// text', 'Interpolation'), ('/* x */', 'Interpolation'),
+                 ('r#"foo"#', 'Interpolation'), ('b"text"', 'Interpolation'),
+                 ('1u32', 'Literal')]
+
+        def verify(tokens, expected):
+            with self.assertRaises(Refusal) as caught:
+                check_tokens(tokens, self.grammar, rules)
+            self.assertEqual((str(caught.exception), caught.exception.position), expected,
+                             (row['name'], offset, fragment))
+
+        boundaries = merges = 0
+        for line in (BASE / 'vectors/rust-template.jsonl').read_bytes().splitlines():
+            row = json.loads(line)
+            if row['disposition'] != 'accepted':
+                continue
+            source = row['source']
+            self.assertTrue(source.isascii())
+            tokens = lex(source)
+            original = [t[:2] for t in tokens]
+            for i, token in enumerate(tokens):  # Includes the boundary at EOF.
+                boundaries += 1
+                offset = token.byte
+                left, right = source[:offset], source[offset:]
+                for fragment, reason in edits:
+                    actual = lex(left + fragment + right)
+                    expected = (reason, offset)
+                    # A suffix may join the preceding identifier or number.
+                    # A comment can swallow the line, or a literal take a suffix.
+                    inserted = original[:i] + [lex(fragment)[0][:2]] + original[i:]
+                    if [t[:2] for t in actual] != inserted:
+                        merges += 1
+                        if i and actual[i - 1][:2] != original[i - 1]:
+                            expected = self.merged_left(source, tokens, i - 1, actual)
+                        verify(lex(left + ' ' + fragment + ' ' + right), (reason, offset + 1))
+                    verify(actual, expected)
+        self.assertEqual((boundaries, merges), (4151, 11811))
+
+    def merged_left(self, source, tokens, i, actual):
+        """Expected error from the original role of a now misspelled token."""
+        token = tokens[i]
+        at, word = token.byte, token.text
+        if token.kind == 'number':
+            return 'Literal', at
+        self.assertEqual(token.kind, 'ident')
+        if at < source.index('(') or word == 'Result' or source.startswith(
+                ('support::Fault>', 'Fault>'), at):
+            return 'Entry', at
+        for start in (i, i - 2):
+            key = ''.join(t.text for t in tokens[start:start + 3])
+            if start >= 0 and key in self.grammar['call']:
+                if actual[start + 1].text != '::':
+                    return 'Unsupported', at
+                return 'SupportCall', tokens[start].byte
+        if (re.fullmatch(r'v[0-9]+', word) or word in self.grammar['typing']['variants']
+                or word in {'W', 'F32', 'F64', 'u32', 'u64', 'i32', 'i64', 'bool', 'mut'}
+                or source.startswith(('support::Fault::', 'Fault::'), at)):
+            return 'TypeMismatch', at
+        return 'Unsupported', at
+
     def test_package_priority(self):
         for fields, reason, position in [
             (dict(files=['build.rs'], version='bad'), 'Version', 'version'),
@@ -266,262 +372,318 @@ def check_package(changes, grammar, support):
 
 
 def patterns(grammar):
-    """Expand the contract's byte expressions for individual fixture lines."""
-    syntax = grammar['syntax']
-    leaves = {'LF': r'\n', 'callee': '|'.join(map(re.escape, grammar['call'])),
-              'variant': '|'.join(grammar['typing']['variants'])}
-    symbols = {'[': '(?:', ']': ')?', '{': '(?:', '}': ')*', '(': '(?:', ')': ')', '|': '|'}
-
-    def expand(rhs, captures=()):
-        parts = []
-        for token in re.findall(r"'[^']*'|\w+|\S", rhs):
-            if token.startswith("'"):
-                parts.append(re.escape(token[1:-1]))
-            elif token in symbols:
-                parts.append(symbols[token])
-            else:
-                group = '(' if token in captures else '(?:'
-                parts.append(group + rule(token) + ')')
-        return ''.join(parts)
-
-    def rule(name):
-        if name not in leaves:
-            leaves[name] = expand(syntax[name])
-        return leaves[name]
-
-    result = {}
-    for name in ('source', 'block', 'branch', 'loop'):
-        for index, section in enumerate(syntax[name].split(' body ')):
-            result[name, index] = re.compile(expand(section, {'slot', 'types', 'values'}))
-    for name in ('param', 'bind', 'carry', 'update', 'action'):
-        result[name] = re.compile(expand(syntax[name], {'slot', 'type', 'word', 'call'}))
-    result['branch_end', 1] = result.pop(('branch', 2))
-    for name in ('branch', 'loop'):
-        prefix = syntax[name].split(' body ')[0].rsplit('slot', 1)[0]
-        result[name, 'prefix'] = re.compile(expand(prefix, {'slot'}))
-    # Keep full productions as the acceptance test. Prefix matches locate
-    # errors even when a later token prevents the whole line from matching.
-    for name in ('bind', 'carry', 'update'):
-        prefix = syntax[name].partition("' = '")[0] + "' = '"
-        result[name, 'prefix'] = re.compile(expand(prefix, {'slot', 'type'}))
-    for name in ('slot', 'word32', 'word64', 'fault', 'word'):
-        result[name] = re.compile('(?:' + rule(name) + r')(?!\w)')
-    result['callee'] = re.compile('(?:' + rule('callee') + r')\(')
-    return result
+    """Tokenize the fixed phrases in each production, including spaces and LF."""
+    rules = {}
+    for name, rhs in grammar['syntax'].items():
+        if name == 'notation':
+            continue
+        literals = re.findall(r"'[^']*'|\bLF\b", rhs)
+        rules[name] = [tuple(t.text for t in lex('\n' if s == 'LF' else s[1:-1])[:-1])
+                       for s in literals]
+    return rules
 
 
-def unexpected(line, start, offset, fallback='Unsupported'):
-    # Only inspect the next construct. Never search inside a rejected one.
-    rest = line[start:]
-    if rest.startswith(' ') and rest.lstrip().startswith(('as ', '//', '/*')):
-        start += len(rest) - len(rest.lstrip())
-        rest = line[start:]
-    for fragment, reason in [
-        (r'\$\{|//|/\*|"', 'Interpolation'),
-        (r'(?:pub )?mod\b', 'ExtraModule'),
-        (r'(?:pub )?(?:fn|use|type|static|const|struct|enum|trait|impl)\b', 'ExtraItem'),
-        (r'0[xX]', 'Literal'), (r'as\b', 'UncheckedCast'),
-        (r'#\[cfg|cfg!', 'ConditionalCompilation'), (r'(?:\w+::)*\w+!', 'Macro'),
-        (r'libc::|extern\b', 'ForeignCall'), (r'unsafe\b', 'Unsafe'),
-        (r'(support|W)::', 'SupportCall'),
-    ]:
-        if re.match(fragment, rest):
-            raise Refusal(reason, offset + start)
-    raise Refusal(fallback, offset + start)
+# A callee path is one table key. A misspelled key reports SupportCall
+# at its start. A forbidden token inside the path keeps its own byte and class.
+TOKEN_REFUSAL = {
+    'string': 'Interpolation', 'comment': 'Interpolation',
+    'number': 'Literal', 'char': 'Literal',
+    'lifetime': 'Unsupported', 'raw_ident': 'Unsupported', 'bom': 'Unsupported',
+    'shebang': 'Unsupported',
+}
+KEYWORD_REFUSAL = {
+    'mod': 'ExtraModule', 'as': 'UncheckedCast', 'extern': 'ForeignCall',
+    'unsafe': 'Unsafe', '$': 'Interpolation',
+    **dict.fromkeys('fn use type static const struct enum trait impl union'.split(), 'ExtraItem'),
+}
 
 
-def check_fixture(source, grammar, patterns_by_line):
-    rules = patterns_by_line
-    lines = source.splitlines(keepends=True)
-    head = ''.join(lines[:2])
-    header = rules['source', 0].fullmatch(head)
-    if not header:
-        # The fixed module and entry name precede all parameters.
-        expected = 'pub mod support;\npub fn entry<W: support::Words>('
-        at = next((i for i, (a, b) in enumerate(zip(expected, head)) if a != b),
-                  min(len(expected), len(head)))
-        unexpected(head, at, 0, 'Entry')
-    types = header[1][1:-1].split(',')[:-1]
-    params = []
-    body = []
+class Cursor:
+    """Consume exact tokens. A diagnostic never searches past a bad token."""
+
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.i = 0
+
+    @property
+    def token(self):
+        return self.tokens[self.i]
+
+    def at(self, word):
+        return self.token.text == word
+
+    def take(self):
+        token = self.token
+        self.i += 1
+        return token
+
+    def expect(self, phrase, fallback='Unsupported'):
+        for word in phrase:
+            if not self.at(word):
+                self.reject(fallback)
+            self.take()
+
+    def reject(self, fallback='Unsupported'):
+        token = self.token
+        # Spaces are significant. For a padded forbidden token (including
+        # ' as '), report the construct itself, never accept the padding.
+        if self.at(' '):
+            following = self.tokens[self.i + 1]
+            if following.kind in TOKEN_REFUSAL or following.text == 'as':
+                token = following
+        reason = TOKEN_REFUSAL.get(token.kind) or KEYWORD_REFUSAL.get(token.text)
+        if not reason:
+            rest = [t.text for t in self.tokens[self.i:self.i + 5]]
+            if rest[:3] in (['#', '[', 'cfg'], ['#', '[', 'cfg_attr']) or rest[:2] == ['cfg', '!']:
+                reason = 'ConditionalCompilation'
+            elif rest[:2] == ['libc', '::']:
+                reason = 'ForeignCall'
+            elif token.kind == 'ident' and (rest[1:2] == ['!'] or
+                                             (rest[1:2] == ['::'] and rest[3:4] == ['!'])):
+                reason = 'Macro'
+            elif self.at('pub') and rest[1:2] == [' '] and len(rest) > 2:
+                reason = KEYWORD_REFUSAL.get(rest[2])
+        raise Refusal(reason or fallback, token.byte)
+
+
+def check_fixture(source, grammar, rules):
+    return check_tokens(lex(source), grammar, rules)
+
+
+def check_tokens(tokens, grammar, rules):
+    stream = Cursor(tokens)
+    expect = stream.expect
+    at = stream.at
     slots = {}
     carries = set()
-    scopes = []
     count = 0
+    params, types, body, values = [], [], [], []
 
-    def fresh(slot, at):
-        require(slot == f'v{count}', at, 'UnresolvedName')
+    def slot():
+        if not re.fullmatch(r'v(?:0|[1-9][0-9]*)', stream.token.text):
+            stream.reject('TypeMismatch')
+        return stream.take()
 
-    def define(slot, kind):
+    def fresh():
+        var = slot()
+        require(var.text == f'v{count}', var.byte, 'UnresolvedName')
+        return var.text
+
+    def define(var, kind):
         nonlocal count
-        slots[slot] = kind
+        slots[var] = kind
         count += 1
 
-    def lookup(slot, at):
-        require(slot in slots, at, 'UnresolvedName')
-        return slots[slot]
+    def use():
+        var = slot()
+        require(var.text in slots, var.byte, 'UnresolvedName')
+        return var.text, slots[var.text]
 
-    def call(line, start, offset):
-        callee = rules['callee'].match(line, start)
-        if not callee:
-            unexpected(line, start, offset)
-        name = callee[0][:-1]
-        pos = callee.end()
+    def scalar():
+        choices = rules['type']
+        parts = []
+        while choices:
+            choices = [p for p in choices if at(p[0])]
+            if not choices:
+                stream.reject('TypeMismatch')
+            parts.append(stream.take().text)
+            if any(len(p) == 1 for p in choices):
+                return ''.join(parts)
+            choices = [p[1:] for p in choices]
+
+    def word(width):
+        if not re.fullmatch(r'0x[0-9a-f]{%d}' % (width // 4), stream.token.text):
+            stream.reject('Literal')
+        return stream.take().text
+
+    def callee():
+        return at('W') or at('support') or (
+            stream.token.kind == 'ident' and tokens[stream.i + 1].text == '::')
+
+    def call():
+        start = stream.token.byte
+        if not callee():
+            stream.reject()
+        if not (at('W') or at('support')):
+            stream.reject('SupportCall')
+        namespace = stream.take().text
+        expect(('::',), 'SupportCall')
+        if stream.token.kind != 'ident':
+            stream.reject('SupportCall')
+        name = namespace + '::' + stream.take().text
+        if at('!'):
+            raise Refusal('Macro', start)
+        require(name in grammar['call'], start, 'SupportCall')
         spec = grammar['call'][name]
         result = spec['result']
         fallible = result.startswith('Result<')
+        opening, separator, closing = rules['call']
+        expect(opening, 'SupportCall')
         args = []
         element = None
         for kind in spec['args']:
             if args:
-                if not line.startswith(', ', pos):
-                    unexpected(line, pos, offset, 'TypeMismatch')
-                pos += 2
-            token = kind if kind in ('word32', 'word64', 'fault') else 'slot'
-            match = rules[token].match(line, pos)
-            if not match:
-                unexpected(line, pos, offset, 'TypeMismatch')
-            arg = match[0]
-            if token == 'slot':
-                actual = lookup(arg, offset + pos)
+                expect(separator, 'TypeMismatch')
+            pos = stream.token.byte
+            if at(')'):
+                raise Refusal('TypeMismatch', pos)
+            if kind in ('word32', 'word64'):
+                arg = word(int(kind[4:]))
+            elif kind == 'fault':
+                expect(rules['fault'][0], 'TypeMismatch')
+                if stream.token.text not in grammar['typing']['variants']:
+                    stream.reject('TypeMismatch')
+                arg = 'support::Fault::' + stream.take().text
+            else:
+                arg, actual = use()
                 if kind in ('&[E]', '&mut [E]'):
                     if name == 'support::len':
                         actual = actual.replace('&mut [', '&[')
                     element = actual.partition('[')[2].removesuffix(']')
-                    require(kind.replace('E', element) == actual, offset + pos)
+                    require(kind.replace('E', element) == actual, pos)
                     if result == 'Result<E>':
                         result = f'Result<{element}>'
                 else:
-                    require(actual == (element if kind == 'E' else kind), offset + pos)
+                    require(actual == (element if kind == 'E' else kind), pos)
             args.append(arg)
-            pos = match.end()
-        if not line.startswith(')', pos):
-            unexpected(line, pos, offset, 'TypeMismatch')
-        pos += 1
-        require(line.startswith('?', pos) == fallible, offset + pos, 'SupportCall')
-        return [name, args, fallible], result[7:-1] if fallible else result, pos + int(fallible)
+        expect(closing, 'TypeMismatch')
+        if fallible:
+            expect(rules['required_try'][0], 'SupportCall')
+        elif at('?'):
+            stream.reject('SupportCall')
+        return [name, args, fallible], result[7:-1] if fallible else result
 
-    drafts = False
-    for match in rules['param'].finditer(head):
-        slot, kind = match[0].split(': ')
-        fresh(slot, match.start())
-        require(not drafts or kind.startswith('&mut ['), match.start())
-        drafts = kind.startswith('&mut [')
-        define(slot, kind)
-        params.append(kind)
-
-    def statement(line, offset):
-        # A binder must be fresh before checking its initializer, but is
-        # visible only afterwards. The same ordering applies to loop bounds.
-        for name in ('branch', 'loop'):
-            prefix = rules[name, 'prefix'].match(line)
-            if prefix:
-                if name == 'loop':
-                    fresh(prefix[1], offset + prefix.start(1))
-                operand = rules['slot'].match(line, prefix.end())
-                if not operand:
-                    unexpected(line, prefix.end(), offset)
-                at = offset + operand.start()
-                require(lookup(operand[0], at) == ('bool' if name == 'branch' else 'i64'), at)
-                unexpected(line, operand.end(), offset)
-        for name in ('bind', 'carry', 'update'):
-            prefix = rules[name, 'prefix'].match(line)
-            if prefix:
-                var = prefix[1]
-                at = offset + prefix.start(1)
-                if name == 'update':
-                    kind = lookup(var, at)
-                    require(var in carries, at)
-                else:
-                    fresh(var, at)
-                    kind = prefix[2]
-                break
+    def statement():
+        if at('let'):
+            begin, colon, assign, semi, lf = rules['bind']
+            expect(begin)
+            form = 'carry' if at('mut') else 'bind'
+            if form == 'carry':
+                expect(rules['carry'][0][len(begin):])
+            var = fresh()
+            expect(colon)
+            kind = scalar()
+            expect(assign)
+            fields = [var, kind]
+        elif stream.token.text.startswith('v'):
+            form = 'update'
+            assign, semi, lf = rules[form]
+            pos = stream.token.byte
+            var, kind = use()
+            require(var in carries, pos)
+            expect(assign)
+            fields = [var]
         else:
-            name, kind, prefix = 'action', '()', None
-        start = prefix.end() if prefix else 0
-        if prefix and (slot := rules['slot'].match(line, start)):
-            value, pos = slot[0], slot.end()
-            actual = lookup(value, offset + start)
-        elif name == 'bind' and (word := rules['word'].match(line, start)):
-            value, pos = word[0], word.end()
-            actual = 'bool'
-            if value.startswith('0x'):
-                actual = 'u32' if rules['word32'].fullmatch(value) else 'u64'
-        elif name in ('bind', 'action'):
-            value, actual, pos = call(line, start, offset)
+            form, kind, fields = 'action', '()', []
+            semi, lf = rules[form]
+        pos = stream.token.byte
+        if form == 'action' or (form == 'bind' and callee()):
+            value, actual = call()
+        elif form == 'bind' and stream.token.kind == 'number':
+            width = 32 if len(stream.token.text) == 10 else 64
+            value, actual = word(width), f'u{width}'
+        elif form == 'bind' and stream.token.text in ('true', 'false'):
+            value, actual = stream.take().text, 'bool'
+        elif stream.token.text.startswith('v'):
+            value, actual = use()
         else:
-            unexpected(line, start, offset)
-        # A cast or another suffix prevents the expression from being complete.
-        if not line.startswith(';', pos):
-            unexpected(line, pos, offset)
-        require(kind == actual, offset + start)
-        if not rules[name].fullmatch(line):
-            unexpected(line, pos + 1, offset)
-        if name in ('bind', 'carry'):
+            stream.reject()
+        expect(semi)
+        require(kind == actual, pos)
+        expect(lf)
+        if form in ('bind', 'carry'):
             define(var, kind)
-            if name == 'carry':
+            if form == 'carry':
                 carries.add(var)
-        body.append([name, *(prefix.groups() if prefix else ()), value])
+        body.append([form, *fields, value])
 
-    index = 2
-    offset = len(head)
-    while index < len(lines) and not lines[index].startswith('Ok('):
-        line = lines[index]
-        index += 1
-        if scopes and rules[scopes[-1][0], 1].fullmatch(line):
+    module, _, header, separator, arrow, opening, _, ok, close, _, end, lf = rules['source']
+    for phrase in (module, lf, header):
+        expect(phrase, 'Entry')
+    drafts = False
+    colon, shared, bracket, mutable, _ = rules['param']
+    while not at(')'):
+        if params:
+            expect(separator, 'Entry')
+        pos = stream.token.byte
+        var = fresh()
+        expect(colon, 'Entry')
+        if at('&'):
+            expect(shared[:1])
+            prefix = mutable if at('mut') else shared
+            expect(prefix[1:], 'TypeMismatch')
+            kind = ''.join(prefix) + scalar() + ']'
+            expect(bracket)
+        else:
+            kind = scalar()
+        require(not drafts or kind.startswith('&mut ['), pos)
+        drafts = kind.startswith('&mut [')
+        define(var, kind)
+        params.append(kind)
+    expect(arrow, 'Entry')
+    left, comma, right = rules['types']
+    expect(left, 'Entry')
+    while not at(')'):
+        types.append(scalar())
+        expect(comma, 'Entry')
+    expect(right)
+    expect(opening, 'Entry')
+    expect(lf)
+
+    scopes = []
+    while scopes or not at('Ok'):
+        if at('}') and scopes:
             previous, slots = scopes.pop()
             if previous == 'branch':
-                scopes.append(('branch_end', slots.copy()))
+                expect(rules['branch'][3])
+                scopes.append(('else', slots.copy()))
                 body.append(['else'])
             else:
+                expect(end)
                 body.append(['end'])
+        elif at('{'):
+            expect(rules['block'][0])
+            scopes.append(('block', slots.copy()))
+            body.append(['block'])
+        elif at('if'):
+            expect(rules['branch'][0])
+            pos = stream.token.byte
+            condition, kind = use()
+            require(kind == 'bool', pos)
+            expect(rules['branch'][1])
+            scopes.append(('branch', slots.copy()))
+            body.append(['branch', condition])
+        elif at('for'):
+            begin, domain, brace, *_ = rules['loop']
+            expect(begin)
+            var = fresh()
+            expect(domain)
+            pos = stream.token.byte
+            bound, kind = use()
+            require(kind == 'i64', pos)
+            expect(brace)
+            scopes.append(('loop', slots.copy()))
+            define(var, 'i64')
+            body.append(['loop', var, domain[-2], bound])
         else:
-            for name in ('block', 'branch', 'loop'):
-                match = rules[name, 0].fullmatch(line)
-                if match:
-                    scopes.append((name, slots.copy()))
-                    if name == 'loop':
-                        var, bound = match.groups()
-                        fresh(var, offset + match.start(1))
-                        at = offset + match.start(2)
-                        require(lookup(bound, at) == 'i64', at)
-                        define(var, 'i64')
-                        body.append(['loop', var, line.split(' in ')[1].split('..')[0], bound])
-                    else:
-                        if name == 'branch':
-                            at = offset + match.start(1)
-                            require(lookup(match[1], at) == 'bool', at)
-                        body.append([name, *match.groups()])
-                    break
-            else:
-                statement(line, offset)
-        # All consumed bytes are ASCII by construction.
-        offset += len(line)
-    footer = ''.join(lines[index:index+2])
-    require(not scopes and footer.startswith('Ok(('), offset, 'Unsupported')
-    pos = len('Ok((')
-    values = []
-    while not footer.startswith(')', pos):
-        slot = rules['slot'].match(footer, pos)
-        if not slot:
-            unexpected(footer, pos, offset)
-        actual = lookup(slot[0], offset + pos)
-        if not footer.startswith(',', slot.end()):
-            unexpected(footer, slot.end(), offset)
-        require(len(values) < len(types) and actual == types[len(values)], offset + pos)
-        values.append(slot[0])
-        pos = slot.end() + 1
-    require(len(values) == len(types), offset + pos)
-    end = rules['source', 1].fullmatch(footer)
-    if not end:
-        for byte in '))\n}\n':
-            if not footer.startswith(byte, pos):
-                unexpected(footer, pos, offset)
-            pos += 1
-        raise Refusal('Unsupported', offset + pos)
-    tail = ''.join(lines[index+2:])
-    if tail:
-        unexpected(tail, 0, offset + end.end(), 'TrailingBytes')
+            statement()
+            continue
+        expect(lf)
+
+    expect(ok)
+    left, comma, right = rules['values']
+    expect(left)
+    while not at(')'):
+        pos = stream.token.byte
+        var, actual = use()
+        expect(comma)
+        require(len(values) < len(types) and actual == types[len(values)], pos)
+        values.append(var)
+    require(len(values) == len(types), stream.token.byte)
+    for phrase in (right, close, lf, end, lf):
+        expect(phrase)
+    if stream.token.kind != 'eof':
+        stream.reject('TrailingBytes')
     return dict(params=params, body=body, types=types, values=values)
 
 
