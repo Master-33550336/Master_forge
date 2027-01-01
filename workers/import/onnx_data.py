@@ -164,8 +164,41 @@ def _check_structure(model, blobs, depth):
         if isinstance(item, TensorProto) and (item.external_data or
                                               item.data_location == TensorProto.EXTERNAL):
             raise Refusal("Supply external data only for top-level initializers.")
+    # A failed schema lookup does not erase the graph. In the topology
+    # view only, give unknown nodes an unregistered domain. ONNX still
+    # checks their attributes, graph order, inputs and outputs. Keep known
+    # schemas (including incompatible versions) subject to the full checker.
+    from onnx import GraphProto, defs
+    opsets = {entry.domain: entry.version for entry in copy.opset_import}
+    local = {(fn.domain, fn.name, fn.overload) for fn in copy.functions}
+    unknown = []
+    pending = []
+    domains = set(opsets)
+    for graph_index, region in enumerate(m for m in _messages(graph, depth)
+                                         if isinstance(m, GraphProto)):
+        for index, node in enumerate(region.node):
+            domain = node.domain
+            domains.add(domain)
+            version = opsets.get(domain)
+            if version is None and domain == "":
+                version = opsets.get("ai.onnx")
+            if version is None or _function_key(node) in local:
+                continue
+            if not defs.has(node.op_type, domain):
+                site = {"node": index, "domain": domain, "op": node.op_type, "version": version}
+                if graph_index:
+                    site["subgraph"] = graph_index
+                unknown.append(site)
+                pending.append(node)
+    if pending:
+        marker = "unresolved"
+        while marker in domains:
+            marker += "_"
+        copy.opset_import.add(domain=marker, version=1)
+        for node in pending:
+            node.domain = marker
     checker.check_model(copy)
-    return count, size
+    return count, size, unknown
 
 
 def import_onnx(raw, *, blobs, budget, depth):
@@ -184,13 +217,14 @@ def import_onnx(raw, *, blobs, budget, depth):
         if not model.HasField("graph") or model.training_info:
             raise Refusal("Supply a single ONNX inference graph.")
         functions = _bound_expansion(model, depth, budget)
-        count, size = _check_structure(model, blobs, depth)
+        count, size, unknown = _check_structure(model, blobs, depth)
         if functions:
             model = inliner.inline_local_functions(model)
             if model.functions or any(isinstance(n, NodeProto) and _function_key(n) in functions
                                       for n in _messages(model, depth)):
                 raise Refusal("Unexpanded local call. Export with matching opsets.")
-            if _check_structure(model, blobs, depth) != (count, size):
+            new_count, new_size, unknown = _check_structure(model, blobs, depth)
+            if (new_count, new_size) != (count, size):
                 raise Refusal("Expansion changed external weights. Check the graph.")
         encoded = model.SerializeToString()
         if len(encoded) > budget:
@@ -200,15 +234,19 @@ def import_onnx(raw, *, blobs, budget, depth):
     except (DecodeError, checker.ValidationError, RuntimeError, ValueError, OverflowError) as exc:
         return Unreadable(tools, f"{type(exc).__name__}: check ONNX structure and opsets.")
     graph = model.graph
+    holes = ["weight admission", "operation mapping", "validated AIR root"]
+    reasons = ["Checked graph structure and granted spans only. No execution."]
+    if unknown:
+        holes.append("unresolved ONNX schemas")
+        reasons.append("Nodes with no ONNX schema have topology only. Supply their contracts.")
     return Captured(tools, {
         "depth_achieved": 2, "graph": ExtractedGraph(encoded),
         "coverage": {"nodes": len(graph.node), "inputs": len(graph.input),
                      "outputs": len(graph.output), "initializers": len(graph.initializer),
                      "external_tensors": count, "external_bytes": size,
-                     "local_functions": len(functions)},
+                     "local_functions": len(functions), "unknown_schemas": unknown},
         "capabilities": {"forward": False, "verified": False,
                          "differentiable": {"Denied": "No gradient probe."}},
         "original_executed": False,
-        "holes": ["weight admission", "operation mapping", "validated AIR root"],
-        "reasons": ["Checked graph structure and granted spans only. No execution."],
+        "holes": holes, "reasons": reasons,
     })

@@ -1,4 +1,5 @@
-//! JOIN: opening import handler. Exercise the actual admission paths.
+//! Exercise the actual admission paths.
+use super::onnx::{bound, finish_onnx};
 use super::*;
 use mf_platform::supervisor::{Origin, PlacementRequest, Tier, place};
 
@@ -89,4 +90,105 @@ fn packed_codes_refuse_invalid_words_filling_and_ranges_with_matching_storage_di
             Err(mf_platform::store::record::Error::Layout(reason))
         );
     }
+}
+
+use mf_types::records::{ImportDepth, ImportInput, ImportOutcome, ImportRequest, ImportResult};
+
+#[test]
+fn graph_result_is_bound_to_the_source_and_observed_environment() {
+    let request = ImportRequest {
+        source: ImportInput::Onnx(vec![1, 2].into()),
+        toolchain: [7; 32],
+    };
+    let data = |actual, graph| finish_onnx(&request, actual, graph, b"coverage");
+    let denied = data([8; 32], b"");
+    assert_eq!(denied.actual_toolchain, [8; 32]);
+    assert!(
+        matches!(denied.outcome, ImportOutcome::Denied(ref r) if r.kind == "ToolchainMismatch")
+    );
+    assert!(matches!(
+        data([7; 32], b"").outcome,
+        ImportOutcome::Unreadable(_)
+    ));
+    let result = data([7; 32], b"extracted");
+    let bytes = result
+        .encode(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH)
+        .unwrap();
+    assert_eq!(
+        ImportResult::decode(&bytes, mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH).unwrap(),
+        result
+    );
+    let ImportOutcome::Captured(c) = result.outcome else {
+        panic!("missing extraction")
+    };
+    assert_eq!(
+        c.origin,
+        mf_types::records::ImportOrigin::AuthorizedSource(
+            *mf_types::ObjectType::BLOB.id_of(&[1, 2]).as_bytes()
+        )
+    );
+    assert_eq!(
+        c.depth_achieved,
+        ImportDepth::Graph(*mf_types::ObjectType::BLOB.id_of(b"extracted").as_bytes())
+    );
+    assert!(!c.original_executable && !c.capabilities.forward);
+    assert!(!c.holes.is_empty());
+}
+
+#[test]
+fn onnx_staging_matches_only_the_requested_objects_and_toolchain() {
+    use mf_types::{ObjectId, ObjectType};
+    use mf_wire::record::{Assignment, Call, CallKind, NamedObject, Setting};
+    let request = ImportRequest {
+        source: ImportInput::Onnx(b"model".to_vec().into()),
+        toolchain: [7; 32],
+    };
+    let source = ObjectType::BLOB.id_of(b"model");
+    let data = ObjectType::BLOB.id_of(b"weights");
+    let named = |name: &str, id: ObjectId, length| NamedObject {
+        name: Some(name.into()),
+        object: Some(id.as_bytes().to_vec()),
+        length: Some(length),
+    };
+    let calls = [
+        Call {
+            kind: Some(CallKind::Load as i32),
+            artifact: Some(source.as_bytes().to_vec()),
+            ..Default::default()
+        },
+        Call {
+            kind: Some(CallKind::Run as i32),
+            repeats: Some(1),
+            ..Default::default()
+        },
+    ];
+    let mut assignment = Assignment {
+        inputs: vec![named("question", source, 5), named("weights", data, 7)],
+        settings: [
+            ("MF_QUERY", source.to_hex()),
+            ("MF_TOOLS", ObjectId::from_bytes(request.toolchain).to_hex()),
+            ("MF_LOCATION", "weights".into()),
+            ("MF_EXTERNAL", data.to_hex()),
+        ]
+        .into_iter()
+        .map(|(k, v)| Setting {
+            name: Some(k.into()),
+            value: Some(v),
+        })
+        .collect(),
+        ..Default::default()
+    };
+    assert!(bound(&request, &assignment, &calls));
+    assert!(!bound(&request, &assignment, &calls[..1]));
+    for i in 0..assignment.settings.len() {
+        let mut wrong = assignment.clone();
+        wrong.settings[i].value = Some("wrong".into());
+        assert!(!bound(&request, &wrong, &calls));
+    }
+    assignment.inputs.pop();
+    assert!(!bound(&request, &assignment, &calls));
+    assignment.settings.truncate(2);
+    assert!(bound(&request, &assignment, &calls));
+    assignment.inputs[0].length = Some(0);
+    assert!(!bound(&request, &assignment, &calls));
 }

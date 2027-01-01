@@ -35,7 +35,7 @@ def environment():
     return tools
 
 
-# JOIN: opening ImportResult. No depth or capabilities on partial results.
+# Worker-local evidence. The controller constructs the canonical ImportResult.
 @dataclass(frozen=True)
 class Denied:
     tools: dict
@@ -239,7 +239,7 @@ def _linear(ref):
     return layer
 
 
-# JOIN: opening mf-import crate. Only the supervised worker dispatches traces.
+# JOIN: wire the supervised torch fixture into the import worker dispatcher.
 def import_torch(module_ref, example, dims) -> ImportResult:
     try:
         tools = environment()

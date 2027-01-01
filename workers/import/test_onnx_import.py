@@ -71,3 +71,30 @@ class GraphTests(unittest.TestCase):
             model.graph.node.append(helper.make_node("OffsetAndCompare",
                 ["input", "weight", "zero"], [f"s{i}", f"p{i}"], domain="fixture"))
         self.assertEqual(capture(model, data, model.ByteSize()).kind, "Unreadable")
+
+    def test_unknown_schema_is_a_hole_without_rewriting_the_source(self):
+        model, data = fixture()
+        from onnx import helper, load_model_from_string
+        del model.functions[:]
+        del model.graph.node[:]
+        model.opset_import[0].version = 21
+        model.graph.node.extend([
+            helper.make_node("SimplifiedLayerNormalization", ["input", "weight"], ["sum"]),
+            helper.make_node("Greater", ["sum", "zero"], ["positive"]),
+        ])
+        result = capture(model, data)
+        self.assertEqual(result.kind, "Captured", result)
+        record = result.record
+        self.assertEqual(load_model_from_string(record["graph"].data), model)
+        self.assertEqual(record["coverage"]["unknown_schemas"],
+                         [{"node": 0, "domain": "", "op": "SimplifiedLayerNormalization",
+                           "version": 21}])
+        self.assertIn("unresolved ONNX schemas", record["holes"])
+        self.assertFalse(record["capabilities"]["forward"])
+        model.graph.node[0].input[0] = "missing"
+        self.assertEqual(capture(model, data).kind, "Unreadable")
+        model.graph.node[0].input[0] = "input"
+        model.graph.node[1].input.pop()
+        self.assertEqual(capture(model, data).kind, "Unreadable")
+        model.graph.node[0].domain = "no_import"
+        self.assertEqual(capture(model, data).kind, "Unreadable")
