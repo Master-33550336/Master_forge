@@ -1543,3 +1543,53 @@ fn unavailable_sources_precede_duplicates_and_cannot_be_supplied_by_a_call() {
         unbound(rows.finish());
     }
 }
+
+#[test]
+fn fresh_guard_precedes_sign_alias_and_product_checks() {
+    let mut sig = producing_signature();
+    let Source::Fresh(Fresh::Builtin { fault, .. }) = &mut sig.lengths[0][0] else {
+        unreachable!()
+    };
+    *fault = Fault::IndexOutside;
+    let caller = fresh_child(vec![]).scope;
+    let c = sig.bind(&[], &[array(&[Length(0)])], &[], &caller).unwrap();
+    assert!(c.can_stop());
+    for n in [-1, 4, 1_i64 << 62] {
+        assert_eq!(c.run(&[n]), Err(Stop::Fault(Fault::IndexOutside)));
+    }
+    assert_eq!(c.run(&[3]), Ok(()));
+}
+
+#[test]
+fn fresh_root_cannot_take_a_future_length_from_a_parameter() {
+    let mut b = fresh_child(vec![Length(0)]);
+    b.check_root().unwrap();
+    b.parameters = b.yields.clone();
+    assert_eq!(b.check_root().unwrap_err().reason, "unbound length");
+    assert_eq!(
+        b.bind(&b.parameters, &b.yields).unwrap_err().reason,
+        "unbound length"
+    );
+}
+
+#[test]
+fn fresh_retry_after_empty_range_never_changes_the_definition() {
+    let mut b = fresh_child(vec![]);
+    b.yields = vec![array(&[])];
+    b.parameters = vec![array(&[Length(0)])];
+    b.scope.lengths = vec![
+        Declaration::Open(None),
+        Declaration::Fresh(Range {
+            low: Literal(2),
+            high: Some(Length(0)),
+        }),
+    ];
+    for n in [0, 1, 2, 1, 0, 3, 0] {
+        let r = b.bind(&[array(&[Literal(n)])], &b.yields);
+        if n < 2 {
+            assert_eq!(r.unwrap_err().reason, "empty range");
+        } else {
+            assert!(r.unwrap().can_stop());
+        }
+    }
+}

@@ -689,3 +689,18 @@ fn a_fresh_expression_or_bare_yield_cannot_run() {
         }
     }
 }
+
+#[test]
+fn fresh_child_preserves_an_earlier_fault() {
+    use mf_air::inspection::v3_types::Length;
+    let mut b = child(vec![], vec![vector(Dim::Length(0))]);
+    b.scope.lengths.push(Length::Fresh(range(4)));
+    let r = run_control(
+        Control::Call,
+        &[],
+        &[Type::Array(Element::I32, vec![3])],
+        &[b],
+        |_, _, _| Err(Error::IntegerOverflow),
+    );
+    assert_eq!(r.unwrap_err(), Error::IntegerOverflow);
+}
