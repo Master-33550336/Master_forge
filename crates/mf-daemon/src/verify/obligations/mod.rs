@@ -7,7 +7,9 @@ pub use receipt::{Binding, Evidence, Receipt, Scope};
 pub use schedule::{Attempt, Schedule, verify};
 pub use state::{Assessment, Condition, Reason, State, conjunction};
 mod keys;
-pub use air::{LinkPosition, RetainedSites, from_air, retained_sites};
+pub use air::{
+    LinkPosition, Reconciliation, RetainedSites, SlotStatus, from_air, reconcile, retained_sites,
+};
 #[cfg(test)]
 mod tests;
 

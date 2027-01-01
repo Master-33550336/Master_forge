@@ -1,9 +1,12 @@
 use super::*;
+mod slots;
 use mf_air::{AirBuilder, Control, Dim, InfoFlow, Kind as AirKind, Reader, Row, Type, inspection};
+pub use slots::{Reconciliation, SlotStatus, reconcile};
 
 /// Source of the ordered use walk. Keep the stored graph intact so that
 /// sharing, repeated uses and the lexical boundaries survive projection.
 pub struct RetainedSites {
+    id: ObjectId,
     reader: Reader,
     digest: SemDigest,
 }
@@ -16,7 +19,6 @@ pub enum LinkPosition {
 }
 
 /// Reopen a segment under its producing lock, before pruning or lowering.
-/// JOIN: materialize ordered obligations with the pinned profile and declarations.
 pub fn retained_sites(
     bytes: &[u8],
     id: ObjectId,
@@ -25,7 +27,7 @@ pub fn retained_sites(
 ) -> Result<RetainedSites, mf_air::Error> {
     let reader = inspection::decode(bytes, id, lock, limits)?;
     let digest = inspection::digest(&reader)?;
-    Ok(RetainedSites { reader, digest })
+    Ok(RetainedSites { id, reader, digest })
 }
 
 impl RetainedSites {
@@ -336,3 +338,5 @@ mod attention;
 mod census;
 #[cfg(test)]
 mod reader_tests;
+#[cfg(test)]
+mod slot_tests;
