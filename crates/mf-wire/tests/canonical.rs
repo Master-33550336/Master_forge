@@ -118,3 +118,100 @@ fn worker_only_records_require_a_session_and_fresh_agreement() {
     let fresh = Codec::new(MAX_BYTES, MAX_DEPTH, ALL).unwrap();
     assert_eq!(fresh.decode(&encoded), Err(Reason::Required));
 }
+
+fn binding(name: &str) -> Binding {
+    let name = format!("{name}@1");
+    Binding {
+        schema: Record::schema(&name).unwrap(),
+        name,
+    }
+}
+
+#[test]
+fn worker_requests_and_replies_require_fresh_agreement_in_both_directions() {
+    let vectors = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
+    for name in [
+        "WorkerEffect",
+        "WorkerContinuation",
+        "ReferenceRequest",
+        "ReferenceCapture",
+        "Predict",
+        "Loss",
+        "JudgeRequest",
+        "JudgeResult",
+        "QueryRegion",
+        "RegionSupport",
+        "ImportRequest",
+        "ImportResult",
+    ] {
+        let key = format!(r#""record":"{name}""#);
+        let row = vectors.lines().rfind(|line| line.contains(&key)).unwrap();
+        let hex = row
+            .rsplit_once(r#","hex":""#)
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        let msg = frame(
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect(),
+        );
+        let offer = WorkerOffer {
+            offered: Set(vec![binding(name)]),
+            required: Set(vec![]),
+        };
+        let session = || Codec::new(MAX_BYTES, MAX_DEPTH, ALL).unwrap();
+        let mut c = session();
+        let reply = c.worker_agreement(&offer).unwrap();
+        c.bind_worker(&offer, &reply).unwrap();
+        let encoded = c.encode(msg.clone()).unwrap();
+        assert_eq!(c.decode(&encoded), Ok(msg.clone()), "{name}");
+        let mut peer = session();
+        assert_eq!(peer.encode(msg.clone()), Err(Reason::Required), "{name}");
+        assert_eq!(peer.decode(&encoded), Err(Reason::Required), "{name}");
+        peer.bind_worker(&offer, &reply).unwrap();
+        assert_eq!(peer.decode(&encoded), Ok(msg.clone()), "{name}");
+        let fresh = session();
+        assert_eq!(fresh.decode(&encoded), Err(Reason::Required), "{name}");
+        assert_eq!(fresh.encode(msg), Err(Reason::Required), "{name}");
+    }
+}
+
+#[test]
+fn peer_can_decline_optional_codecs_but_cannot_add_or_drop_requirements() {
+    use mf_types::records::WorkerAgreement;
+    let mut c = Codec::new(MAX_BYTES, MAX_DEPTH, ALL).unwrap();
+    let mut offer = WorkerOffer {
+        offered: Set(vec![binding("Loss"), binding("ViewCursor")]),
+        required: Set(vec![binding("Loss")]),
+    };
+    let reply = |v| WorkerAgreement { agreed: Set(v) };
+    let mut stale = binding("Loss");
+    stale.schema[0] ^= 1;
+    for bad in [
+        vec![],
+        vec![binding("ViewCursor")],
+        vec![stale],
+        vec![binding("Loss"), binding("Predict")],
+        vec![binding("Loss"), binding("Loss")],
+        vec![binding("ViewCursor"), binding("Loss")],
+    ] {
+        assert!(c.bind_worker(&offer, &reply(bad)).is_err());
+    }
+    c.bind_worker(&offer, &reply(vec![binding("Loss")]))
+        .unwrap();
+    let mut peer = Codec::new(MAX_BYTES, MAX_DEPTH, ALL).unwrap();
+    offer.required.0.clear();
+    peer.bind_worker(&offer, &reply(vec![])).unwrap();
+    let cursor = ViewCursor {
+        project: 1,
+        incarnation: 2,
+        after_seq: 0,
+    };
+    let msg = frame(cursor.encode(512, 4).unwrap());
+    assert_eq!(c.encode(msg.clone()), Err(Reason::Required));
+    assert_eq!(peer.encode(msg), Err(Reason::Required));
+}

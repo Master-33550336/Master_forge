@@ -33,7 +33,7 @@ impl Codec {
         })
     }
 
-    /// Bind only the exact reply to this session's original offer.
+    /// Bind a supported subset of this session's offer, including every requirement.
     pub fn bind_worker(
         &mut self,
         offer: &WorkerOffer,
@@ -42,7 +42,15 @@ impl Codec {
         if self.worker.is_some() {
             return Err(Reason::Duplicate);
         }
-        if &self.worker_agreement(offer)? != reply {
+        let available = self.worker_agreement(offer)?;
+        reply.encode(self.bytes, self.depth - 1)?;
+        if !reply
+            .agreed
+            .0
+            .iter()
+            .all(|v| available.agreed.0.contains(v))
+            || !offer.required.0.iter().all(|v| reply.agreed.0.contains(v))
+        {
             return Err(Reason::Required);
         }
         self.worker = Some(reply.clone());
@@ -93,6 +101,7 @@ impl Codec {
                         | Record::QueryRegion(_)
                         | Record::RegionSupport(_)
                         | Record::ImportRequest(_)
+                        | Record::ImportResult(_)
                 ) {
                     return Err(Reason::Required);
                 }
