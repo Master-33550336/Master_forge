@@ -137,7 +137,7 @@ fn canonical_validation_and_restricted_quarantine_match_every_source() {
         assert!(outputs.is_empty(), "{case}");
         checked += 1;
     }
-    assert_eq!((checked, refused), (18, 3));
+    assert_eq!((checked, refused), (21, 3));
 }
 #[test]
 fn all_disallowed_framing_and_decoded_schema_pairs_refuse_before_source() {
