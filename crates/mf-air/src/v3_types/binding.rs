@@ -643,16 +643,23 @@ impl Signature {
         body: &RowSources,
     ) -> Result<Checks> {
         body.finish()?;
-        self.resolve(args, results, settings, caller, entry, Some(body))
+        self.resolve(
+            args,
+            results,
+            settings,
+            caller,
+            entry,
+            Some(&body.producers),
+        )
     }
-    fn resolve(
+    pub(crate) fn resolve(
         &self,
         args: &[Type],
         results: &[Type],
         settings: &[Option<Setting>],
         caller: &Scope,
         entry: &[Constraint],
-        body: Option<&RowSources>,
+        body: Option<&Producers>,
     ) -> Result<Checks> {
         let mut out = Checks::default();
         let mut produced = BTreeMap::new();

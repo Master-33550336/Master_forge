@@ -224,9 +224,14 @@ impl Row<'_> {
     ) -> Result<(Checks, Stops)> {
         let name = text(field(self.m, 2));
         let rule = field(self.m, 6);
-        let mut checks =
-            self.sig
-                .bind_with_entry(args, results, self.settings, &caller.scope, &caller.entry)?;
+        let mut checks = self.sig.resolve(
+            args,
+            results,
+            self.settings,
+            &caller.scope,
+            &caller.entry,
+            self.body.map(|body| &body.producers),
+        )?;
         let mut stops = Stops {
             always: checks.can_stop(),
             ..Stops::default()

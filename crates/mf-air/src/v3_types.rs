@@ -335,6 +335,7 @@ impl From<Refusal> for Stop {
 }
 mod binding;
 mod sources;
+pub(crate) use sources::Producers;
 pub use sources::RowSources;
 mod composition;
 mod dimensions;

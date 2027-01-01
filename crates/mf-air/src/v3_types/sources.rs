@@ -8,7 +8,7 @@ pub struct RowSources<'a> {
     next: u64,
     constants: super::control::Constants,
     supplied: BTreeSet<u64>,
-    producers: BTreeMap<(u64, u64, Vec<u64>), (u64, u64)>,
+    pub(super) producers: Producers,
 }
 impl Scope {
     pub fn rows(&self) -> Result<RowSources<'_>> {
@@ -27,7 +27,7 @@ impl Scope {
             next: 0,
             constants: Default::default(),
             supplied,
-            producers: BTreeMap::new(),
+            producers: Producers::default(),
         })
     }
 }
@@ -84,7 +84,7 @@ impl RowSources<'_> {
                     if self.supplied.contains(k) {
                         let mut sites = Vec::new();
                         if let Some(((row, result, path), _)) =
-                            self.producers.iter().find(|(_, (_, slot))| slot == k)
+                            self.producers.sites.iter().find(|(_, (_, slot))| slot == k)
                         {
                             sites.push(Source::Fresh(Fresh::Row {
                                 row: *row,
@@ -114,7 +114,7 @@ impl RowSources<'_> {
         }
         self.next = self.next.checked_add(1).ok_or(LIMIT)?;
         self.constants.merge(checks.constants);
-        self.producers.extend(places);
+        self.producers.sites.extend(places);
         self.supplied.extend(new.into_keys());
         Ok(())
     }
@@ -134,8 +134,20 @@ impl RowSources<'_> {
         }
         Ok(())
     }
-    pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<(u64, u64)> {
+    pub(crate) fn into_producers(self) -> Producers {
         self.producers
+    }
+}
+
+/// Only checked result sites survive a region walk. Keep them with the
+/// boundary so uses of a definition can resolve a body row without replay.
+#[derive(Default, Clone)]
+pub(crate) struct Producers {
+    sites: BTreeMap<(u64, u64, Vec<u64>), (u64, u64)>,
+}
+impl Producers {
+    pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<(u64, u64)> {
+        self.sites
             .get(&(row, result, path.to_vec()))
             .map(|&(k, _)| (row, k))
     }

@@ -864,6 +864,7 @@ mod mutations {
             .unwrap();
         let mut summary = region::Summary::default();
         summary.boundary = b.clone();
+        summary.producers = rows.into_producers();
         let row = operation::Row {
             m: &m,
             sig: &sig,
