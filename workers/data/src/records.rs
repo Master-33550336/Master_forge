@@ -1,6 +1,7 @@
 //! Frame prepared data without changing it. Raw spans refer to the concatenated
 //! source. The duplicate key covers only the normalized payload.
-use mf_types::{ObjectId, ObjectType};
+use crate::counts::{Counts, Row, Totals};
+use mf_types::{ObjectId, ObjectType, records::Completeness};
 use std::{fmt, io::BufRead, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub enum Error {
     FieldCount,
     Layout,
     Decimal,
+    Header,
 }
 
 impl fmt::Display for Error {
@@ -30,6 +32,7 @@ impl fmt::Display for Error {
             Self::Layout => {
                 "Invalid structured record. Check tuple lengths and missing field tags."
             }
+            Self::Header => "Missing or incorrect header. Supply the declared columns in order.",
             Self::Decimal => "Invalid decimal field. Quarantine the raw row.",
             Self::FieldCount => {
                 "Wrong field count. Supply one entry per field, including missing fields."
@@ -270,15 +273,7 @@ pub enum Number {
 }
 
 impl Number {
-    /// Input words are already little-endian in row-major order. Never
-    /// parse and reformat them, including when testing for finite values.
-    pub fn encode(
-        self,
-        shape: &[u64],
-        words: &[u8],
-        finite_only: bool,
-        limit: usize,
-    ) -> Result<Vec<u8>, Error> {
+    fn layout(self, shape: &[u64]) -> Result<(&'static str, u64), Error> {
         let (name, width) = match self {
             Self::F32 => ("f32", 4u64),
             Self::F64 => ("f64", 8),
@@ -293,6 +288,19 @@ impl Number {
                 .try_fold(width, |n, &dim| n.checked_mul(dim))
                 .ok_or(Error::Width)?
         };
+        Ok((name, expected))
+    }
+
+    /// Input words are already little-endian in row-major order. Never
+    /// parse and reformat them, including when testing for finite values.
+    pub fn encode(
+        self,
+        shape: &[u64],
+        words: &[u8],
+        finite_only: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let (name, expected) = self.layout(shape)?;
         if expected != words.len() as u64 {
             return Err(Error::Width);
         }
@@ -474,4 +482,108 @@ impl WineCsv {
         }
         Number::F64.encode(&[self.columns as u64], &words, true, limit)
     }
+}
+
+/// JOIN: O4 Framing, OrderedSchema and Normalization. The worker resolves
+/// the frozen inputs to a decoder before reading the source.
+#[derive(Clone, Copy)]
+pub enum Decoder<'a> {
+    Utf8,
+    Numeric {
+        dtype: Number,
+        shape: &'a [u64],
+        finite_only: bool,
+    },
+    Structured(&'a FieldSchema),
+    Wine(&'a [&'a str]),
+}
+
+/// Both slices expire together. The sink receives a quarantine reason
+/// instead of a payload for malformed rows, never a partial encoding.
+pub struct Prepared<'a> {
+    pub ordinal: u64,
+    pub span: Range<u64>,
+    pub raw: &'a [u8],
+    pub normalized: Result<&'a [u8], Error>,
+}
+
+pub struct Scan {
+    pub totals: Totals,
+    pub completeness: Completeness,
+}
+
+/// Scan one verified source in order. A failed sink aborts the job. A
+/// truncated tail preserves counts for diagnosis but prevents publication.
+pub fn scan(
+    input: impl BufRead,
+    decoder: Decoder<'_>,
+    limit: usize,
+    mut emit: impl FnMut(Prepared<'_>) -> Result<(), Error>,
+) -> Result<Scan, Error> {
+    let framing = match decoder {
+        Decoder::Utf8 | Decoder::Wine(_) => Framing::Lines,
+        Decoder::Structured(_) => Framing::Fields,
+        Decoder::Numeric { dtype, shape, .. } => {
+            let (_, width) = dtype.layout(shape)?;
+            Framing::Fixed(usize::try_from(width).map_err(|_| Error::Width)?)
+        }
+    };
+    let mut frames = Frames::new(input, framing, limit);
+    let csv = if let Decoder::Wine(names) = decoder {
+        let header = frames.next_frame()?.ok_or(Error::Header)?;
+        let csv = WineCsv::from_header(header.payload, names).map_err(|_| Error::Header)?;
+        // Keep the consumed byte offset. Only data rows receive ordinals.
+        frames.ordinal = 0;
+        Some(csv)
+    } else {
+        None
+    };
+    let mut counts = Counts::default();
+    let completeness = loop {
+        let frame = match frames.next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break Completeness::Complete,
+            Err(Error::Incomplete) => break Completeness::Incomplete,
+            Err(e) => return Err(e),
+        };
+        let encoded;
+        let normalized = match decoder {
+            Decoder::Utf8 => frame.text(),
+            Decoder::Numeric {
+                dtype,
+                shape,
+                finite_only,
+            } => {
+                encoded = dtype.encode(shape, frame.raw, finite_only, limit);
+                encoded.as_deref().map_err(|e| *e)
+            }
+            Decoder::Structured(schema) => schema.validate(frame.raw).map(|()| frame.raw),
+            Decoder::Wine(_) => {
+                encoded = frame
+                    .text()
+                    .and_then(|text| csv.as_ref().ok_or(Error::Header)?.encode(text, limit));
+                encoded.as_deref().map_err(|e| *e)
+            }
+        };
+        let row = match normalized {
+            Ok(_) => Row::Accepted,
+            Err(Error::MalformedText) => Row::Quarantined("invalid_utf8"),
+            Err(Error::FieldCount) => Row::Quarantined("field_count"),
+            Err(Error::Layout) => Row::Quarantined("invalid_layout"),
+            Err(Error::Decimal) => Row::Quarantined("invalid_decimal"),
+            Err(Error::NonFinite) => Row::Quarantined("non_finite"),
+            Err(e) => return Err(e),
+        };
+        counts.record(row).map_err(|_| Error::Limit)?;
+        emit(Prepared {
+            ordinal: frame.ordinal,
+            span: frame.span,
+            raw: frame.raw,
+            normalized,
+        })?;
+    };
+    Ok(Scan {
+        totals: counts.finish(),
+        completeness,
+    })
 }
