@@ -1093,13 +1093,20 @@ fn record_replay_needs_no_new_room() {
     let a = candidate(0, None);
     let head = publish_candidate(&mut seeded(&root), Head::EMPTY, 71, "fixture", &a).unwrap();
     let mut s = open(&root);
-    restrict_room(&mut s, 4096);
     let before = s.files.measure().unwrap();
+    assert_eq!(
+        publish_candidate(&mut s, Head::EMPTY, 71, "other", &a)
+            .unwrap_err()
+            .code
+            .get(),
+        6022
+    );
+    assert_unchanged(&mut s, head, before);
+    restrict_room(&mut s, 4096);
     assert_eq!(
         publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap(),
         head
     );
-    assert!(publish_candidate(&mut s, Head::EMPTY, 71, "other", &a).is_err());
     assert_unchanged(&mut s, head, before);
 }
 
@@ -1129,7 +1136,33 @@ fn record_sync_failure_removes_earlier_uploads() {
     let mut s = seeded(&root);
     let a = candidate(0, None);
     let before = s.files.measure().unwrap();
-    publication::fail_nth_sync(&root.0.join("domains/1/incoming"), 2);
+    publication::reset_events();
+    publication::fail_nth_sync(Path::new("incoming"), 2);
     assert!(publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).is_err());
+    publication::assert_sync_count(Path::new("injected sync fault"), 1);
+    publication::assert_sync_count(Path::new("after rename"), 2);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+}
+
+#[test]
+fn record_missing_pinned_lock_blocks_new_request() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let spec = ObjectSpec {
+        kind: ObjectType::BLOB,
+        length: Bytes::new(8),
+        expected: a.1.lock,
+    };
+    let lock = s.put(spec, &b"registry"[..], spec.length).unwrap();
+    let _pin = s.pin(lock).unwrap();
+    let path = s.files.path(a.1.lock);
+    fs::remove_file(&path).unwrap();
+    let before = s.files.measure().unwrap();
+    publication::reset_events();
+    assert!(publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).is_err());
+    publication::assert_sync_count(Path::new("before stage"), 0);
+    assert!(!path.exists());
     assert_unchanged(&mut s, Head::EMPTY, before);
 }

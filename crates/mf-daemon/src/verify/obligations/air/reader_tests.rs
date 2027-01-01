@@ -242,16 +242,32 @@ fn unbound_control_rejects_negative_delivery() {
     db.attach(prior.children()[0].children()[0].subject(), key)
         .unwrap();
     let mut g = obligations(&prior, &db, Preset::Balanced).unwrap();
-    let source = generate(&Node::new("n1", Kind::Token, 1, 1, vec![])).unwrap();
+    // Same local claim names in a bound tree. Neither receipt may
+    // cross into a typed occurrence with an unknown enclosing context.
+    let source_node = Node::new(
+        "n5",
+        Kind::Scan {
+            steps: 2,
+            width: 1,
+            start: 0,
+        },
+        1,
+        1,
+        vec![Node::new("n1", Kind::Token, 1, 1, vec![])],
+    );
+    let mut source_db = Contracts::default();
+    let mut contract = Contract::standard(false);
+    contract.clauses.insert(Clause::Gradient("out".into()));
+    let key = source_db.put_contract(contract).unwrap();
+    source_db
+        .attach(source_node.children()[0].subject(), key)
+        .unwrap();
+    let source = obligations(&source_node, &source_db, Preset::Balanced).unwrap();
     for id in ["n5/termination_step", "n1.out/gradient"] {
         assert!(g.checks.contains_key(id));
-        let receipt = Receipt::test(
-            &source,
-            "n1/shape",
-            State::Disproven,
-            Evidence::Counterexample,
-        );
+        let receipt = Receipt::test(&source, id, State::Disproven, Evidence::Counterexample);
         assert!(g.record(id, receipt).is_err());
         assert!(g.binding(id).is_none());
+        assert_eq!(g.status(id), Some(&State::Unverified));
     }
 }
