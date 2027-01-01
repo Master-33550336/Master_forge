@@ -143,7 +143,11 @@ macro_rules! messages {
     };
 }
 
-mod generated;
+mod generated {
+    use super::*;
+    include!("schemas.rs");
+    include!("generated.rs");
+}
 pub use generated::*;
 
 impl Validation {
@@ -194,6 +198,11 @@ fn identity(domain: &str, schema: [u8; 32], bytes: &[u8]) -> [u8; 32] {
         h.update(part);
     }
     *h.finalize().as_bytes()
+}
+
+/// Hash the raw policy definition bytes, before any conversion to text.
+pub fn policy_id(definition: &[u8]) -> [u8; 32] {
+    identity("w1 policy/1", POLICY_SCHEMA, definition)
 }
 
 impl Arithmetic {

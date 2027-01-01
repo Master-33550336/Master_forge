@@ -89,3 +89,12 @@ fn local_data_bounds_are_symmetric() {
     };
     assert!(encode(&slice, 256, 4).is_err());
 }
+
+#[test]
+fn policy_identity_binds_raw_bytes_and_domain() {
+    let raw = [0, 200];
+    let id = policy_id(&raw);
+    assert_ne!(id, policy_id(&[0, 201]));
+    assert_ne!(id, policy_id("\0\u{c8}".as_bytes()));
+    assert_ne!(id, identity("w1 program/1", POLICY_SCHEMA, &raw));
+}

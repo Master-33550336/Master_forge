@@ -19,6 +19,7 @@ text = "none"
 members = ["mf-types"]
 allowed = []
 external = ["blake3"]
+tests = ["serde_json"]
 
 [row.mf-air]
 text = "mf-types"

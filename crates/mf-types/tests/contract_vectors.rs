@@ -1,17 +1,9 @@
-//! Read the flat metadata and hex from the frozen JSON Lines fixtures.
-//! These ASCII columns have no escapes. The nested example value can contain
-//! the same keys, so read identity fields only after the hex column.
-use mf_types::{Reason, records::Record};
-use std::collections::BTreeSet;
+//! Check the wire representation in both directions against named examples.
+mod named;
 
-fn column<'a>(line: &'a str, key: &str) -> &'a str {
-    line.split_once(&format!("\"{key}\":\""))
-        .unwrap()
-        .1
-        .split_once('"')
-        .unwrap()
-        .0
-}
+use mf_types::{Reason, records::Record};
+use serde_json::Value as Json;
+use std::collections::BTreeSet;
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.is_ascii() && s.len().is_multiple_of(2));
@@ -30,23 +22,25 @@ fn every_record_round_trips_with_independent_identities() {
     let (mut schedules, mut programs) = (0, 0);
     let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
     for row in rows.lines() {
-        let id = column(row, "id");
-        assert!(ids.insert(id), "duplicate {id}");
-        let name = column(row, "record");
-        names.insert(name);
-        let (_, tail) = row.rsplit_once(",\"hex\":\"").unwrap();
-        let (hex, extra) = tail.split_once('"').unwrap();
-        let bytes = unhex(hex);
+        let row: Json = serde_json::from_str(row).unwrap();
+        let id = row["id"].as_str().unwrap();
+        assert!(ids.insert(id.to_owned()), "duplicate {id}");
+        let name = row["record"].as_str().unwrap();
+        names.insert(name.to_owned());
+        let bytes = unhex(row["hex"].as_str().unwrap());
+        let expected = named::record(name, row.get("value").unwrap());
         let n = bytes.len();
         let record = Record::decode(&bytes, n, DEPTH).unwrap_or_else(|e| panic!("{id}: {e}"));
         assert_eq!(record.name(), format!("{name}@1"), "{id}");
+        assert_eq!(record, expected, "{id}");
+        assert_eq!(expected.encode(n, DEPTH).unwrap(), bytes, "{id}");
         assert_eq!(record.encode(n, DEPTH).unwrap(), bytes, "{id}");
         match record {
             Record::Arithmetic(a) => {
                 schedules += 1;
                 assert_eq!(
                     a.schedule_id(n, DEPTH).unwrap().as_slice(),
-                    unhex(column(extra, "schedule_id")),
+                    unhex(row["schedule_id"].as_str().unwrap()),
                     "{id}"
                 );
             }
@@ -54,11 +48,11 @@ fn every_record_round_trips_with_independent_identities() {
                 programs += 1;
                 assert_eq!(
                     p.program_id(n, DEPTH).unwrap().as_slice(),
-                    unhex(column(extra, "program_id")),
+                    unhex(row["program_id"].as_str().unwrap()),
                     "{id}"
                 );
             }
-            _ => assert_eq!(extra, "}", "{id}"),
+            _ => assert_eq!(row.as_object().unwrap().len(), 4, "{id}"),
         }
     }
     assert_eq!(
@@ -90,10 +84,11 @@ fn every_mutation_is_refused_for_its_expected_reason() {
     let mut ids = BTreeSet::new();
     let mut failures = Vec::new();
     for row in rows.lines() {
-        let id = column(row, "id");
-        assert!(ids.insert(id), "duplicate {id}");
-        let reason = column(row, "reason");
-        let bytes = unhex(column(row, "hex"));
+        let row: Json = serde_json::from_str(row).unwrap();
+        let id = row["id"].as_str().unwrap();
+        assert!(ids.insert(id.to_owned()), "duplicate {id}");
+        let reason = row["reason"].as_str().unwrap();
+        let bytes = unhex(row["hex"].as_str().unwrap());
         match Record::decode(&bytes, bytes.len(), DEPTH) {
             Err(e) if matches_reason(reason, e) => (),
             Err(e) => failures.push(format!("{id}: expected {reason}, got {e:?}")),
