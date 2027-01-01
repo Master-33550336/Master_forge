@@ -161,3 +161,25 @@ fn bounded_float_requires_a_representable_value() {
         }
     }
 }
+
+#[test]
+fn distinct_or_undefined_open_counts_do_not_compare_equal() {
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    let open = |arm| choose(Expr::Less(boxed(Slot(0)), n(1)), arm, Int(1));
+    let bad = || open(Expr::Mod(n(1), n(0)));
+    for (a, b) in [(open(Int(2)), open(Int(3))), (bad(), bad())] {
+        let e = choose(eq(a, b), Int(1), Int(2));
+        assert_eq!(
+            table::arity(&e, &values),
+            Err(error("PortMismatch", "open count"))
+        );
+    }
+    let x = open(Int(1));
+    let y = open(Expr::Add(n(0), n(1)));
+    let left = Expr::Mul(boxed(x), n(2));
+    let right = Expr::Mul(n(2), boxed(y));
+    assert_eq!(
+        table::arity(&choose(eq(left, right), Int(1), Int(2)), &values),
+        Ok(1)
+    );
+}

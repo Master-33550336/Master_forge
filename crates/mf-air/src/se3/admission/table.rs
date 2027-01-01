@@ -4,6 +4,7 @@ use super::*;
 mod meter;
 use crate::v3_types::Comparison::{False, True, Unknown};
 use meter::Meter;
+use std::rc::Rc;
 fn invalid() -> Error {
     error("DefinitionInvalid", "rule")
 }
@@ -16,9 +17,48 @@ enum Item {
     Bool(Comparison),
     List(Vec<Item>),
     Digit(Box<Item>, Box<Item>),
+    // Section 5.7: compare open operations by their evaluated children.
+    Term(std::mem::Discriminant<Expr>, Rc<[Item]>),
+    Entry(usize),
+    Factors(Rc<[Item]>),
     Open,
 }
-use Item::{Bool, Digit, List, Number, Open};
+use Item::{Bool, Digit, Entry, Factors, List, Number, Open, Term};
+fn term(e: &Expr, args: impl Into<Rc<[Item]>>) -> Item {
+    Term(std::mem::discriminant(e), args.into())
+}
+fn identical(a: &[Item], b: &[Item]) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (x, y) in a.iter().zip(b) {
+        if x.compare(y)? != True {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn same_factors(a: &[Item], b: &[Item]) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    let mut right = b.iter().collect::<Vec<_>>();
+    for x in a {
+        let mut found = None;
+        for (i, y) in right.iter().enumerate() {
+            if x.compare(y)? == True {
+                found = Some(i);
+                break;
+            }
+        }
+        let Some(index) = found else {
+            return Ok(false);
+        };
+        right.swap_remove(index);
+    }
+    Ok(true)
+}
+
 fn int(x: i64) -> Item {
     Number(Dim::Literal(x))
 }
@@ -43,6 +83,12 @@ impl Item {
                 }
                 ans
             }
+            (Term(x, a), Term(y, b)) if x == y && identical(a, b)? => True,
+            (Entry(i), Entry(j)) if i == j => True,
+            (Factors(a), Factors(b)) if same_factors(a, b)? => True,
+            (Term(..) | Entry(_) | Factors(_), _) | (_, Term(..) | Entry(_) | Factors(_)) => {
+                Unknown
+            }
             (Open, _) | (_, Open) | (Bool(Unknown), _) | (_, Bool(Unknown)) => Unknown,
             (Bool(a), Bool(b)) => {
                 if a == b {
@@ -62,16 +108,19 @@ impl Item {
     fn integer(&self) -> Result<Option<i64>> {
         match self {
             Number(Dim::Literal(x)) => Ok(Some(*x)),
-            Number(_) | Open => Ok(None),
+            Number(_) | Open | Term(..) | Entry(_) | Factors(_) => Ok(None),
             _ => Err(invalid()),
         }
     }
     fn flag(&self) -> Result<Comparison> {
         match self {
             Bool(x) => Ok(*x),
-            Open => Ok(Unknown),
+            Open | Term(..) | Entry(_) => Ok(Unknown),
             _ => Err(invalid()),
         }
+    }
+    fn open_list(&self) -> bool {
+        matches!(self, Open | Term(..) | Entry(_))
     }
     fn list(&self) -> Result<&[Item]> {
         match self {
@@ -82,13 +131,34 @@ impl Item {
 }
 fn product(values: &[Item]) -> Result<Item> {
     let mut factors = vec![];
+    let mut other = vec![];
     for item in values {
-        match item {
-            Number(x) => factors.push(x.clone()),
-            Open => return Ok(Open),
-            _ => return Err(invalid()),
+        let terms = match item {
+            Factors(f) => f.as_ref(),
+            _ => std::slice::from_ref(item),
+        };
+        for v in terms {
+            match v {
+                Number(x) => factors.push(x.clone()),
+                Term(..) | Entry(_) => other.push(v.clone()),
+                Open => return Ok(Open),
+                _ => return Err(invalid()),
+            }
         }
     }
+    let value = dimension_product(factors)?;
+    if other.is_empty() || value == int(0) {
+        return Ok(value);
+    }
+    if value != int(1) {
+        other.push(value);
+    }
+    if other.len() == 1 {
+        return Ok(other.pop().unwrap());
+    }
+    Ok(Factors(other.into()))
+}
+fn dimension_product(factors: Vec<Dim>) -> Result<Item> {
     Dim::check_product(&factors)?;
     let mut coefficient = 1i64;
     let mut other = vec![];
@@ -195,10 +265,10 @@ impl Eval<'_> {
 
     // An undecided branch can contain a calculation with no value. Its
     // completed work still counts, and a limit is never a branch result.
-    fn arm(&mut self, expr: &Expr) -> Result<()> {
+    fn arm(&mut self, expr: &Expr) -> Result<Item> {
         match self.eval(expr) {
-            Err(e) if e.name == "LimitExceeded" => Err(e),
-            _ => Ok(()),
+            Err(e) if e.name == "DefinitionInvalid" => Ok(Open),
+            other => other,
         }
     }
 
@@ -214,8 +284,9 @@ impl Eval<'_> {
             }
             Expr::List(_, v) => List(v.iter().map(|x| self.eval(x)).collect::<Result<_>>()?),
             Expr::Range(x) => {
-                let Some(n) = self.eval(x)?.integer()? else {
-                    return Ok(Open);
+                let end = self.eval(x)?;
+                let Some(n) = end.integer()? else {
+                    return Ok(term(e, [end]));
                 };
                 if n < 0 {
                     return Err(invalid());
@@ -228,20 +299,21 @@ impl Eval<'_> {
             Expr::Each(xs, body) | Expr::Keep(xs, body) => {
                 let values = self.eval(xs)?;
                 *extra = values.len();
-                if values == Open {
+                if values.open_list() {
                     if !self.meter.arity_only {
                         self.meter.hold(8)?;
                     }
-                    self.locals.push(Open);
+                    let depth = self.locals.iter().filter(|x| matches!(x, Entry(_))).count();
+                    self.locals.push(Entry(depth));
                     let result = self.arm(body);
                     self.locals.pop();
                     if !self.meter.arity_only {
                         self.meter.live -= 8;
                     }
-                    result?;
-                    return Ok(Open);
+                    return Ok(term(e, [values, result?]));
                 }
                 let mut unknown = false;
+                let mut tests = vec![];
                 let mut out = vec![];
                 for x in values.list()? {
                     if !self.meter.arity_only {
@@ -257,25 +329,32 @@ impl Eval<'_> {
                     if matches!(e, Expr::Each(..)) {
                         out.push(entry)
                     } else {
-                        match entry.flag()? {
+                        let flag = entry.flag()?;
+                        tests.push(entry);
+                        match flag {
                             True => out.push(x.clone()),
                             False => (),
                             Unknown => unknown = true,
                         }
                     }
                 }
-                if unknown { Open } else { List(out) }
+                if unknown {
+                    term(e, [values, List(tests)])
+                } else {
+                    List(out)
+                }
             }
             Expr::At(xs, i) | Expr::Stride(xs, i) => {
                 let values = self.eval(xs)?;
                 if matches!(e, Expr::Stride(..)) {
                     *extra = values.len();
                 }
-                let Some(i) = self.eval(i)?.integer()? else {
-                    return Ok(Open);
+                let index = self.eval(i)?;
+                let Some(i) = index.integer()? else {
+                    return Ok(term(e, [values, index]));
                 };
-                if values == Open {
-                    return Ok(Open);
+                if values.open_list() {
+                    return Ok(term(e, [values, index]));
                 }
                 let l = values.list()?;
                 let i = usize::try_from(i).map_err(|_| invalid())?;
@@ -290,8 +369,8 @@ impl Eval<'_> {
             }
             Expr::Count(xs) | Expr::Product(xs) | Expr::Permutation(xs) => {
                 let values = self.eval(xs)?;
-                if values == Open {
-                    return Ok(Open);
+                if values.open_list() {
+                    return Ok(term(e, [values]));
                 }
                 let l = values.list()?;
                 if !matches!(e, Expr::Count(_)) {
@@ -304,7 +383,7 @@ impl Eval<'_> {
                         let mut seen = BTreeSet::new();
                         for x in l {
                             let Some(i) = x.integer()? else {
-                                return Ok(Bool(Unknown));
+                                return Ok(term(e, [values]));
                             };
                             if i < 0 || i as usize >= l.len() || !seen.insert(i) {
                                 return Ok(Bool(False));
@@ -317,14 +396,14 @@ impl Eval<'_> {
             Expr::Find(xs, value) => {
                 let l = self.eval(xs)?;
                 let v = self.eval(value)?;
-                if l == Open {
-                    return Ok(Open);
+                if l.open_list() {
+                    return Ok(term(e, [l, v]));
                 }
                 for (i, x) in l.list()?.iter().enumerate() {
                     *extra = i as u64 + 1;
                     match x.compare(&v)? {
                         True => return Ok(int(i as i64)),
-                        Unknown => return Ok(Open),
+                        Unknown => return Ok(term(e, [l, v])),
                         False => (),
                     }
                 }
@@ -346,32 +425,25 @@ impl Eval<'_> {
                         Expr::Add(..) => x.checked_add(y),
                         Expr::Sub(..) => x.checked_sub(y),
                         Expr::Mod(..) if y > 0 => Some(x.rem_euclid(y)),
-                        Expr::Power(..) if y >= 0 => {
-                            x.checked_pow(u32::try_from(y).map_err(|_| invalid())?)
-                        }
+                        Expr::Power(..) if y >= 0 => super::power(x, y),
                         Expr::Less(..) => return Ok(truth(x < y)),
                         _ => return Err(invalid()),
                     }
                     .ok_or_else(invalid)?)
-                } else if matches!(e, Expr::Less(..)) {
-                    Bool(Unknown)
-                } else if let (Number(x), Number(y)) = (a, b) {
-                    match e {
-                        Expr::Add(..) => Number(Dim::Add(Box::new(x), Box::new(y))),
-                        Expr::Sub(..) => {
-                            Number(Dim::Add(Box::new(x), Box::new(Dim::Scale(-1, Box::new(y)))))
-                        }
-                        _ => Open,
-                    }
+                } else if let (Expr::Add(..), Number(x), Number(y)) = (e, &a, &b) {
+                    Number(Dim::Add(Box::new(x.clone()), Box::new(y.clone())))
                 } else {
-                    Open
+                    term(e, [a, b])
                 }
             }
             Expr::Equal(a, b) => {
                 let left = self.eval(a)?;
                 let right = self.eval(b)?;
                 *extra = left.pairs(&right);
-                Bool(left.compare(&right)?)
+                match left.compare(&right)? {
+                    Unknown => term(e, [left, right]),
+                    result => Bool(result),
+                }
             }
             Expr::And(a, b) | Expr::Or(a, b) => {
                 let stop = if matches!(e, Expr::And(..)) {
@@ -379,40 +451,41 @@ impl Eval<'_> {
                 } else {
                     True
                 };
-                let x = self.eval(a)?.flag()?;
-                if x == stop {
+                let x = self.eval(a)?;
+                if x.flag()? == stop {
                     return Ok(Bool(stop));
                 }
-                let y = self.eval(b)?.flag()?;
-                Bool(if y == stop {
-                    stop
-                } else if x == Unknown {
-                    Unknown
+                let y = self.eval(b)?;
+                if y.flag()? == stop {
+                    Bool(stop)
+                } else if x.flag()? == Unknown || y.flag()? == Unknown {
+                    term(e, [x, y])
                 } else {
                     y
-                })
-            }
-            Expr::Not(x) => Bool(match self.eval(x)?.flag()? {
-                True => False,
-                False => True,
-                Unknown => Unknown,
-            }),
-            Expr::Choose(c, a, b) => match self.eval(c)?.flag()? {
-                True => self.eval(a)?,
-                False => self.eval(b)?,
-                Unknown => {
-                    self.arm(a)?;
-                    self.arm(b)?;
-                    Open
                 }
-            },
+            }
+            Expr::Not(x) => {
+                let v = self.eval(x)?;
+                match v.flag()? {
+                    True => Bool(False),
+                    False => Bool(True),
+                    Unknown => term(e, [v]),
+                }
+            }
+            Expr::Choose(c, a, b) => {
+                let test = self.eval(c)?;
+                match test.flag()? {
+                    True => self.eval(a)?,
+                    False => self.eval(b)?,
+                    Unknown => term(e, [test, self.arm(a)?, self.arm(b)?]),
+                }
+            }
             Expr::Bits(x, i, n) => {
-                let (Some(x), Some(i), Some(n)) = (
-                    self.eval(x)?.integer()?,
-                    self.eval(i)?.integer()?,
-                    self.eval(n)?.integer()?,
-                ) else {
-                    return Ok(Open);
+                let args = [self.eval(x)?, self.eval(i)?, self.eval(n)?];
+                let (Some(x), Some(i), Some(n)) =
+                    (args[0].integer()?, args[1].integer()?, args[2].integer()?)
+                else {
+                    return Ok(term(e, args));
                 };
                 if x < 0 || i < 0 || n < 0 || i >= 64 || n > 64 - i {
                     return Err(invalid());

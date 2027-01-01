@@ -222,14 +222,8 @@ impl Run<'_> {
                 let (x, y) = (a.fixed()? as i64, b.fixed()?);
                 b.dep
                     .check(y >= 0, error("NegativeExponent", "power exponent"))?;
-                let power = match x {
-                    -1 if y % 2 == 0 => 1,
-                    -1..=1 if y > 0 => x,
-                    _ => u32::try_from(y)
-                        .ok()
-                        .and_then(|y| x.checked_pow(y))
-                        .ok_or(Stop::Check(d, error("RulePowerOverflow", "power result")))?,
-                };
+                let power = power(x, y as i64)
+                    .ok_or(Stop::Check(d, error("RulePowerOverflow", "power result")))?;
                 self.num(Span::point(i128::from(power)), d)
             }
             _ => unreachable!(),

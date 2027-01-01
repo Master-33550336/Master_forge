@@ -15,6 +15,16 @@ mod rules;
 mod settings;
 mod table;
 
+// The exponent is nonnegative. Only -1, 0 and 1 can fit for exponents
+// beyond checked_pow's input range.
+fn power(x: i64, y: i64) -> Option<i64> {
+    match x {
+        -1 if y % 2 == 0 => Some(1),
+        -1..=1 if y > 0 => Some(x),
+        _ => x.checked_pow(y.try_into().ok()?),
+    }
+}
+
 use exchange::{Table, key};
 impl From<Refusal> for Error {
     fn from(e: Refusal) -> Self {
