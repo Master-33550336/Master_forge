@@ -4,6 +4,14 @@
 use mf_air::v3_types::{Constraint, Dim, Length, Refusal, Scope};
 use std::fmt;
 
+mod corner;
+mod emit;
+mod problems;
+mod search;
+pub use emit::{Commands, Engine};
+pub use problems::*;
+pub use search::*;
+
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +36,11 @@ impl WidthWitness<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReplayError {
     Malformed,
+    Question(&'static str),
+    Budget,
+    NeedProof(Vec<i64>),
+    NotWitness,
+    Core,
     Arity,
     Produced(usize),
     Invalid(Refusal),
@@ -38,8 +51,13 @@ pub enum ReplayError {
 impl fmt::Display for ReplayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Question(reason) => f.write_str(reason),
+            Self::Budget => f.write_str("The check exceeded its budget. Keep the original query and request more resources."),
+            Self::NeedProof(_) => f.write_str("The output domain cannot be exhausted here. Supply a checked proof."),
+            Self::NotWitness => f.write_str("The answer does not witness the original question. Discard the reply."),
+            Self::Core => f.write_str("The listed sites do not form a checked diagnostic core. Repeat the unsatisfiable query."),
             Self::Malformed => f.write_str(
-                "Expected one complete width model. Discard this reply and check the solver output."
+                "Expected one complete solver reply. Discard this reply and check the solver output."
             ),
             Self::Arity => f.write_str("Supply one width for each declared length in order."),
             Self::Produced(i) => write!(
@@ -101,22 +119,7 @@ pub fn replay_reply<'a>(scope: &'a Scope, reply: &[u8]) -> Result<WidthWitness<'
     }
     let mut input = Model(std::str::from_utf8(reply).map_err(|_| ReplayError::Malformed)?);
     input.expect("sat")?;
-    input.expect("(")?;
-    let mut values = Vec::new();
-    for i in 0..scope.lengths.len() {
-        input.expect("(")?;
-        input.expect(&format!("d{i}"))?;
-        let numeral = input.token();
-        if numeral.is_empty()
-            || !numeral.bytes().all(|b| b.is_ascii_digit())
-            || (numeral.len() > 1 && numeral.starts_with('0'))
-        {
-            return Err(ReplayError::Malformed);
-        }
-        values.push(numeral.parse::<i64>().map_err(|_| ReplayError::Malformed)?);
-        input.expect(")")?;
-    }
-    input.expect(")")?;
+    let values = input.values(scope.lengths.len(), false)?;
     input.expect("")?;
     replay_widths(scope, &values)?;
     Ok(WidthWitness { scope, values })
@@ -125,6 +128,40 @@ pub fn replay_reply<'a>(scope: &'a Scope, reply: &[u8]) -> Result<WidthWitness<'
 struct Model<'a>(&'a str);
 
 impl<'a> Model<'a> {
+    fn values(&mut self, count: usize, signed: bool) -> Result<Vec<i64>, ReplayError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.expect("(")?;
+        let mut values = Vec::new();
+        for i in 0..count {
+            self.expect("(")?;
+            self.expect(&format!("d{i}"))?;
+            let mut numeral = self.token();
+            let negative = signed && numeral == "(";
+            if negative {
+                self.expect("-")?;
+                numeral = self.token();
+                self.expect(")")?;
+            }
+            if numeral.is_empty()
+                || !numeral.bytes().all(|b| b.is_ascii_digit())
+                || (numeral.starts_with('0') && (negative || numeral.len() > 1))
+            {
+                return Err(ReplayError::Malformed);
+            }
+            let n = numeral.parse::<u64>().map_err(|_| ReplayError::Malformed)?;
+            let v = if negative {
+                -i128::from(n)
+            } else {
+                i128::from(n)
+            };
+            values.push(i64::try_from(v).map_err(|_| ReplayError::Malformed)?);
+            self.expect(")")?;
+        }
+        self.expect(")")?;
+        Ok(values)
+    }
     fn token(&mut self) -> &'a str {
         let rest = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
         let len = match rest.find(['(', ')', ' ', '\t', '\n', '\r']) {
@@ -145,3 +182,6 @@ impl<'a> Model<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod search_tests;
