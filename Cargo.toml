@@ -36,6 +36,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+bytes = { version = "=1.12.2", default-features = false }
+parquet = { version = "=57.3.3", default-features = false }
 prost = "=0.14.6"
 prost-build = "=0.14.6"
 prost-types = "=0.14.6"

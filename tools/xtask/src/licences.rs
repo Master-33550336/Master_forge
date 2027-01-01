@@ -512,6 +512,46 @@ pub fn check(root: &Path, meta: &Value) -> Result<(), Vec<String>> {
             manifests.push(Path::new(path));
         }
         let role = if own { "source" } else { "library" };
+        // JOIN: L1 package_notice. Review the expression and the selected
+        // notice together on every version change.
+        let reviewed = match p["name"].as_str() {
+            Some("tiny-keccak") => Some(("2.0.2", "CC0-1.0", "CC0-1.0", "LICENSE")),
+            Some("zerocopy" | "zerocopy-derive") => Some((
+                "0.8.66",
+                "BSD-2-Clause OR Apache-2.0 OR MIT",
+                "Apache-2.0",
+                "LICENSE-APACHE",
+            )),
+            _ => None,
+        };
+        if !own && let Some((version, expression, chosen, file)) = reviewed {
+            let notice = p["manifest_path"]
+                .as_str()
+                .and_then(|s| Path::new(s).parent())
+                .and_then(|dir| fs::read_to_string(dir.join(file)).ok());
+            let valid = notice.is_some_and(|text| match chosen {
+                "CC0-1.0" => {
+                    text.starts_with("Creative Commons Legal Code\n\nCC0 1.0 Universal")
+                        && text.trim_end().ends_with("this CC0 or use of the Work.")
+                }
+                "Apache-2.0" => {
+                    matches_notice(&text, chosen)
+                        && text.trim_end().ends_with("limitations under the License.")
+                }
+                _ => false,
+            });
+            if p["version"] != version
+                || p["license"] != expression
+                || !valid
+                || p["source"] != "registry+https://github.com/rust-lang/crates.io-index"
+            {
+                reasons.push(format!(
+                    "{}: review the package version, licence and {file} notice for {chosen}",
+                    p["name"]
+                ));
+            }
+            continue;
+        }
         let notice = !own
             && p["manifest_path"]
                 .as_str()
@@ -1359,4 +1399,45 @@ fn wrapped_notice_headings() {
     }
     fs::remove_dir_all(root).unwrap();
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn parquet_notices_are_specific_to_package_and_version() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let meta = crate::metadata(&repo, &crate::host_target().unwrap()).unwrap();
+    let root = repo
+        .join("target")
+        .join(format!("parquet-notices-{}", std::process::id()));
+    fs::create_dir_all(root.join("tools/xtask")).unwrap();
+    for path in ["LICENSE", "LICENSE-MIT", "tools/xtask/licences.toml"] {
+        fs::copy(repo.join(path), root.join(path)).unwrap();
+    }
+    for name in ["tiny-keccak", "zerocopy", "zerocopy-derive"] {
+        let package = meta["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap();
+        let accepts = |p: &Value| {
+            let candidate = serde_json::json!({"packages":[p],"workspace_members":[]});
+            check(&root, &candidate).is_ok()
+        };
+        assert!(accepts(package), "{name}");
+        let mut changed = package.clone();
+        changed["version"] = "0.0.0".into();
+        assert!(!accepts(&changed));
+        changed["license"] = "MIT".into();
+        assert!(!accepts(&changed));
+        let mut other = package.clone();
+        other["name"] = "unreviewed".into();
+        assert!(!accepts(&other));
+        let mut wrong = package.clone();
+        wrong["license"] = "MIT".into();
+        assert!(!accepts(&wrong));
+        let mut missing = package.clone();
+        missing["manifest_path"] = serde_json::json!(root.join("absent-notices/Cargo.toml"));
+        assert!(!accepts(&missing));
+    }
+    fs::remove_dir_all(root).unwrap();
 }
