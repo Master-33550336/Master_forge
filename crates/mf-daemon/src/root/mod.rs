@@ -1,5 +1,10 @@
 //! The local service owns the listening socket and the lifetime of each session.
 mod authority;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "awaiting supervised effect dispatch")
+)]
+mod recipient;
 mod socket;
 mod watch;
 
