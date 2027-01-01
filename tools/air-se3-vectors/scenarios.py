@@ -108,6 +108,8 @@ def scenarios(files,objects):
             case('reader','shared cast child in one reader',[r['fresh'] for r in requests],
                  requests=requests,compare='fresh reader for each request')
     split_cases(case)
+    from proof import proofs
+    proofs(case)
     for step in (1,2):
         case('view','nonempty view registration','accept' if step==1 else R.rule,
              operand_shape=[2],groups=[[[2,step]]],largest_index=step)
@@ -154,8 +156,8 @@ def scenarios(files,objects):
         ('length-only open product without conditioned equality',shape),
         ('D vs H*W with conditioned(D,H*W,[])','accept, checked equality remains'),
         ('shapes [N,2] and [M,3] for where',shape),
-        ('negative exponent or negative bit index',R.rule),
-        ('stride([2],1)',R.rule),
+        ('power(1,-1)',R.negative_exponent),('bits(1,-1,1)',R.negative_start),
+        ('stride([2],1)',R.bad_stride),
         ('emit two rounds, local r shadows outer 9',[0,1]),
         ('one body called with repeat lengths 1 and 2','refuse'),
         ('old profile opened by new reader',R.profile),
