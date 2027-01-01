@@ -188,18 +188,52 @@ fn frozen_inputs_cannot_be_changed_omitted_or_replaced() {
 
 #[test]
 fn assignment_loop_stages_the_exact_report_and_a_separate_restricted_object() {
+    assignment("complete");
+}
+
+#[test]
+fn assignment_refuses_a_spec_one_byte_over_memory_before_running() {
+    assignment("oversized");
+}
+
+#[test]
+fn assignment_without_memory_cannot_load_the_spec() {
+    assignment("missing");
+}
+
+#[test]
+fn assignment_bounds_quarantine_even_if_the_launcher_limit_is_higher() {
+    assignment("rows");
+}
+
+fn assignment(mode: &str) {
     use mf_types::RequestId;
     use mf_wire::{
         Codec, Frame, Message,
         record::{Assignment, CallKind, Charge, Meter, NamedObject, Outcome},
     };
-    let case = cases().find(|v| v["case"] == "wine_mixed").unwrap();
-    let (spec, mut files) = job(&case);
+    let name = if mode == "complete" {
+        "wine_mixed"
+    } else {
+        "crlf"
+    };
+    let case = cases().find(|v| v["case"] == name).unwrap();
+    let (mut spec, mut files) = job(&case);
+    if mode == "rows" {
+        let source = b"\r\r\n".repeat(20);
+        spec.sources.0[0].content = id(&source);
+        files.insert("source.0".into(), source);
+    }
     let design = spec.encode(65536, 32).unwrap();
     let artifact = id(&design);
+    let memory = match mode {
+        "oversized" => design.len() as u64 - 1,
+        "rows" => 2048,
+        _ => 65536,
+    };
     files.insert(ManifestSpec::NAME.into(), design);
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("data-{}", std::process::id()));
+        .join(format!("data-{mode}-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let inputs = files
         .iter()
@@ -221,10 +255,14 @@ fn assignment_loop_stages_the_exact_report_and_a_separate_restricted_object() {
         program: Some(vec![2; 32]),
         inputs,
         deadline_ms: Some(u64::MAX),
-        limits: vec![Charge {
-            meter: Some(Meter::MemoryBytes as i32),
-            amount: Some(65536),
-        }],
+        limits: if mode == "missing" {
+            vec![]
+        } else {
+            vec![Charge {
+                meter: Some(Meter::MemoryBytes as i32),
+                amount: Some(memory),
+            }]
+        },
         ..Default::default()
     };
     let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
@@ -266,6 +304,30 @@ fn assignment_loop_stages_the_exact_report_and_a_separate_restricted_object() {
     )
     .unwrap();
     let mut stream = output.as_slice();
+    if mode == "rows" {
+        std::fs::remove_dir_all(dir).unwrap();
+        let Message::Capture(c) = codec.receive(&mut stream).unwrap().unwrap().body else {
+            panic!("expected refusal of quarantine allocation");
+        };
+        assert!(c.refusal().contains("limit"), "{}", c.refusal());
+        let Message::Final(result) = codec.receive(&mut stream).unwrap().unwrap().body else {
+            panic!("unexpected output after refusal");
+        };
+        assert!(result.outputs.is_empty());
+        assert!(stream.is_empty());
+        return;
+    }
+    if mode != "complete" {
+        std::fs::remove_dir_all(dir).unwrap();
+        let Message::Final(result) = codec.receive(&mut stream).unwrap().unwrap().body else {
+            panic!("a design above the assignment memory limit reached the run");
+        };
+        assert_eq!(result.outcome(), Outcome::Refused);
+        assert!(result.reason().contains("memory"), "{}", result.reason());
+        assert!(result.outputs.is_empty());
+        assert!(stream.is_empty());
+        return;
+    }
     let mut chunks = BTreeMap::<String, Vec<u8>>::new();
     let final_record = loop {
         match codec.receive(&mut stream).unwrap().unwrap().body {
@@ -403,6 +465,17 @@ fn a_repeated_split_cannot_expand_a_small_bad_source_past_the_output_limit() {
     files.insert("source.0".into(), source);
     // A dishonest supplied order is small. Abort before copying the split
     // for every row, even before the final order reconciliation.
+    let error = run(&spec, &files).unwrap_err();
+    assert!(error.contains("limit"), "{error}");
+}
+
+#[test]
+fn quarantine_charges_the_row_vector_even_for_tiny_payloads() {
+    let v = cases().find(|v| v["case"] == "crlf").unwrap();
+    let (mut spec, mut files) = job(&v);
+    let source = b"\r\r\n".repeat(1024);
+    spec.sources.0[0].content = id(&source);
+    files.insert("source.0".into(), source);
     let error = run(&spec, &files).unwrap_err();
     assert!(error.contains("limit"), "{error}");
 }

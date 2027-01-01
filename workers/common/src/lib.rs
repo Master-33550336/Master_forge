@@ -43,6 +43,11 @@ pub struct Backend {
 pub trait Worker {
     /// The object type of the design. The loop checks the bytes under it.
     const ARTIFACT: ObjectType;
+    /// Set the job's memory ceiling before the first artifact is read.
+    /// Workers may require a bound and tighten it for their own inputs.
+    fn bind_memory(&mut self, assigned: Option<u64>) -> Result<Option<u64>, String> {
+        Ok(assigned)
+    }
     fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String>;
     fn run(&mut self, call: &Call, repeat: u32) -> Result<Answer, String>;
     /// The loop scopes this reader to one repeat. An input must match
@@ -165,15 +170,19 @@ pub fn serve<W: Worker>(
     else {
         return Err(io::Error::from(io::ErrorKind::InvalidData).into());
     };
+    let assigned = a
+        .limits
+        .iter()
+        .find(|c| c.meter() == mf_wire::record::Meter::MemoryBytes)
+        .map(Charge::amount);
+    let memory = worker
+        .bind_memory(assigned)
+        .map(|bound| assigned.map(|n| n.min(bound.unwrap_or(n))));
     let read_blob = |name: &str, expected: ObjectId| {
         let denied = io::ErrorKind::PermissionDenied;
-        let memory = a
-            .limits
-            .iter()
-            .find(|c| c.meter() == mf_wire::record::Meter::MemoryBytes)
-            .ok_or(denied)?;
+        let limit = memory.as_ref().ok().copied().flatten().ok_or(denied)?;
         let input = a.inputs.iter().find(|i| i.name() == name).ok_or(denied)?;
-        if input.object() != expected.as_bytes() || input.length() > memory.amount() {
+        if input.object() != expected.as_bytes() || input.length() > limit {
             return Err(denied.into());
         }
         object(dir, input, ObjectType::BLOB)
@@ -229,6 +238,13 @@ pub fn serve<W: Worker>(
                 let Some(input) = a.inputs.iter().find(|i| i.object() == c.artifact()) else {
                     break refuse("Input unavailable or changed");
                 };
+                match &memory {
+                    Err(why) => break refuse(why),
+                    Ok(Some(limit)) if input.length() > *limit => {
+                        break refuse("Artifact exceeds the memory limit. Check the assignment.");
+                    }
+                    _ => {}
+                }
                 let Ok(bytes) = object(dir, input, W::ARTIFACT) else {
                     break refuse("Input unavailable or changed");
                 };

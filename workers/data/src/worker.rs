@@ -12,6 +12,7 @@ type ReadInput<'a> = dyn Fn(&str, ObjectId) -> io::Result<Vec<u8>> + 'a;
 
 pub struct DataWorker {
     spec: Option<ManifestSpec>,
+    launcher_limit: usize,
     limit: usize,
     depth: usize,
 }
@@ -21,6 +22,7 @@ impl DataWorker {
     pub fn new(limit: usize, depth: usize) -> Self {
         Self {
             spec: None,
+            launcher_limit: limit,
             limit,
             depth,
         }
@@ -100,19 +102,24 @@ impl DataWorker {
             let result = scan(data.as_slice(), decoder, self.limit, |row| {
                 totals.record(row.disposition).map_err(|_| Error::Limit)?;
                 if let Row::Quarantined(reason) = row.disposition {
-                    // Bound the payload before cloning even if a small, invalid
-                    // order underreports the number of large split names.
-                    // The record encoder checks the full size including framing.
-                    for part in [
-                        source.revision.len(),
-                        source.split.len(),
-                        row.raw.len(),
-                        reason.len(),
-                    ] {
-                        remaining = remaining.checked_sub(part).ok_or(Error::Limit)?;
+                    // The slot contains the occurrence and fixed fields. Charge
+                    // owned payloads separately before copying any of them.
+                    for bytes in [source.split.len(), row.raw.len(), reason.len()] {
+                        remaining = remaining.checked_sub(bytes).ok_or(Error::Limit)?;
                     }
-                    quarantine.rows.try_reserve(1).map_err(|_| Error::Limit)?;
-                    quarantine.rows.push(QuarantineRow {
+                    let rows = &mut quarantine.rows;
+                    if rows.len() == rows.capacity() {
+                        let slots = remaining / size_of::<QuarantineRow>();
+                        let growth = rows.capacity().max(1).min(slots);
+                        if growth == 0 {
+                            return Err(Error::Limit);
+                        }
+                        let before = rows.capacity();
+                        rows.try_reserve_exact(growth).map_err(|_| Error::Limit)?;
+                        let reserved = (rows.capacity() - before) * size_of::<QuarantineRow>();
+                        remaining = remaining.checked_sub(reserved).ok_or(Error::Limit)?;
+                    }
+                    rows.push(QuarantineRow {
                         occurrence: Occurrence {
                             revision: source.revision,
                             split: source.split.clone(),
@@ -149,6 +156,8 @@ impl DataWorker {
                 .encode(self.limit, self.depth)
                 .map_err(|_| "Invalid validation report. Check counts and quota.")?,
         ));
+        // JOIN: mark the quarantine object restricted at supervisor staging.
+        // Only its object ID belongs in the manifest.
         if !quarantine.rows.is_empty() {
             answer.blobs.push((
                 QuarantineShard::NAME.into(),
@@ -177,6 +186,13 @@ fn numeric(layout: &NumericLayout) -> Result<NumericSchema<'_>, String> {
 
 impl Worker for DataWorker {
     const ARTIFACT: ObjectType = ObjectType::BLOB;
+    fn bind_memory(&mut self, assigned: Option<u64>) -> Result<Option<u64>, String> {
+        let bytes = assigned.ok_or("No memory limit. Supply the job memory allowance.")?;
+        self.limit = self
+            .launcher_limit
+            .min(usize::try_from(bytes).unwrap_or(usize::MAX));
+        Ok(Some(self.limit as u64))
+    }
     fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
         if self.spec.is_some() {
             return Err("AlreadyLoaded".into());

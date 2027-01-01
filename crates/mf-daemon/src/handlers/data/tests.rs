@@ -385,6 +385,45 @@ mod publication {
     }
 
     #[test]
+    fn candidate_requires_the_exact_report_object() {
+        use super::super::read_candidate;
+        let (spec, mut m) = example();
+        let report = evidence(&m);
+        m.validation.report[0] ^= 1;
+        let bytes = m.encode(4096, 32).unwrap();
+        assert_eq!(
+            read_candidate(&spec, &bytes, |_| Ok((3, report)), 4096, 32),
+            Err(PublicationError::Evidence)
+        );
+    }
+
+    #[test]
+    fn candidate_checks_eligibility_after_matching_evidence() {
+        use super::super::read_candidate;
+        let (spec, m) = example();
+        let bytes = m.encode(4096, 32).unwrap();
+        let read =
+            |eligible| read_candidate(&spec, &bytes, |_| Ok((eligible, evidence(&m))), 4096, 32);
+        assert_eq!(read(3), Ok(m.clone()));
+        for eligible in [0, 4] {
+            assert_eq!(read(eligible), Err(PublicationError::Eligibility));
+        }
+    }
+
+    #[test]
+    fn candidate_checks_approved_tolerance_after_matching_evidence() {
+        use super::super::read_candidate;
+        let (mut spec, mut m) = example();
+        spec.tolerance.denominator = 7;
+        m.validation.tolerance.denominator = 7;
+        let bytes = m.encode(4096, 32).unwrap();
+        assert_eq!(
+            read_candidate(&spec, &bytes, |_| Ok((3, evidence(&m))), 4096, 32),
+            Err(PublicationError::Tolerance)
+        );
+    }
+
+    #[test]
     fn validation_evidence_is_bound_to_the_same_schema_and_counts() {
         use super::super::read_candidate;
         let (spec, mut m) = example();
