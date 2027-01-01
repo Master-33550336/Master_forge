@@ -2712,3 +2712,72 @@ fn a_body_open_range_needs_a_real_port() {
     let ys = [array(&[Length(0)])];
     unbound(wrapper(&[], &ys, 1).bind_body(&[], &ys, &[], &two_names(), &body));
 }
+
+#[test]
+fn a_checked_call_keeps_one_producer_for_two_receiving_names() {
+    let scope = two_names();
+    let ys = [array(&[Length(0)]), array(&[Length(1)])];
+    let b = Boundary {
+        scope: scope.clone(),
+        yields: ys.to_vec(),
+        ..Default::default()
+    };
+    let mut inner = producing_signature();
+    inner.results.push(inner.results[0].clone());
+    let mut child = b.rows().unwrap();
+    child
+        .admit(&[], &ys, &[], &inner.bind(&[], &ys, &[], &scope).unwrap())
+        .unwrap();
+    let c = Control::Call
+        .check_row_with_sources(&[], &ys, &[&child], None, &scope)
+        .unwrap();
+    assert_eq!(
+        c.run_with_fresh(&[], &[(0, 1), (1, 2)]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+    assert_eq!(c.run_with_fresh(&[], &[(0, 2), (1, 2)]), Ok(()));
+    let mut body = b.rows().unwrap();
+    body.admit(&[], &ys, &[], &c).unwrap();
+    assert_eq!(
+        wrapper(&[], &ys, 2)
+            .bind_body(&[], &ys, &[], &scope, &body)
+            .unwrap_err()
+            .reason,
+        "multiple length sources"
+    );
+}
+
+#[test]
+fn body_open_ranges_can_read_the_first_bare_yield() {
+    let b = Boundary {
+        yields: vec![array(&[Length(1)]), array(&[Length(0)])],
+        scope: Scope {
+            lengths: vec![Declaration::Fresh(at_least_two(1)), Declaration::Open(None)],
+            constraints: vec![],
+        },
+        ..Default::default()
+    };
+    let mut rows = b.rows().unwrap();
+    let result = &b.yields[1..];
+    let c = producing_signature()
+        .bind(&[], result, &[], &b.scope)
+        .unwrap();
+    rows.admit(&[], result, &[], &c).unwrap();
+    let mut sig = wrapper(&[], &[array(&[Length(0)]), array(&[Length(1)])], 1);
+    sig.lengths.insert(
+        0,
+        vec![Source::Result {
+            port: 0,
+            path: vec![0],
+        }],
+    );
+    for n in [2, 1] {
+        let ys = [array(&[Literal(n)]), array(&[Length(0)])];
+        let bound = sig.bind_body(&[], &ys, &[], &two_names(), &rows);
+        if n == 1 {
+            assert_eq!(bound.unwrap_err().reason, "empty range");
+        } else {
+            assert_eq!(bound.unwrap().run_with_fresh(&[], &[(1, 2)]), Ok(()));
+        }
+    }
+}
