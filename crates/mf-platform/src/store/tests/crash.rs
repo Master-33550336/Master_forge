@@ -1208,14 +1208,14 @@ fn record_reserves_all_uploads_before_staging() {
     let a = candidate(0, None);
     let before = s.files.measure().unwrap();
     let limit = before + record_reservation(&s, &a);
-    s.db.execute("UPDATE domain SET quota_bytes=?", [limit - 1])
+    s.db.execute("UPDATE domain SET quota_bytes=?", [limit as i64 - 1])
         .unwrap();
     publication::reset_events();
     let err = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap_err();
     assert_eq!(err.code.get(), 6008);
     publication::assert_sync_count(Path::new("before stage"), 0);
     assert_unchanged(&mut s, Head::EMPTY, before);
-    s.db.execute("UPDATE domain SET quota_bytes=?", [limit])
+    s.db.execute("UPDATE domain SET quota_bytes=?", [limit as i64])
         .unwrap();
     publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
     assert!(s.files.measure().unwrap() <= limit);
@@ -1260,8 +1260,11 @@ fn record_occupied_bucket_at_rollback() {
     assert_eq!(entries.len(), 56);
     let before = s.files.measure().unwrap();
     let reservation = record_reservation(&s, &b);
-    s.db.execute("UPDATE domain SET quota_bytes=?", [before + reservation])
-        .unwrap();
+    s.db.execute(
+        "UPDATE domain SET quota_bytes=?",
+        [(before + reservation) as i64],
+    )
+    .unwrap();
 
     publication::reset_events();
     let err = publish_candidate(&mut s, head, 72, "other", &b).unwrap_err();
@@ -1299,6 +1302,33 @@ fn record_blank_license_does_not_stage() {
     publication::reset_events();
     let err = publish_candidate(&mut s, Head::EMPTY, 71, " ", &a).unwrap_err();
     assert_eq!(err.code.get(), 6027);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+}
+
+#[test]
+fn record_registered_identity_checked_before_staging() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    // A pin has already fixed the absence of a semantic root for this body.
+    let bytes = a.1.encode().unwrap();
+    let spec = ObjectSpec {
+        kind: ObjectType::MANIFEST,
+        length: Bytes::new(bytes.len() as u64),
+        expected: recorded_parent(&a.1),
+    };
+    s.files.reserve(spec, s.quota().unwrap()).unwrap();
+    let body = s
+        .files
+        .put_checked(spec, bytes.as_slice(), spec.length)
+        .unwrap();
+    let _pin = s.pin(body).unwrap();
+    let before = s.files.measure().unwrap();
+    publication::reset_events();
+    let err = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap_err();
+    assert_eq!(err.code.get(), 6025);
     publication::assert_sync_count(Path::new("before stage"), 0);
     assert_unchanged(&mut s, Head::EMPTY, before);
 }
