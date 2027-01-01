@@ -1,0 +1,140 @@
+use super::*;
+#[test]
+fn length_copy_is_not_an_independent_setting() {
+    let mut sig = empty();
+    sig.operands.push(operand(&[Dim::Length(0)]));
+    sig.lengths.push(vec![Source::Operand {
+        port: 0,
+        path: vec![0],
+    }]);
+    sig.settings.push(SettingType::Length(0));
+    let mut p = plan(&sig);
+    p.form = 1;
+    let axis = Expr::At(boxed(Expr::Shape(0)), n(0));
+    p.reduction = Some(choose(eq(Slot(0), axis), Int(1), Int(-1)));
+    assert_eq!(prove(&p), Ok(()));
+}
+#[test]
+fn optional_without_a_present_value_can_be_absent() {
+    let mut sig = empty();
+    sig.settings
+        .push(SettingType::Number(DType::U8, Some(256), None));
+    let mut p = plan(&sig);
+    p.optional.insert(0);
+    p.form = 1;
+    assert_eq!(prove(&p), Ok(()));
+}
+#[test]
+fn gives_an_input_shape_has_no_sign_pass() {
+    let mut sig = empty();
+    sig.operands.push(operand(&[Dim::Literal(3)]));
+    sig.results.push(ResultRule::One(port(&[Dim::Literal(3)])));
+    let mut p = plan(&sig);
+    p.instructions.push(Instruction::Gives(Expr::Shape(0)));
+    p.instructions.push(Instruction::Emit(vec![]));
+    // Case + two (port, dimension, factor) + gives + shape + result visit
+    // + list and axis comparisons + emit and invocation.
+    let mut meter = Meter { used: 0, cap: 14 };
+    assert!(tree(&mut meter, false, |r| r.rule(&p)).is_ok());
+    assert_eq!(meter.used, 14);
+}
+#[test]
+fn count_is_checked_before_expansion_caps() {
+    let range = || boxed(Expr::Range(n(256)));
+    let inner = Expr::Each(range(), boxed(Expr::Digit(n(1), n(0))));
+    let outer = Expr::Each(range(), boxed(inner));
+    let e = Expr::Count(boxed(outer));
+    assert_eq!(table::arity(&e, &[]), Ok(256));
+}
+#[test]
+fn large_power_is_closed_at_step_five() {
+    let e = Expr::Power(n(1), n(i64::MAX));
+    assert_eq!(table::arity(&e, &[]), Ok(1));
+}
+#[test]
+fn identical_open_counts() {
+    let x = choose(Expr::Less(boxed(Slot(0)), n(1)), Int(2), Int(1));
+    let e = choose(eq(x.clone(), x), Int(1), Int(2));
+    let values = [Some(Setting::Length(Dim::Length(0)))];
+    assert_eq!(table::arity(&e, &values), Ok(1));
+}
+#[test]
+fn replay_reports_the_failing_operation() {
+    use claims::field_changed as change;
+    use claims::registration::{exchange_for, refusal};
+    let base = meaning("core.tensor/reshape@1").unwrap().bytes();
+    let t = arg(field(base, 6), 0);
+    let bad = registry::test_expression("mod(int(7),int(0))");
+    let first = boundary::sum(0, &[&bad]);
+    let mut inst = vec![first.as_slice()];
+    inst.extend(items(field(t, 1)));
+    let m = change(base, 6, &boundary::sum(3, &[&change(t, 1, &tuple(&inst))]));
+    let (bytes, _) = exchange_for(&m, false, false);
+    let (e, _) = refusal(&m, false, false);
+    assert_eq!(e.name, "RuleDivisorInvalid");
+    let pos = bytes
+        .windows(bad.len())
+        .position(|b| b == bad.as_slice())
+        .unwrap();
+    assert_eq!(e.offset, pos);
+}
+#[test]
+fn optional_absence_across_exchange() {
+    use boundary::{sum, unit};
+    use claims::{
+        field_changed as change,
+        registration::{changed_builtin, refusal},
+    };
+    let m = changed_builtin();
+    let number = sum(0, &[&unit(11), &sum(1, &[&256i64.to_le_bytes()]), &unit(0)]);
+    let sig = change(field(&m, 4), 3, &tuple(&[&number]));
+    let m = change(&change(&m, 4, &sig), 5, &tuple(&[&unit(2)]));
+    let e = refusal(&m, false, false).0;
+    assert_eq!((e.name, e.reason), ("Unsupported", "operation"));
+}
+#[test]
+fn length_copy_across_exchange() {
+    use boundary::{sum, unit};
+    use claims::{
+        field_changed as change,
+        registration::{refusal, view},
+    };
+    let m = view(2, 1);
+    let z = 0u64.to_le_bytes();
+    let sig = field(&m, 4);
+    let old = arg(field(field(sig, 1), 0), 0);
+    let axis = tuple(&[&sum(0, &[&z]), &unit(1)]);
+    let input = change(old, 0, &sum(0, &[arg(field(old, 0), 0), &tuple(&[&axis])]));
+    let source = sum(0, &[&z, &tuple(&[&z])]);
+    let sig = change(sig, 1, &tuple(&[&sum(0, &[&input])]));
+    let sig = change(&sig, 3, &tuple(&[&sum(3, &[&z])]));
+    let sig = change(&sig, 4, &tuple(&[&tuple(&[&source])]));
+    let m = change(&m, 4, &sig);
+    let m = change(&m, 6, &unit(1));
+    let expr =
+        registry::test_expression("choose(equal(setting(0),at(shape(0),int(0))),int(1),int(-1))");
+    let m = change(&m, 10, &sum(1, &[&expr]));
+    let e = refusal(&m, false, false).0;
+    assert_eq!((e.name, e.reason), ("Unsupported", "operation"));
+}
+#[test]
+fn unreadable_required_float_still_needs_one_value() {
+    use boundary::{sum, unit};
+    use claims::{
+        field_changed as change,
+        registration::{changed_builtin, refusal},
+    };
+    let m = changed_builtin();
+    let number = sum(
+        0,
+        &[
+            &unit(1),
+            &sum(1, &[&2i64.to_le_bytes()]),
+            &sum(1, &[&1i64.to_le_bytes()]),
+        ],
+    );
+    let sig = change(field(&m, 4), 3, &tuple(&[&number]));
+    let m = change(&change(&m, 4, &sig), 5, &tuple(&[&unit(0)]));
+    let e = refusal(&m, false, false).0;
+    assert_eq!((e.name, e.reason), ("EmptyRuleDomain", "no assignment"));
+}

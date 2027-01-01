@@ -839,3 +839,4 @@ fn depth_and_event_boundaries_are_inclusive() {
 }
 
 pub(super) mod vectors;
+mod regressions;
