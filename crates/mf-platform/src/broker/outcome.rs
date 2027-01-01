@@ -153,11 +153,17 @@ pub enum Route {
 }
 
 const FULL: &str = "CatalogFull";
-const ERRORS: [(Error, &str); 4] = [
+const ERRORS: [(Error, &str); 10] = [
     (Error::NotFound, "NotFound"),
     (Error::Conflict, "Conflict"),
     (Error::Unavailable, "Unavailable"),
     (Error::RecoveryOnly, "RecoveryOnly"),
+    (Error::UnknownViewport, "UnknownViewport"),
+    (Error::PageTooSmall, "PageTooSmall"),
+    (Error::MissingProject, "MissingProject"),
+    (Error::InvalidLicense, "InvalidLicense"),
+    (Error::Unstaged, "Unstaged"),
+    (Error::ProjectMismatch, "ProjectMismatch"),
 ];
 impl Error {
     fn name(self) -> &'static str {
@@ -283,6 +289,27 @@ impl Outcome for bool {
         }
     }
 }
+impl Outcome for [u8; 68] {
+    const OPERATIONS: &'static [(&'static str, Route)] = &[("commit intent", Route::Update)];
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend(self)
+    }
+    fn read(input: &mut &[u8]) -> Option<Self> {
+        take(input)
+    }
+}
+impl Outcome for String {
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        out.extend(self.as_bytes());
+    }
+    fn read(input: &mut &[u8]) -> Option<Self> {
+        let n = usize::try_from(u64::read(input)?).ok()?;
+        let (bytes, rest) = input.split_at_checked(n)?;
+        *input = rest;
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+}
 impl Outcome for [u8; 32] {
     fn write(&self, out: &mut Vec<u8>) {
         out.extend(self);
@@ -366,6 +393,13 @@ macro_rules! fields {
     )*};
 }
 fields! {
+    ReceiptLookup { receipt } "receipt of" Access;
+    StagedIntent { object, revision_type, license_id } "stage intent" Update;
+    ViewCursor {project,incarnation,after_seq};
+    PageRequest {cursor,viewport,page,max_items,max_bytes};
+    BoundedPage {request,objects,watermark,next};
+    Resync {snapshot,resume};
+    EventRow {seq,origin,origin_seq,kind,payload};
     Cell { generation, object } "cell" Access;
     Listing { generation, entries } "list" Access;
     Disclosed { object, length } "read" Access, "cache" Access, "segment" Segment;
