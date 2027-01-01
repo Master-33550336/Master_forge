@@ -325,13 +325,26 @@ impl Files {
     // Another program can still fill the disk. The write then fails as before.
     // The catalog is shared by all domains, so its rows count for none of them.
     pub(super) fn reserve(&mut self, spec: ObjectSpec, quota: u64) -> Result<()> {
+        self.reserve_uploads(std::iter::once(spec), quota).map(drop)
+    }
+
+    /// Reserve the entire batch under the writer lock. Keep the folder
+    /// allowance for every name: a directory split may survive deletion.
+    /// Return the absolute ceiling for the per-upload peak checks.
+    pub(super) fn reserve_uploads(
+        &mut self,
+        mut specs: impl Iterator<Item = ObjectSpec>,
+        quota: u64,
+    ) -> Result<u64> {
         let unit = mf_os::storage_unit(&self.incoming).map_err(io_error)?;
-        let growth = unit
-            .checked_mul(4)
-            .zip(spec.length.get().checked_next_multiple_of(unit))
-            .and_then(|(folders, bytes)| folders.checked_add(bytes))
-            .unwrap_or(u64::MAX);
-        self.room(growth, quota).map(drop)
+        let growth = specs
+            .try_fold(0u64, |sum, spec| {
+                let bytes = spec.length.get().checked_next_multiple_of(unit)?;
+                sum.checked_add(bytes)?.checked_add(unit.checked_mul(4)?)
+            })
+            .ok_or_else(full)?;
+        let used = self.room(growth, quota)?;
+        Ok(used + growth)
     }
 
     /// Check that this growth fits the quota and the volume, and give the use

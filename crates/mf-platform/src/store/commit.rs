@@ -141,12 +141,7 @@ pub(super) fn register(
     air: Option<AirIdentity>,
 ) -> Result<BackingId> {
     let spec = object.spec;
-    let length = i64::try_from(spec.length.get()).map_err(|_| {
-        error(
-            26,
-            "Object too large for this catalog. Use a smaller object.",
-        )
-    })?;
+    let length = catalog_length(spec)?;
     let domain = object.domain.raw() as i64;
     write(
         db,
@@ -165,6 +160,20 @@ pub(super) fn register(
             air.map(|a| *a.ordered_root.as_bytes())
         ],
     )?;
+    backing(db, domain, spec)
+}
+
+fn catalog_length(spec: ObjectSpec) -> Result<i64> {
+    i64::try_from(spec.length.get()).map_err(|_| {
+        error(
+            26,
+            "Object too large for this catalog. Use a smaller object.",
+        )
+    })
+}
+
+pub(super) fn backing(db: &Connection, domain: i64, spec: ObjectSpec) -> Result<BackingId> {
+    let length = catalog_length(spec)?;
     db.query_row(
         "SELECT backing FROM object WHERE domain=? AND digest=? AND kind=? AND bytes=?",
         params![domain, spec.expected.as_bytes(), spec.kind.name(), length],
@@ -247,14 +256,78 @@ pub(super) fn replay(
     Ok(None)
 }
 
-pub(super) fn check_head(db: &Connection, key: i64, prior: Head) -> Result<()> {
+fn check_license(license: &str) -> Result<()> {
+    if license.trim().is_empty() {
+        return Err(error(27, "Artifact license missing. Supply a license ID."));
+    }
+    Ok(())
+}
+
+fn license_conflict() -> Diagnostic {
+    error(
+        28,
+        "Artifact license differs. Check the original license ID.",
+    )
+}
+
+pub(super) fn check_artifacts(
+    db: &Connection,
+    key: i64,
+    ids: impl Iterator<Item = ObjectId>,
+    license: &str,
+) -> Result<()> {
+    check_license(license)?;
+    let mut query = db
+        .prepare("SELECT license_id FROM artifact WHERE project=? AND id=?")
+        .map_err(sql)?;
+    for id in ids {
+        let mut rows = query.query(params![key, id.as_bytes()]).map_err(sql)?;
+        if let Some(row) = rows.next().map_err(sql)?
+            && row.get_ref(0).map_err(sql)? != rusqlite::types::ValueRef::Text(license.as_bytes())
+        {
+            return Err(license_conflict());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_identity(
+    db: &Connection,
+    domain: i64,
+    body: ObjectId,
+    air: Option<AirIdentity>,
+) -> Result<bool> {
+    // The first registration fixes both presence and value, including
+    // registrations made by pins and dependencies in other projects.
+    let registered = db
+        .query_row(
+            "SELECT semantic_root FROM identity_decision WHERE domain=? AND digest=?",
+            params![domain, body.as_bytes()],
+            |r| r.get::<_, Option<[u8; 32]>>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if registered.is_some_and(|root| root != air.map(|air| *air.ordered_root.as_bytes())) {
+        return Err(error(
+            25,
+            "The AIR identity differs from the registered body. Check the original identity.",
+        ));
+    }
+    Ok(registered.is_some())
+}
+
+pub(super) fn check_head(db: &Connection, key: i64, prior: Head) -> Result<i64> {
     if head(db, key)? != prior {
         return Err(error(
             23,
             "The project head changed. Read a new snapshot before committing.",
         ));
     }
-    Ok(())
+    prior
+        .generation
+        .checked_add(1)
+        .and_then(|n| i64::try_from(n).ok())
+        .ok_or_else(|| error(24, "No generation remains. Keep the prior revision."))
 }
 
 impl Store {
@@ -294,9 +367,7 @@ impl Store {
                 "Expected head missing. Supply the observed head or an explicit empty head.",
             )
         })?;
-        if change.license_id.trim().is_empty() {
-            return Err(error(27, "Artifact license missing. Supply a license ID."));
-        }
+        check_license(change.license_id)?;
         if (change.revision_type == RevisionType::Architecture) != change.air.is_some() {
             return Err(error(
                 25,
@@ -327,23 +398,7 @@ impl Store {
         let tx = self.db.transaction().map_err(sql)?;
         cut("after begin");
         let key = project(&tx, domain, id)?;
-        // The first registration fixes both presence and value, including
-        // registrations made by pins and dependencies in other projects.
-        let registered = tx
-            .query_row(
-                "SELECT semantic_root FROM identity_decision WHERE domain=? AND digest=?",
-                params![domain, body.as_bytes()],
-                |r| r.get::<_, Option<[u8; 32]>>(0),
-            )
-            .optional()
-            .map_err(sql)?;
-        if registered.is_some_and(|root| root != change.air.map(|air| *air.ordered_root.as_bytes()))
-        {
-            return Err(error(
-                25,
-                "The AIR identity differs from the registered body. Check the original identity.",
-            ));
-        }
+        let registered = check_identity(&tx, domain, body, change.air)?;
         if let Some(result) = replay(
             &tx,
             key,
@@ -354,14 +409,9 @@ impl Store {
         )? {
             return Ok(result);
         }
-        check_head(&tx, key, prior)?;
+        let next = check_head(&tx, key, prior)?;
         cut("after guard");
         let before = self.config.room.begin(&tx)?;
-        let next = prior
-            .generation
-            .checked_add(1)
-            .and_then(|n| i64::try_from(n).ok())
-            .ok_or_else(|| error(24, "No generation remains. Keep the prior revision."))?;
         for o in objects() {
             register(&tx, o, if o == change.body { change.air } else { None })?;
             let written = write(
@@ -373,13 +423,10 @@ impl Store {
                 params![key, domain, o.id().as_bytes(), o.spec.kind.name(),change.license_id],
             )?;
             if written != 1 {
-                return Err(error(
-                    28,
-                    "Artifact license differs. Check the original license ID.",
-                ));
+                return Err(license_conflict());
             }
         }
-        if let (None, Some(air)) = (registered, change.air) {
+        if let (false, Some(air)) = (registered, change.air) {
             write(
                 &tx,
                 "air_identity",

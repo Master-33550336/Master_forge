@@ -65,18 +65,12 @@ impl Store {
         &mut self,
         spec: ObjectSpec,
         bytes: &[u8],
+        ceiling: u64,
         new: &mut Vec<ObjectId>,
         buckets: &mut BTreeSet<std::path::PathBuf>,
     ) -> store::Result<VerifiedObject> {
         let path = self.files.path(spec.expected);
-        if path.try_exists().map_err(io_error)? {
-            // Checked before admission under the store's writer lock.
-            return Ok(VerifiedObject {
-                domain: self.files.domain,
-                spec,
-            });
-        }
-        self.files.reserve(spec, self.quota()?)?;
+        self.files.reserve(spec, ceiling)?;
         let bucket = path.parent().unwrap();
         if !bucket.try_exists().map_err(io_error)? {
             buckets.insert(bucket.to_owned());
@@ -225,22 +219,34 @@ impl Store {
             }
             return Ok(head);
         }
+        commit::check_identity(&self.db, self.domain(), body_id, air)?;
+        commit::check_artifacts(
+            &self.db,
+            key,
+            closure.iter().copied().chain([body_id]),
+            p.license,
+        )?;
         let mut parts = Vec::with_capacity(closure.len() + 1);
-        for id in closure {
+        let dependencies = closure.into_iter().map(|id| {
             let (kind, b) = &a.objects[&id];
-            parts.push((*kind, id, b.as_slice()));
-        }
-        parts.push((ObjectType::MANIFEST, body_id, bytes.as_slice()));
-        for &(kind, id, b) in &parts {
-            if (self.registered(id)? || self.files.path(id).try_exists().map_err(io_error)?)
-                && self.record_bytes(ObjectSpec {
-                    kind,
-                    expected: id,
-                    length: Bytes::new(b.len() as u64),
-                })? != b
-            {
+            (*kind, id, b.as_slice())
+        });
+        for (kind, id, b) in dependencies.chain([(ObjectType::MANIFEST, body_id, bytes.as_slice())])
+        {
+            let spec = ObjectSpec {
+                kind,
+                expected: id,
+                length: Bytes::new(b.len() as u64),
+            };
+            let registered = self.registered(id)?;
+            if registered {
+                commit::backing(&self.db, self.domain(), spec)?;
+            }
+            let present = registered || self.files.path(id).try_exists().map_err(io_error)?;
+            if present && self.record_bytes(spec)? != b {
                 return Err(invalid(Error::Object));
             }
+            parts.push((spec, b, present));
         }
         commit::check_head(&self.db, key, p.expected)?;
         let count = parts.len() as u64;
@@ -251,7 +257,7 @@ impl Store {
             let header = 10 * 9;
             let media = parts
                 .iter()
-                .map(|(kind, _, _)| kind.name().len())
+                .map(|(spec, _, _)| spec.kind.name().len())
                 .max()
                 .unwrap() as u64;
             let artifact = header + 2 * 8 + 2 * 32 + media + 5 + p.license.len() as u64;
@@ -267,17 +273,25 @@ impl Store {
         })? {
             return Err(catalog_full(full));
         }
+        let uploads = parts
+            .iter()
+            .filter_map(|&(spec, _, present)| (!present).then_some(spec));
+        let ceiling = self.files.reserve_uploads(uploads, self.quota()?)?;
         let mut new = Vec::new();
         let mut buckets = BTreeSet::new();
         let result = (|| {
             let mut objects = Vec::with_capacity(parts.len());
-            for (kind, id, b) in parts {
-                let spec = ObjectSpec {
-                    kind,
-                    expected: id,
-                    length: Bytes::new(b.len() as u64),
+            for (spec, b, present) in parts {
+                // The writer lock spans preflight, staging and publication.
+                let object = if present {
+                    VerifiedObject {
+                        domain: self.files.domain,
+                        spec,
+                    }
+                } else {
+                    self.stage_record(spec, b, ceiling, &mut new, &mut buckets)?
                 };
-                objects.push(self.stage_record(spec, b, &mut new, &mut buckets)?);
+                objects.push(object);
             }
             let body = objects.pop().unwrap();
             self.commit_validated(
