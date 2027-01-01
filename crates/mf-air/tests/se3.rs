@@ -2020,3 +2020,58 @@ fn region_reader_stops_before_the_program_check() {
         }
     );
 }
+
+#[test]
+fn state_read_compares_each_result_with_its_part_in_order() {
+    let precision = t(&[&s(0, &[&e(1)]), &s(1, &[&e(1)]), &e(0)]);
+    let tensor = |role| s(0, &[&precision, &t(&[&t(&[&s(1, &[&n(1)]), &e(role)])])]);
+    let (time, batch, plain) = (tensor(2), tensor(3), tensor(1));
+    let pair = s(4, &[&t(&[&time, &plain])]);
+    let state = t(&[&s(3, &[&pair]), &s(5, &[&e(0), &n(1)]), &e(0)]);
+    let p = Record::encode(Tag::Parameter, &[&n(0), &state]).unwrap();
+    let input = t(&[&e(1), p.digest(), &n(0)]);
+    let m = se3::meaning("core.ctrl/state_read@1").unwrap();
+    let read = |first: &[u8], second: &[u8]| {
+        let value = |ty: &[u8]| t(&[ty, &e(0), &e(0)]);
+        let row = Record::encode(
+            Tag::Node,
+            &[
+                m.digest(),
+                &t(&[&value(first), &value(second)]),
+                &t(&[&n(0), &e(0)]),
+                &n(0),
+                &t(&[&input]),
+            ],
+        )
+        .unwrap();
+        let exit = t(&[&value(first), &t(&[&e(2), row.digest(), &n(0)])]);
+        let root = Record::encode(
+            Tag::Region,
+            &[
+                &t(&[&state]),
+                &t(&[&n(0), &n(0)]),
+                &t(&[&t(&[&n(0), &n(1)])]),
+                &t(&[&e(0)]),
+                &t(&[&e(3)]),
+                &t(&[&t(&[&e(0), &e(0)]), &n(0)]),
+                &t(&[&exit, &t(&[&state, &input])]),
+            ],
+        )
+        .unwrap();
+        let bytes = se3::assemble(*root.digest(), &[m.clone(), p.clone(), row, root])
+            .unwrap()
+            .encode();
+        let result = se3::read_program(&bytes, &[pin()]).map(|_| ());
+        assert_eq!(
+            se3::read_regions(&bytes, &[pin()], &Default::default()).map(|_| ()),
+            result
+        );
+        result.map_err(|e| (e.name, e.reason))
+    };
+    let wrapped = s(3, &[&plain]);
+    let mismatch = Err(("ShapeMismatch", "shape"));
+    read(&time, &plain).unwrap();
+    assert_eq!(read(&batch, &plain), mismatch);
+    assert_eq!(read(&batch, &wrapped), mismatch);
+    assert_eq!(read(&time, &wrapped), Err(("StateMisused", "state")));
+}

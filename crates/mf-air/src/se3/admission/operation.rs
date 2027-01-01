@@ -91,8 +91,13 @@ pub(super) fn special(
                 if inputs.len() != 1 || outputs.len() != parts.len() {
                     return Err(count());
                 }
-                if !outputs.iter().eq(parts) {
-                    return Err(shape());
+                for (result, part) in outputs.iter().zip(parts) {
+                    if matches!(result, Type::State(_)) {
+                        return Err(state());
+                    }
+                    if result != part {
+                        return Err(shape());
+                    }
                 }
             } else {
                 if inputs.len() != parts.len() + 1 || outputs.len() != 1 {
