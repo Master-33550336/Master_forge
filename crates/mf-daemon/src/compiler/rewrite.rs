@@ -78,7 +78,7 @@ impl std::error::Error for RuleError {}
 
 /// Propose x + (+0) or x * 1 → x. Match ordered, equally typed, fixed
 /// binary16 operands. A proposal neither moves a revision nor changes a plan.
-/// JOIN: opening CompileRequest and the handler attach the required obligations.
+/// The request handler attaches the separately resolved obligations.
 pub fn apply(
     design: &Program,
     rule: IdentityRule,

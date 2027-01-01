@@ -40,6 +40,9 @@ pub struct ScanPlan<'a> {
 }
 
 impl ScanPlan<'_> {
+    pub fn root(&self) -> se3::Digest {
+        self.root
+    }
     pub fn rounds(&self) -> usize {
         self.rounds
     }

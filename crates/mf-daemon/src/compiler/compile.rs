@@ -255,7 +255,8 @@ pub fn compile(
     });
     let mut failures = Vec::new();
     for refusal in report.refused {
-        let why = match refusal.cause {
+        let why = match &refusal.cause {
+            Block::Unsupported(name) => name.as_str(),
             Block::Budget => "Budget exhausted.",
             Block::Excluded(s) => s,
         };

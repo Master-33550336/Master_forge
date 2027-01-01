@@ -62,8 +62,9 @@ pub enum Gate {
     Fallbacks,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
+    Unsupported(String),
     Excluded(&'static str),
     Budget,
 }

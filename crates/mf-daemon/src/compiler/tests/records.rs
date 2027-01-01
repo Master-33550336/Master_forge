@@ -180,7 +180,7 @@ impl CompileChecks for Trial {
         p: &r::CompilePlan,
         _: &r::Program,
     ) -> Result<r::CompiledArtifact, Block> {
-        self.check?;
+        self.check.clone()?;
         Ok(r::CompiledArtifact {
             pathway: "cpu".into(),
             backend: "native".into(),
