@@ -62,6 +62,12 @@ pub struct ClientHello {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterRecord([u8; 68]);
 impl WriterRecord {
+    /// Check the layout and version. Only the broker can confirm the commit.
+    pub fn checked(raw: [u8; 68]) -> Result<Self, Reason> {
+        Receipt::read(&raw)?;
+        Ok(Self(raw))
+    }
+
     pub fn read(&self) -> Receipt<'_> {
         Receipt::read(&self.0).expect("validated on receipt")
     }
@@ -273,6 +279,27 @@ impl Codec {
     }
 }
 
+fn amount_parts(amount: Amount) -> (pb::Unit, i128, i32) {
+    let unit = match amount {
+        Amount::Bytes(_) => pb::Unit::Bytes,
+        Amount::Tokens(_) => pb::Unit::Tokens,
+        Amount::Joules(_) => pb::Unit::Joules,
+        Amount::Seconds(_) => pb::Unit::Seconds,
+    };
+    let (m, e) = amount.parts();
+    (unit, m, e)
+}
+
+/// Fixed-width submission fields for the writer's replay check.
+pub fn amount_bytes(amount: Amount) -> [u8; 24] {
+    let (unit, m, e) = amount_parts(amount);
+    let mut out = [0; 24];
+    out[..4].copy_from_slice(&(unit as u32).to_le_bytes());
+    out[4..20].copy_from_slice(&m.to_le_bytes());
+    out[20..].copy_from_slice(&e.to_le_bytes());
+    out
+}
+
 impl From<Message> for Body {
     fn from(msg: Message) -> Self {
         use Message::*;
@@ -282,13 +309,7 @@ impl From<Message> for Body {
             }
             Features(agreed) => Self::Features(pb::Features { agreed }),
             Submit(intent) => {
-                let unit = match intent.amount {
-                    Amount::Bytes(_) => pb::Unit::Bytes,
-                    Amount::Tokens(_) => pb::Unit::Tokens,
-                    Amount::Joules(_) => pb::Unit::Joules,
-                    Amount::Seconds(_) => pb::Unit::Seconds,
-                };
-                let (m, e) = intent.amount.parts();
+                let (unit, m, e) = amount_parts(intent.amount);
                 let amount = pb::Amount {
                     unit: Some(unit as i32),
                     mantissa: Some(m.to_le_bytes().to_vec()),

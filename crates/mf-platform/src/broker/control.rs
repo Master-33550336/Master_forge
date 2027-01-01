@@ -767,3 +767,62 @@ fn a_reservation_precedes_every_effect() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Find the original verified stage across callers and grant renewals.
+pub(super) fn staged(db: &Connection, id: ObjectId) -> Result<Option<StagedIntent>> {
+    let mut query = db.prepare(
+        "SELECT request,outcome,result FROM chain
+        WHERE outcome='Done' AND substr(result,1,32)=? ORDER BY seq",
+    )?;
+    let mut rows = query.query([id.as_bytes()])?;
+    while let Some(row) = rows.next()? {
+        let name = Operation::StageIntent.name();
+        if operation(&row.get::<_, Vec<u8>>(0)?) == Some(name) {
+            return answered(row, 1)?
+                .recover(name)
+                .and_then(|r| r.ok())
+                .map(Some)
+                .ok_or(Error::RecoveryOnly);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+impl Broker {
+    /// Start the kill harness at an authenticated legacy tip with no project.
+    pub(crate) fn legacy_fixture(&self) {
+        let ctl = self.control().unwrap();
+        let db = &self.store.db;
+        db.execute_batch("DELETE FROM project; DELETE FROM chain")
+            .unwrap();
+        let state = snapshot(db).unwrap();
+        let digest = first_link(ctl.identity, 0, b"create", state);
+        db.execute(
+            "INSERT INTO prefix VALUES(0,?,?,?)",
+            params![b"create", state, digest],
+        )
+        .unwrap();
+        ctl.save(
+            Position {
+                sequence: 0,
+                digest,
+            },
+            &[],
+            false,
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn retained_fixture(&self) {
+        let entry = Entry::new(Operation::Effect, None, b"retained");
+        self.control().unwrap().update(&self.store.db, &entry, |db| {
+            let project = self.write_project(db)?;
+            db.execute(
+                "INSERT INTO event VALUES(?,9,'peer',1,x'01','actor','revision',x'01',zeroblob(32))",
+                [project],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+}
