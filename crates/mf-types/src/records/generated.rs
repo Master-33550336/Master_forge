@@ -391,8 +391,9 @@ structure!(CutManifest, Some(CutManifest::NAME), 6,
     ranges: Vec<RowRange>,
 );
 
-structure!(DataSource, None, 5,
+structure!(DataSource, None, 6,
     revision: [u8; 32],
+    split: String,
     content: [u8; 32],
     licence: Option<[u8; 32]>,
     purposes: Set<String>,
