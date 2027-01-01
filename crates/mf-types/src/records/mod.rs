@@ -1,6 +1,10 @@
 //! Typed contract data. Encoding checks local structure only. Resolve references,
 //! check authority and re-evaluate policy separately before use.
 //! Regenerate declarations with `python3 crates/mf-types/generate_records.py --write`.
+mod adoption;
+pub use adoption::{AdoptionError, DirectoryObservation};
+#[cfg(test)]
+mod adoption_vectors;
 mod codec;
 use crate::Reason;
 use codec::{Fields, Value, Writer, descend, encode, tag};
@@ -102,6 +106,19 @@ macro_rules! alternatives {
     (@payload $w:ident,$d:ident) => { $w.count(0) };
 }
 
+// Standalone versioned records share names with existing nested tuples.
+macro_rules! wire_name {
+    (PreviewRecord) => {
+        "Preview@1"
+    };
+    (ConsentRecord) => {
+        "Consent@1"
+    };
+    ($name:ident) => {
+        concat!(stringify!($name), "@1")
+    };
+}
+
 macro_rules! messages {
     ($($name:ident => $schema:ident),+ $(,)?)=>{
         /// The closed set of message types for the canonical frame.
@@ -130,7 +147,7 @@ macro_rules! messages {
             fn from(v:$name)->Self{Self::$name(Box::new(v))}
         }
         impl $name {
-            pub const NAME:&'static str=concat!(stringify!($name),"@1");
+            pub const NAME:&'static str=wire_name!($name);
             pub const SCHEMA:[u8;32]=$schema;
             pub fn decode(bytes:&[u8],limit:usize,depth:usize)->Result<Self,Reason>{
                 if bytes.len()>limit {return Err(Reason::Size);}
@@ -229,3 +246,6 @@ impl Program {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod adoption_tests;

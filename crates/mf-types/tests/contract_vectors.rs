@@ -31,7 +31,12 @@ fn every_record_round_trips_with_independent_identities() {
         let expected = named::record(name, row.get("value").unwrap());
         let n = bytes.len();
         let record = Record::decode(&bytes, n, DEPTH).unwrap_or_else(|e| panic!("{id}: {e}"));
-        assert_eq!(record.name(), format!("{name}@1"), "{id}");
+        let wire = match name {
+            "PreviewRecord" => "Preview",
+            "ConsentRecord" => "Consent",
+            _ => name,
+        };
+        assert_eq!(record.name(), format!("{wire}@1"), "{id}");
         assert_eq!(record, expected, "{id}");
         assert_eq!(expected.encode(n, DEPTH).unwrap(), bytes, "{id}");
         assert_eq!(record.encode(n, DEPTH).unwrap(), bytes, "{id}");
@@ -57,7 +62,7 @@ fn every_record_round_trips_with_independent_identities() {
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (59, 267, 25, 27)
+        (62, 273, 25, 27)
     );
 }
 
@@ -98,7 +103,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1206);
+    assert_eq!(ids.len(), 1261);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

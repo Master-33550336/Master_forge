@@ -5,6 +5,11 @@ pub(super) const POLICY_SCHEMA: [u8; 32] = [
     21, 210, 16, 74, 21, 122, 253, 192, 131, 182, 233,
 ];
 
+const ADOPTION_SCHEMA: [u8; 32] = [
+    140, 185, 16, 121, 121, 3, 105, 207, 182, 117, 13, 49, 118, 100, 97, 142, 199, 245, 116, 122,
+    5, 132, 125, 142, 255, 138, 238, 254, 51, 186, 199, 203,
+];
+
 const ARITHMETIC_SCHEMA: [u8; 32] = [
     100, 156, 22, 81, 86, 58, 85, 253, 14, 225, 87, 48, 221, 15, 51, 116, 32, 69, 96, 184, 70, 94,
     198, 49, 115, 198, 26, 213, 134, 195, 246, 122,
@@ -93,6 +98,15 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/policy/definition.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        ADOPTION_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/adoption.toml"),
+            include_bytes!("../../../../schemas/contracts/project.toml"),
         ],
     );
 
