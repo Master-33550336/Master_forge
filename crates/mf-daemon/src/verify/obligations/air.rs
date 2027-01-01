@@ -1,6 +1,61 @@
 use super::*;
 use mf_air::{AirBuilder, Control, Dim, InfoFlow, Kind as AirKind, Reader, Row, Type, inspection};
 
+/// Source of the ordered use walk. Keep the stored graph intact so that
+/// sharing, repeated uses and the lexical boundaries survive projection.
+pub struct RetainedSites {
+    reader: Reader,
+    digest: SemDigest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkPosition {
+    Child(usize),
+    Operand(usize),
+    Exit(usize),
+}
+
+/// Reopen a segment under its producing lock, before pruning or lowering.
+/// JOIN: materialize ordered obligations with the pinned profile and declarations.
+pub fn retained_sites(
+    bytes: &[u8],
+    id: ObjectId,
+    lock: &[inspection::Entry],
+    limits: inspection::Limits,
+) -> Result<RetainedSites, mf_air::Error> {
+    let reader = inspection::decode(bytes, id, lock, limits)?;
+    let digest = inspection::digest(&reader)?;
+    Ok(RetainedSites { reader, digest })
+}
+
+impl RetainedSites {
+    pub fn digest(&self) -> SemDigest {
+        self.digest
+    }
+    pub fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// (consumer row, use position, producer row) in stored order.
+    pub fn uses(&self) -> impl Iterator<Item = (usize, LinkPosition, usize)> + '_ {
+        self.reader.views().enumerate().flat_map(|(row, view)| {
+            let exit = matches!(view.kind, AirKind::Region(_));
+            view.children
+                .iter()
+                .enumerate()
+                .map(move |(i, &source)| (row, LinkPosition::Child(i), source))
+                .chain(view.operands.iter().enumerate().map(move |(i, &source)| {
+                    let position = if exit {
+                        LinkPosition::Exit(i)
+                    } else {
+                        LinkPosition::Operand(i)
+                    };
+                    (row, position, source)
+                }))
+        })
+    }
+}
+
 fn width(t: &Type) -> Option<u32> {
     match t {
         Type::Tensor(_, dims) => match dims.as_slice() {
