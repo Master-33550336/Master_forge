@@ -5592,6 +5592,144 @@ mod intents {
         }
     }
     #[test]
+    fn legacy_stage_advances_the_cursor_once() {
+        let d = first_version();
+        let mut b = d.open();
+        let c = call();
+        let View::Page(before) = b.view(c, query(0)).unwrap() else {
+            panic!()
+        };
+        assert!(before.objects.is_empty());
+        stage(&mut b, b"new");
+        drop(b);
+        let mut b = d.open();
+        let View::Resync(r) = b.view(c, query(0)).unwrap() else {
+            panic!("first staging exposed an old cell without moving the cursor")
+        };
+        assert_eq!(r.resume, query(1).cursor);
+        assert_eq!(
+            r.snapshot.objects,
+            [*ObjectType::BLOB.id_of(&[42]).as_bytes()]
+        );
+        stage(&mut b, b"new");
+        stage(&mut b, b"other");
+        assert_eq!(b.view(c, query(1)), Ok(View::Page(r.snapshot)));
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        let binding = db
+            .query_row("SELECT binding FROM decision WHERE seq=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            b.events(c, d.scope().project, 3, 0, 10),
+            Ok(Events::Page {
+                watermark: 1,
+                items: vec![EventRow {
+                    seq: 1,
+                    origin: "local".into(),
+                    origin_seq: 1,
+                    kind: "decision".into(),
+                    payload: binding,
+                }],
+            })
+        );
+    }
+
+    const ACTIONS: [Action; 4] = [
+        Action::Reject,
+        Action::Modify,
+        Action::Cancel,
+        Action::Accept,
+    ];
+
+    #[test]
+    fn legacy_request_stays_taken_even_without_an_event() {
+        for accept_first in [false, true] {
+            let d = first_version();
+            let mut b = d.open();
+            let c = call();
+            let prior = b.cell(c, 1).unwrap();
+            let review = b.review(c, &proposal(2, prior, 43)).unwrap();
+            let request = RequestId::from_raw(1);
+            for action in ACTIONS {
+                assert_eq!(b.decide(c, request, &review, action), Err(Error::Conflict));
+            }
+            if accept_first {
+                // A new acceptance publishes the listing. The old request still
+                // has no event, even though the project now exists.
+                b.decide(c, RequestId::from_raw(2), &review, Action::Accept)
+                    .unwrap();
+            }
+            let i = Intent {
+                request,
+                ..command(stage(&mut b, b"new"))
+            };
+            if accept_first {
+                let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM event WHERE request=?",
+                        [request.raw().to_le_bytes()],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    0
+                );
+            }
+            let before = b.events(c, i.project, 3, 0, 10).unwrap();
+            assert_eq!(b.commit_intent(c, &i), Err(Error::Conflict));
+            assert_eq!(b.receipt_of(c, i.project, request), Ok(None));
+            assert_eq!(b.events(c, i.project, 3, 0, 10), Ok(before));
+            let fresh = command(i.object);
+            assert_eq!(b.commit_intent(c, &fresh), Ok(expected(fresh, 1)));
+        }
+    }
+
+    #[test]
+    fn request_collision_after_commit_leaves_the_proposal_pending() {
+        for action in ACTIONS {
+            let (_d, mut b) = setup();
+            let c = call();
+            let i = command(stage(&mut b, b"new"));
+            let review = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+            let bytes = b.commit_intent(c, &i).unwrap();
+            assert_eq!(
+                b.decide(c, i.request, &review, action),
+                Err(Error::Conflict),
+                "{action:?}"
+            );
+            assert_eq!(b.cell(c, 1), Ok(Cell::default()));
+            assert_eq!(b.commit_intent(c, &i), Ok(bytes));
+            b.decide(c, RequestId::from_raw(2), &review, action)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn request_collision_after_decision_leaves_the_head_unchanged() {
+        for action in ACTIONS {
+            let (_d, mut b) = setup();
+            let c = call();
+            let i = command(stage(&mut b, b"new"));
+            let review = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+            let first = b.decide(c, i.request, &review, action).unwrap();
+            for other in ACTIONS {
+                if other != action {
+                    assert_eq!(b.decide(c, i.request, &review, other), Err(Error::Conflict));
+                }
+            }
+            assert_eq!(b.commit_intent(c, &i), Err(Error::Conflict), "{action:?}");
+            assert_eq!(b.receipt_of(c, i.project, i.request), Ok(None));
+            assert_eq!(b.decide(c, i.request, &review, action), Ok(first));
+            let fresh = Intent {
+                request: RequestId::from_raw(2),
+                ..i
+            };
+            assert_eq!(b.commit_intent(c, &fresh), Ok(expected(fresh, 1)));
+        }
+    }
+
+    #[test]
     fn legacy_reads_keep_the_verified_prefix() {
         let d = first_version();
         let before = first_entries(&d);

@@ -237,6 +237,19 @@ fn reviewed(db: &Connection, p: &Review, c: Call) -> Result<bool> {
         Some(_) => Ok(true),
     }
 }
+fn decision_event(db: &Connection, key: i64, request: [u8; 16], binding: [u8; 32]) -> Result<()> {
+    let seq = crate::store::next_event(db, key)?;
+    if db.execute(
+        "INSERT INTO event VALUES(?1,?2,'local',?2,?3,'local','decision',?4,?4)
+         ON CONFLICT(project,origin,request) DO NOTHING",
+        params![key, seq, request, binding],
+    )? != 1
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 impl Broker {
     pub fn create(root: &Path, scope: Scope, config: Config, local: Local) -> Result<Self> {
         Self::connect(root, scope, config, local, true)
@@ -518,6 +531,14 @@ impl Broker {
             if content != review.binding {
                 return Err(Error::Conflict);
             }
+            let project = self.project(tx)?;
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM receipt WHERE project=? AND request=?)",
+                params![project, req],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Conflict);
+            }
             let mut receipt = DecisionReceipt {
                 request,
                 action,
@@ -556,15 +577,11 @@ impl Broker {
             )?;
             tx.execute("INSERT INTO delivery VALUES(last_insert_rowid())", [])?;
             if action == Action::Accept {
-                let key = self.write_project(tx)?;
-                let seq = crate::store::next_event(tx, key)?;
-                if tx.execute(
-                    "INSERT INTO event VALUES(?1,?2,'local',?2,?3,'local','decision',?4,?4)
-                    ON CONFLICT(project,origin,request) DO NOTHING",
-                    params![key, seq, req, review.binding],
-                )? != 1
-                {
-                    return Err(Error::Conflict);
+                if let Some(key) = project {
+                    decision_event(tx, key, req, review.binding)?;
+                } else {
+                    // Creation publishes the just-inserted acceptance once.
+                    self.write_project(tx)?;
                 }
                 for (&id, (prior, object)) in &review.cells {
                     let generation = prior

@@ -58,11 +58,20 @@ impl Broker {
         })? {
             return Err(Error::MissingProject);
         }
-        Ok(Store::insert_project(
-            db,
-            self.scope.domain.raw() as i64,
-            self.scope.project,
-        )?)
+        let key = Store::insert_project(db, self.scope.domain.raw() as i64, self.scope.project)?;
+        // The listing becomes visible at creation. Its generation is the
+        // latest acceptance, including one made in this transaction.
+        if let Some((request, binding)) = db
+            .query_row(
+                "SELECT request,binding FROM decision WHERE action='Accepted' ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        {
+            decision_event(db, key, request, binding)?;
+        }
+        Ok(key)
     }
     /// Register one verified blob. A repeat cannot change its type or licence.
     pub fn stage_intent(
@@ -91,11 +100,15 @@ impl Broker {
             .with(license);
         let mut objects = vec![];
         if control::staged(db, id)?.is_none() {
+            let legacy = self.project(db)?.is_none();
             let row = entry.row(&Answered::of("Done", &proposed));
             objects = self
                 .store
                 .stage_all(std::iter::once(bytes), |growth| {
                     growth.rows("project", 1)?;
+                    if legacy {
+                        growth.rows("event", 1)?;
+                    }
                     growth.long_rows("artifact", 1, row)?;
                     growth.long_row("chain", row)
                 })?
@@ -172,6 +185,14 @@ impl Broker {
         self.available()?;
         control.update(db, &entry, |tx| {
             check(tx, c, Right::WriteNew)?;
+            // Non-accepting and legacy decisions need not have an event.
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM decision WHERE request=?)",
+                [i.request.raw().to_le_bytes()],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Conflict);
+            }
             let project = self.write_project(tx)?;
             let seen = tx
                 .query_row(
