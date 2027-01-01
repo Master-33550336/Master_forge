@@ -1169,3 +1169,136 @@ fn record_missing_pinned_lock_blocks_new_request() {
     assert!(!path.exists());
     assert_unchanged(&mut s, Head::EMPTY, before);
 }
+
+#[test]
+fn record_license_length_decides_admission() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let before = s.files.measure().unwrap();
+    restrict_room(&mut s, 16 << 20);
+    publication::reset_events();
+    let err = publish_candidate(&mut s, Head::EMPTY, 71, &"x".repeat(65536), &a).unwrap_err();
+    assert_eq!(err.code.get(), 6017);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+    publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+    check_record(&mut s, 1);
+}
+
+// The fixture contains only the manifest's closure. Count every missing
+// upload in volume units, with space for its four directory updates.
+fn record_reservation(s: &Store, a: &(record::Archive, record::Manifest)) -> u64 {
+    let unit = mf_os::storage_unit(&s.files.objects).unwrap();
+    let body = a.1.encode().unwrap();
+    a.0.objects()
+        .map(|(id, _, data)| (id, data.len()))
+        .chain([(recorded_parent(&a.1), body.len())])
+        .filter(|(id, _)| !s.files.path(*id).exists())
+        .map(|(_, length)| (length as u64).next_multiple_of(unit) + 4 * unit)
+        .sum()
+}
+
+#[test]
+fn record_reserves_all_uploads_before_staging() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let before = s.files.measure().unwrap();
+    let limit = before + record_reservation(&s, &a);
+    s.db.execute("UPDATE domain SET quota_bytes=?", [limit - 1])
+        .unwrap();
+    publication::reset_events();
+    let err = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap_err();
+    assert_eq!(err.code.get(), 6008);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+    s.db.execute("UPDATE domain SET quota_bytes=?", [limit])
+        .unwrap();
+    publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+    assert!(s.files.measure().unwrap() <= limit);
+}
+
+#[test]
+fn record_occupied_bucket_at_rollback() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let head = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap();
+    let b = candidate(1, Some(recorded_parent(&a.1)));
+    let source = s.files.path(b.1.source.unwrap());
+    let bucket = source.parent().unwrap();
+    // A 57th name can split an existing directory block. Populate the
+    // directory with valid objects that must survive either refusal.
+    for i in 0u64.. {
+        let bytes = i.to_le_bytes();
+        let id = ObjectType::BLOB.id_of(&bytes);
+        let path = s.files.path(id);
+        if path.parent() != Some(bucket) || path.exists() {
+            continue;
+        }
+        let spec = ObjectSpec {
+            kind: ObjectType::BLOB,
+            length: Bytes::new(8),
+            expected: id,
+        };
+        s.put(spec, &bytes[..], spec.length).unwrap();
+        if fs::read_dir(bucket).unwrap().count() >= 56 {
+            break;
+        }
+    }
+    let names = || {
+        fs::read_dir(bucket)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let entries = names();
+    assert_eq!(entries.len(), 56);
+    let before = s.files.measure().unwrap();
+    let reservation = record_reservation(&s, &b);
+    s.db.execute("UPDATE domain SET quota_bytes=?", [before + reservation])
+        .unwrap();
+
+    publication::reset_events();
+    let err = publish_candidate(&mut s, head, 72, "other", &b).unwrap_err();
+    assert_eq!(err.code.get(), 6028);
+    assert_eq!(names(), entries);
+    assert_unchanged(&mut s, head, before);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+
+    publication::reset_events();
+    s.db.execute_batch("PRAGMA query_only=ON").unwrap();
+    let err = publish_candidate(&mut s, head, 72, "fixture", &b).unwrap_err();
+    s.db.execute_batch("PRAGMA query_only=OFF").unwrap();
+    assert_eq!(err.code.get(), 6011);
+    publication::assert_aborted_at("object");
+    assert_eq!(names(), entries);
+    assert!(!source.exists());
+    let charged = s.files.measure().unwrap();
+    eprintln!("occupied bucket: {before} + {reservation} reserved, {charged} charged");
+    assert!(charged <= before + reservation);
+    assert_unchanged(&mut s, head, charged);
+    assert_eq!(count(&s.db, "revision"), 1);
+    drop(s);
+    let mut reopened = open(&root);
+    assert_unchanged(&mut reopened, head, charged);
+    check_record(&mut reopened, 1);
+}
+
+#[test]
+fn record_blank_license_does_not_stage() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let before = s.files.measure().unwrap();
+    publication::reset_events();
+    let err = publish_candidate(&mut s, Head::EMPTY, 71, " ", &a).unwrap_err();
+    assert_eq!(err.code.get(), 6027);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+}
