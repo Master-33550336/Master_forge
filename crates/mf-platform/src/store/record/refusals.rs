@@ -263,6 +263,45 @@ fn strict_before_port_link() {
     assert_eq!(read(&a, both), STRICT);
 }
 
+fn revision_pair(
+    pool: &Archive,
+    parent: ObjectId,
+    child: ObjectId,
+    record: ObjectId,
+    root: ObjectId,
+) {
+    let load = |id| {
+        let (ty, data) = &pool.objects[&id];
+        assert_eq!(*ty, ObjectType::MANIFEST);
+        let m = Manifest::parse(data).unwrap();
+        assert_eq!(m.encode().unwrap(), *data);
+        assert_eq!(m.record, record);
+        assert_eq!(m.root.as_bytes(), root.as_bytes());
+        m
+    };
+    let blob_id = |data: &[u8]| {
+        let key = ObjectType::BLOB.id_of(data);
+        let (ty, bytes) = &pool.objects[&key];
+        assert_eq!(*ty, ObjectType::BLOB);
+        assert_eq!(bytes, data);
+        key
+    };
+    let first = load(parent);
+    first.check_generation(|_| unreachable!()).unwrap();
+    let next = load(child);
+    assert_eq!(next.parents, [parent]);
+    next.check_generation(|p| Ok(load(p).generation)).unwrap();
+    assert_eq!(first.source, None);
+    assert_eq!(next.source, Some(blob_id(b"fixture")));
+    for (m, name) in [(first, b"x"), (next, b"y")] {
+        assert_eq!(m.lock, blob_id(b"fixture registry"));
+        assert_eq!(
+            m.attachments,
+            [(0, blob_id(name)), (1, blob_id(b"fixture provenance"))]
+        );
+    }
+}
+
 // Run with the object corpus on stdin. Only a unit test can supply
 // different bytes under an existing ID without changing Archive::put.
 #[test]
@@ -299,6 +338,50 @@ fn stored_corpus() {
         let line = line.unwrap();
         let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
         match fields.as_slice() {
+            ["bound", field, limit, count, data, within] => {
+                // A count at the isolated bound need not be a valid page.
+                let n = count.parse().unwrap();
+                let b = if matches!(*field, "air-region.expanded_parameters" | "air-gaps.gaps") {
+                    // The sum across leaves and the gap count have no
+                    // prefix on the wire. Check the numeric bound alone.
+                    assert_eq!(*data, "None");
+                    let mut isolated = Vec::new();
+                    number(&mut isolated, n);
+                    isolated
+                } else {
+                    unhex(data)
+                };
+                let mut cursor = Cursor(&b);
+                assert_eq!(cursor.n().unwrap(), n);
+                assert!(cursor.0.is_empty());
+                let actual = Cursor(&b).count(limit.parse().unwrap());
+                let expected = if *within == "1" {
+                    Ok(n as usize)
+                } else {
+                    Err(Error::Limit)
+                };
+                assert_eq!(actual, expected, "{field}");
+                additional += 1;
+            }
+            ["size", name, count, byte, within] => {
+                let ty = ObjectType::ALL
+                    .into_iter()
+                    .find(|t| t.name() == *name)
+                    .unwrap();
+                let b = vec![u8::from_str_radix(byte, 16).unwrap(); count.parse().unwrap()];
+                let actual = Archive::new().put(ty, b).map(|_| ());
+                let expected = if *within == "1" {
+                    Ok(())
+                } else {
+                    Err(Error::Limit)
+                };
+                assert_eq!(actual, expected, "{name} {count}");
+                additional += 1;
+            }
+            ["revision", parent, child, record, root] => {
+                revision_pair(&pool, id(parent), id(child), id(record), id(root));
+                additional += 1;
+            }
             ["number", answer, data] => {
                 let b = unhex(data);
                 let mut cursor = Cursor(&b);
