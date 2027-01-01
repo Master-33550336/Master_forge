@@ -160,7 +160,7 @@ imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 
 [build.generated]
 "crates/mf-wire/service.proto" = "1824e87974a7d0196e7e417c11edfa0e4a84d395d3ce3d1921b524437f6df746"
-"crates/mf-wire/generated/forge.service.v1.rs" = "2bbfe02e68de9c0e7a40ad5f7365777e6c0fe73040b96bd2adb48b095bbbedeb"
+"crates/mf-wire/generated/forge.service.v1.rs" = "8b0e0c4589ac9911418c00853c18a7a44009bfe5f6f6d2626fb95b3b10ce2d01"
 "crates/mf-wire/contract.proto" = "4ef541ba7837f27a7811d5ae28faba1db54779b20a81f8e1496fca2d9e2ebce4"
 "crates/mf-wire/generated/forge.v1.rs" = "41656a53d44895ac7b29c42965084ed1339e726478eac2ae39c632863969828b"
 "crates/mf-wire/generated/schema.bin" = "fa442ccbcc2d966c1caf752705a4ca42fd29341cd7d673c569ebb492463a7b86"

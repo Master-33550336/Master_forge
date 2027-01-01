@@ -3,7 +3,7 @@ use hyper_util::rt::TokioIo;
 use mf_types::RequestId;
 use mf_wire::{
     ClientHello, Codec, Frame, MAX_DEPTH, Message, SUBMIT, VIEW, WATCH,
-    service::{Limits, SESSION, SOCKET, control_client::ControlClient, peer_allowed},
+    service::{COMMANDS, Limits, SESSION, SOCKET, control_client::ControlClient, peer_allowed},
 };
 use std::{io, path::Path};
 use tokio::net::UnixStream;
@@ -59,7 +59,7 @@ async fn handshake(directory: &Path, limits: Limits) -> Result<Session, Error> {
         .max_encoding_message_size(max);
     let request = RequestId::from_raw(1);
     let hello = ClientHello {
-        offered: vec![SUBMIT, WATCH, VIEW],
+        offered: COMMANDS.iter().filter_map(|d| d.method.feature()).collect(),
         required: vec![],
     };
     let reply = client

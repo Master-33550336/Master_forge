@@ -474,6 +474,40 @@ pub mod service {
         codec::{DecodeBuf, Decoder, EncodeBuf, Encoder},
     };
 
+    /// Descriptors identify operations. Authorization always belongs to the broker.
+    pub struct Descriptor {
+        pub method: Method,
+        pub verb: &'static str,
+        pub rpc: &'static str,
+        pub streaming: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Access {
+        LocalHandshake,
+        CommitIntent,
+        ProjectRead,
+    }
+
+    impl Method {
+        pub fn access(self) -> Access {
+            match self {
+                Self::Negotiate => Access::LocalHandshake,
+                Self::Submit => Access::CommitIntent,
+                Self::Watch | Self::GetView => Access::ProjectRead,
+            }
+        }
+
+        pub fn feature(self) -> Option<u32> {
+            match self {
+                Self::Negotiate => None,
+                Self::Submit => Some(crate::SUBMIT),
+                Self::Watch => Some(crate::WATCH),
+                Self::GetView => Some(crate::VIEW),
+            }
+        }
+    }
+
     pub const SOCKET: &str = "control.sock";
     pub const SESSION: &str = "mf-session-bin";
     pub const NONCE_BYTES: usize = 16;
@@ -606,6 +640,34 @@ pub mod service {
             duplicate.extend_from_slice(&[8, 1]);
             assert!(pb::Frame::decode(duplicate.as_slice()).is_ok());
             assert!(FrameCodec::default().read(&duplicate).is_err());
+        }
+
+        #[test]
+        fn descriptors_match_the_control_contract() {
+            use Access::*;
+            let expected = [
+                ("Negotiate", "negotiate", false, LocalHandshake, None),
+                ("Submit", "submit", false, CommitIntent, Some(SUBMIT)),
+                ("Watch", "watch", true, ProjectRead, Some(crate::WATCH)),
+                ("GetView", "get-view", false, ProjectRead, Some(crate::VIEW)),
+            ];
+            assert_eq!(COMMANDS.len(), expected.len());
+            for (d, expected) in COMMANDS.iter().zip(expected) {
+                assert_eq!(
+                    (
+                        d.rpc,
+                        d.verb,
+                        d.streaming,
+                        d.method.access(),
+                        d.method.feature()
+                    ),
+                    expected
+                );
+            }
+            // Local consent actions are never remote commands or tools.
+            for trusted in ["connect", "disconnect", "ai-mode-off"] {
+                assert!(!COMMANDS.iter().any(|d| d.verb == trusted));
+            }
         }
 
         #[test]

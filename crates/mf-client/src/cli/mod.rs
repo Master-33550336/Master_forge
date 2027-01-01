@@ -1,7 +1,10 @@
 //! Local service commands. A watch prints each confirmed event immediately.
 mod start;
 use mf_types::{Amount, Intent, ObjectId, ProjectId, RequestId, RevisionId, VERSION};
-use mf_wire::Message;
+use mf_wire::{
+    Message,
+    service::{COMMANDS, Method},
+};
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -37,21 +40,24 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool, Act
     if json {
         fields.pop();
     }
-    let action = match (command.to_str(), fields.as_slice()) {
-        (Some("start"), []) => Action::Start,
-        (Some("negotiate"), []) => Action::Negotiate,
-        (Some("watch"), [p, i, s]) => Action::Call(Box::new(Message::Watch {
+    if command == "start" && fields.is_empty() {
+        return Ok((folder.into(), json, Action::Start));
+    }
+    let descriptor = COMMANDS.iter().find(|d| command == d.verb).ok_or(USAGE)?;
+    let action = match (descriptor.method, fields.as_slice()) {
+        (Method::Negotiate, []) => Action::Negotiate,
+        (Method::Watch, [p, i, s]) => Action::Call(Box::new(Message::Watch {
             project: ProjectId::from_raw(number(p, "project")?),
             incarnation: number(i, "incarnation")?,
             after_seq: number(s, "sequence")?,
         })),
-        (Some("get-view"), [p, v, n]) => Action::Call(Box::new(Message::GetView {
+        (Method::GetView, [p, v, n]) => Action::Call(Box::new(Message::GetView {
             project: ProjectId::from_raw(number(p, "project")?),
             // JOIN: decision 286. The broker interprets both fields.
             viewport: number(v, "viewport")?,
             page: number(n, "page")?,
         })),
-        (Some("submit"), [p, r, h, o, u, m, e]) => {
+        (Method::Submit, [p, r, h, o, u, m, e]) => {
             let unit = match u.as_str() {
                 "bytes" => 1,
                 "tokens" => 2,

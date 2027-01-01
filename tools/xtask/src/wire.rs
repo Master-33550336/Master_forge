@@ -33,7 +33,7 @@ pub fn run(root: &Path, write: bool) -> io::Result<()> {
             .protoc_executable(tool)
             .out_dir(&temp)
             .extern_path(".forge.v1", "crate")
-            .service_generator(service)
+            .service_generator(Box::new(Control(service)))
             .compile_protos(&[src.join("service.proto")], &[&src])?;
         for name in ["forge.v1.rs", "schema.bin", "forge.service.v1.rs"] {
             let file = src.join("generated").join(name);
@@ -50,4 +50,35 @@ pub fn run(root: &Path, write: bool) -> io::Result<()> {
     })();
     fs::remove_dir_all(temp)?;
     result
+}
+
+// Generate the descriptor and the Tonic implementation from the same methods.
+// A new command also requires a policy in the wire crate (exhaustive match).
+struct Control(Box<dyn prost_build::ServiceGenerator>);
+
+impl prost_build::ServiceGenerator for Control {
+    fn generate(&mut self, service: prost_build::Service, buf: &mut String) {
+        use std::fmt::Write;
+        buf.push_str("#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Method {");
+        for method in &service.methods {
+            write!(buf, "{},", method.proto_name).unwrap();
+        }
+        buf.push_str("} pub const COMMANDS: &[Descriptor] = &[");
+        for method in &service.methods {
+            let rpc = &method.proto_name;
+            let verb = method.name.replace('_', "-");
+            let streaming = method.server_streaming;
+            write!(buf, "Descriptor {{ method: Method::{rpc}, verb: {verb:?}, rpc: {rpc:?}, streaming: {streaming} }},").unwrap();
+        }
+        buf.push_str("];");
+        self.0.generate(service, buf);
+    }
+
+    fn finalize(&mut self, buf: &mut String) {
+        self.0.finalize(buf);
+    }
+
+    fn finalize_package(&mut self, package: &str, buf: &mut String) {
+        self.0.finalize_package(package, buf);
+    }
 }
