@@ -18,7 +18,7 @@ fn run() -> Run {
         reference: "cpu".into(),
         carry: "start".into(),
         provenance: "trace".into(),
-        evaluator: "v1".into(),
+        evaluator: Revision::J1.evaluator(),
     }
 }
 

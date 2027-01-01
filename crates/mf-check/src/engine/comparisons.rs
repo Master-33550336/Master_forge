@@ -82,6 +82,7 @@ fn failure_survives_a_missing_requirement_and_members_keep_order() {
         committed: None,
     };
     let required = Requirements {
+        revision: Revision::J1,
         items: vec![req("x"), req("y")],
         outputs: vec![
             ("x".into(), "discrete".into()),
