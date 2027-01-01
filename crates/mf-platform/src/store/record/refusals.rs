@@ -281,7 +281,10 @@ fn stored_corpus() {
                 assert_eq!(pool.put(ty, unhex(data)).unwrap(), id(key));
             }
             ["check", name, expected, key, root, objects @ ..] => {
-                let mut archive = Archive::new();
+                // Archive::new supplies the profile, even to a missing-object test.
+                let mut archive = Archive {
+                    objects: BTreeMap::new(),
+                };
                 for s in objects {
                     if let Some((k, b)) = s.split_once('=') {
                         let old = &mut archive.objects.get_mut(&id(k)).unwrap().1;
