@@ -797,4 +797,83 @@ mod mutations {
             "rule",
         );
     }
+    #[test]
+    fn registered_body_source_reaches_the_row_check() {
+        let mut m = meaning("core.tensor/matmul@1").unwrap().bytes().to_vec();
+        let z = 0u64.to_le_bytes();
+        let y = Port {
+            ty: Type::Tensor(
+                Precision {
+                    element: Element::Concrete(DType::I32),
+                    unit: None,
+                    floor: None,
+                },
+                vec![Axis {
+                    dim: Dim::Length(0),
+                    role: AxisRole::None,
+                }],
+            ),
+            role: Role::Value,
+            name: None,
+        };
+        let result = sum(0, &[&boundary::Projection::default().port(&y).unwrap()]);
+        let source = sum(3, &[&sum(1, &[&z, &z, &tuple(&[&z])])]);
+        let empty = tuple(&[]);
+        let sig = tuple(&[
+            &empty,
+            &empty,
+            &tuple(&[&result]),
+            &empty,
+            &tuple(&[&tuple(&[&source])]),
+            &empty,
+            &sum(0, &[&z]),
+        ]);
+        m = field_changed(&m, 4, &sig);
+        m = field_changed(&m, 10, &unit(0));
+        m = field_changed(&m, 14, &unit(0));
+        Value::read("meaning", &m).unwrap();
+        let sig = decode::signature(&sig);
+        check_sources(&sig, Some(&m)).unwrap();
+        let range = Range {
+            low: Dim::Literal(0),
+            high: Some(Dim::Literal(4)),
+        };
+        let ys = vec![y.ty];
+        let b = Boundary {
+            scope: Scope {
+                lengths: vec![Length::Fresh(range.clone())],
+                constraints: vec![],
+            },
+            yields: ys.clone(),
+            ..Default::default()
+        };
+        let mut op = sig.clone();
+        op.lengths = vec![vec![Source::Fresh(Fresh::Builtin {
+            computation: "count".into(),
+            inputs: vec![],
+            range,
+            guard: Guard::WithinRange,
+            fault: Fault::IndexOutside,
+            site: 0,
+        })]];
+        let mut rows = b.scope.rows().unwrap();
+        rows.admit(&[], &ys, &[], &op.bind(&[], &ys, &[], &b.scope).unwrap())
+            .unwrap();
+        rows.finish().unwrap();
+        sig.bind_body_with_entry(&[], &ys, &[], &b.scope, &[], &rows)
+            .unwrap();
+        let mut summary = region::Summary::default();
+        summary.boundary = b.clone();
+        let row = operation::Row {
+            m: &m,
+            sig: &sig,
+            settings: &[],
+            children: vec![],
+            body: Some(&summary),
+        };
+        row.counts(0, 1).unwrap();
+        let (checks, stops) = row.check(&[], &ys, &b, None).unwrap();
+        assert!(stops.any());
+        assert_eq!(checks.fresh, [(0, 0)]);
+    }
 }

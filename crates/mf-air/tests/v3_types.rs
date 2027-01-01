@@ -2161,3 +2161,212 @@ fn missing_or_later_fresh_dependencies_cannot_be_used_on_entry() {
     rows.admit(&[], &ys, &[], &c).unwrap();
     rows.finish().unwrap();
 }
+
+#[test]
+fn switch_checks_sources_before_the_literal_index() {
+    use mf_air::se3;
+    let iface = Interface {
+        observations: vec![Observation::Completion],
+        entry: vec![],
+    };
+    let x = port(array(&[Literal(2)]));
+    let child = se3::Region {
+        parameters: vec![x.clone()],
+        yields: vec![(x.clone(), se3::Input::Parameter(0))],
+        interface: iface.clone(),
+        ..Default::default()
+    };
+    let pin = se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap();
+    for i in [0i32, 2] {
+        let mut root = se3::Region {
+            parameters: vec![x.clone()],
+            scope: fresh_child(vec![]).scope,
+            interface: iface.clone(),
+            ..Default::default()
+        };
+        root.parameters[0].role = Role::Input;
+        root.rows.push(se3::Node {
+            operation: "core.tensor/const@1".into(),
+            results: vec![port(array(&[]))],
+            attributes: Attributes {
+                settings: vec![Some(Setting::Literal(i.to_le_bytes().to_vec()))],
+                instance: None,
+            },
+            ..Default::default()
+        });
+        let out = port(array(&[Length(0)]));
+        root.rows.push(se3::Node {
+            operation: "core.ctrl/switch@1".into(),
+            inputs: vec![se3::Input::Result(0, 0), se3::Input::Parameter(0)],
+            children: vec![0, 0],
+            results: vec![out.clone()],
+            ..Default::default()
+        });
+        root.yields.push((out, se3::Input::Result(1, 0)));
+        let e = se3::Program {
+            regions: vec![child.clone(), root],
+        }
+        .encode(&[pin], &Default::default())
+        .unwrap_err();
+
+        assert_eq!((e.name, e.reason), ("ShapeMismatch", "unbound length"));
+    }
+}
+#[test]
+fn substituted_body_range_includes_unused_producers() {
+    let range = Range {
+        low: Literal(2),
+        high: Some(Length(0)),
+    };
+    let scope = Scope {
+        lengths: vec![Declaration::Open(None), Declaration::Fresh(range.clone())],
+        ..Default::default()
+    };
+    let mut inner = producing_signature();
+    let xs = [array(&[Length(0)])];
+    let ys = [array(&[Length(1)])];
+    inner.operands.push(OperandRule::One(port(xs[0].clone())));
+    inner.lengths.insert(
+        0,
+        vec![Source::Operand {
+            port: 0,
+            path: vec![0],
+        }],
+    );
+    if let Source::Fresh(Fresh::Builtin { range: r, .. }) = &mut inner.lengths[1][0] {
+        *r = range;
+    }
+    inner.results = vec![ResultRule::One(port(ys[0].clone()))];
+    let mut body = scope.rows().unwrap();
+    let checked = inner.bind(&xs, &ys, &[], &scope).unwrap();
+    body.admit(&xs, &ys, &[], &checked).unwrap();
+    inner.lengths[1] = vec![Source::Fresh(Fresh::Row {
+        row: 0,
+        result: 0,
+        path: vec![0],
+    })];
+    let caller = fresh_child(vec![]).scope;
+    for export in [true, false] {
+        if !export {
+            inner.lengths.truncate(1);
+            inner.results = vec![ResultRule::One(port(array(&[])))];
+        }
+        let results = [if export { xs[0].clone() } else { array(&[]) }];
+        for n in [2, 1] {
+            let result = inner.bind_body(&[array(&[Literal(n)])], &results, &[], &caller, &body);
+            if n == 1 {
+                assert_eq!(result.unwrap_err().reason, "empty range");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
+fn sibling_scope() -> Scope {
+    Scope {
+        lengths: vec![
+            Declaration::Fresh(fresh_range(7)),
+            Declaration::Fresh(Range {
+                low: Literal(0),
+                high: Some(Length(0)),
+            }),
+        ],
+        ..Default::default()
+    }
+}
+#[test]
+fn receiving_ranges_follow_guard_sites_even_in_reverse_port_order() {
+    let caller = sibling_scope();
+    let mut sig = producing_signature();
+    let mut second = sig.lengths[0][0].clone();
+    let Source::Fresh(Fresh::Builtin {
+        site, range, fault, ..
+    }) = &mut second
+    else {
+        unreachable!()
+    };
+    *site = 1;
+    *fault = Fault::IndexOutside;
+    range.high = Some(Length(0));
+    sig.lengths.push(vec![second]);
+    let ys = [array(&[Length(1)]), array(&[Length(0)])];
+    sig.results = ys
+        .iter()
+        .cloned()
+        .map(|t| ResultRule::One(port(t)))
+        .collect();
+    let checks = sig.bind(&[], &ys, &[], &caller).unwrap();
+    assert_eq!(
+        checks.run_with_fresh(&[], &[(0, 2), (1, 3)]),
+        Err(Stop::Fault(Fault::IndexOutside))
+    );
+    let mut rows = caller.rows().unwrap();
+    let reversed = [ys[1].clone(), ys[0].clone()];
+    let backwards = sig.bind(&[], &reversed, &[], &caller).unwrap();
+    unbound(rows.admit(&[], &reversed, &[], &backwards));
+    rows.admit(&[], &ys, &[], &checks).unwrap();
+    rows.finish().unwrap();
+}
+#[test]
+fn a_call_can_return_dependent_length_ranges() {
+    let caller = sibling_scope();
+    let ys = [array(&[Length(1)]), array(&[Length(0)])];
+    let child = Boundary {
+        scope: caller.clone(),
+        yields: ys.to_vec(),
+        ..Default::default()
+    };
+    let checks = Control::Call
+        .check_row(&[], &ys, &[child], None, &caller)
+        .unwrap();
+    assert_eq!(checks.run_with_fresh(&[], &[(0, 2), (1, 2)]), Ok(()));
+    assert_eq!(
+        checks.run_with_fresh(&[], &[(0, 2), (1, 3)]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+    let mut rows = caller.rows().unwrap();
+    rows.admit(&[], &ys, &[], &checks).unwrap();
+    rows.finish().unwrap();
+}
+#[test]
+fn child_source_errors_retain_result_paths() {
+    let child = Boundary {
+        scope: two_names(),
+        yields: vec![array(&[Length(0), Length(1)])],
+        ..Default::default()
+    };
+    let result = [array(&[Length(0), Length(0)])];
+    let e = Control::Call
+        .check_row(&[], &result, &[child], None, &two_names())
+        .unwrap_err();
+    assert_eq!(e.reason, "multiple length sources");
+    assert_eq!(e.binder, Some(0));
+    assert_eq!(
+        e.sites,
+        [0, 1].map(|i| Source::Result {
+            port: 0,
+            path: vec![i]
+        })
+    );
+}
+#[test]
+fn branch_export_reports_the_child_axis() {
+    let b = fresh_child(vec![Length(0)]);
+    let e = Control::Cond
+        .check(
+            &[tensor(DType::Bool, &[])],
+            &[array(&[Literal(2)])],
+            &[b.clone(), b],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(e.reason, "multiple length sources");
+    assert_eq!(e.binder, Some(0));
+    assert_eq!(
+        e.sites,
+        [Source::Result {
+            port: 0,
+            path: vec![0]
+        }]
+    );
+}
