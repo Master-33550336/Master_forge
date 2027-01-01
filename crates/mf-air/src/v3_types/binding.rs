@@ -890,7 +890,7 @@ impl Signature {
             }
             out.bindings.push(value);
         }
-        declared.validate(&[])?;
+        declared.validate_scope(&[])?;
         if self.settings.len() != settings.len() {
             return Err(COUNT);
         }

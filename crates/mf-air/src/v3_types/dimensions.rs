@@ -504,7 +504,15 @@ impl Scope {
         }
         Ok(())
     }
+    /// Scope declarations may rely on entry bounds. The reader checks
+    /// the predicates themselves at the interface, after starts and resets.
+    pub(crate) fn validate_scope(&self, entry: &[Constraint]) -> Result<()> {
+        self.validate_sets(entry, &[])
+    }
     pub fn validate(&self, entry: &[Constraint]) -> Result<()> {
+        self.validate_sets(entry, entry)
+    }
+    fn validate_sets(&self, entry: &[Constraint], predicates: &[Constraint]) -> Result<()> {
         if self.lengths.len() > 65536 || self.constraints.len() > 65536 || entry.len() > 65536 {
             return Err(LIMIT);
         }
@@ -531,7 +539,7 @@ impl Scope {
                 }
             }
         }
-        for (set, given) in [(self.constraints.as_slice(), false), (entry, true)] {
+        for (set, given) in [(self.constraints.as_slice(), false), (predicates, true)] {
             for c in set {
                 self.predicate(c, given, &bounded, 1)?;
             }
@@ -601,5 +609,41 @@ impl Scope {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scope_uses_entry_bounds_but_reports_bad_starts_before_bad_predicates() {
+        use Dim::{Length as Var, Literal, Product};
+        let scope = Scope {
+            lengths: vec![
+                Length::Open(None),
+                Length::Open(Some(Range {
+                    low: Literal(0),
+                    high: Some(Literal(4)),
+                })),
+            ],
+            constraints: vec![Constraint::Divisible(
+                Product(Box::new(Var(0)), Box::new(Var(1))),
+                2,
+            )],
+        };
+        let entry = [
+            Constraint::Equal(Var(0), Var(1)),
+            Constraint::Divisible(Var(0), 0),
+        ];
+        // The reader checks starts between the scope and the interface.
+        let region = |starts: Result<()>| {
+            scope.validate_scope(&entry)?;
+            starts?;
+            scope.validate(&entry)
+        };
+        assert_eq!(scope.validate_scope(&[]), Err(SHAPE));
+        assert_eq!(scope.validate(&entry[..1]), Ok(()));
+        assert_eq!(region(Err(STATE)), Err(STATE));
+        assert_eq!(region(Ok(())), Err(SHAPE));
     }
 }
