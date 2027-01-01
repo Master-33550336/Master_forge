@@ -28,6 +28,52 @@ fn same(x: &Type, y: &Type) -> Result<bool> {
     }
 }
 
+fn stack(inputs: &[Type], result: &Type) -> Result<bool> {
+    fn tensor(ty: &Type) -> Result<(&Precision, &[Axis])> {
+        match ty {
+            Type::Tensor(p, axes) => Ok((p, axes)),
+            Type::State(_) => Err(state()),
+            _ => Err(shape()),
+        }
+    }
+
+    let (first, rest) = inputs.split_first().ok_or_else(count)?;
+    let (precision, axes) = tensor(first)?;
+    let mut seen = Occurrences::default();
+    let mut checks = Checks::default();
+    // Compare the whole operand before advancing. The result tail shares
+    // the same occurrences, even when the first operand has open lengths.
+    let mut compare_axes = |other: &[Axis]| -> Result<()> {
+        if other.len() != axes.len() {
+            return Err(shape());
+        }
+        for (i, (a, b)) in axes.iter().zip(other).enumerate() {
+            seen.record(i as u64, &a.dim, &b.dim, &mut checks)?;
+        }
+        Ok(())
+    };
+    for input in rest {
+        let (p, other) = tensor(input)?;
+        if p != precision {
+            return Err(shape());
+        }
+        compare_axes(other)?;
+    }
+
+    let (p, output) = tensor(result)?;
+    if p != precision {
+        return Err(shape());
+    }
+    let (count, tail) = output.split_first().ok_or_else(shape)?;
+    let open = match count.dim.compare(&Dim::Literal(inputs.len() as i64))? {
+        Comparison::True => false,
+        Comparison::False => return Err(shape()),
+        Comparison::Unknown => true,
+    };
+    compare_axes(tail)?;
+    Ok(open || checks.can_stop())
+}
+
 pub(super) fn special(
     op: &str,
     inputs: &[Type],
@@ -65,28 +111,7 @@ pub(super) fn special(
             let rest = axes.get(1..).ok_or_else(|| error("AxisMissing", "axis"))?;
             open |= same(&Type::Tensor(p.clone(), rest.to_vec()), &outputs[0])?;
         }
-        "stack" => {
-            let Type::Tensor(p, axes) = &outputs[0] else {
-                return Err(shape());
-            };
-            for input in inputs {
-                match input {
-                    Type::Tensor(q, _) if q == p => (),
-                    Type::State(_) => return Err(state()),
-                    _ => return Err(shape()),
-                }
-            }
-            let (count, tail) = axes.split_first().ok_or_else(shape)?;
-            // All operands and the result tail share one shape (§5.7).
-            let mut aligned = inputs.to_vec();
-            aligned.push(Type::Tensor(p.clone(), tail.to_vec()));
-            open |= elementwise(&aligned)?.can_stop();
-            open |= match count.dim.compare(&Dim::Literal(inputs.len() as i64))? {
-                Comparison::True => false,
-                Comparison::False => return Err(shape()),
-                Comparison::Unknown => true,
-            };
-        }
+        "stack" => open = stack(inputs, &outputs[0])?,
         "const" => {
             let bits = match &settings[0] {
                 Some(Setting::Literal(b)) => Some(b.as_slice()),

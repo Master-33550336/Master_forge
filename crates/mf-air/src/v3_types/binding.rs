@@ -176,9 +176,9 @@ impl Type {
 /// Tracking a closed representative in addition to the source catches
 /// [open, 2, 3] without comparing every pair of ports.
 #[derive(Default)]
-pub(super) struct Occurrences(BTreeMap<u64, Dim>);
+pub(crate) struct Occurrences(BTreeMap<u64, Dim>);
 impl Occurrences {
-    pub(super) fn record(
+    pub(crate) fn record(
         &mut self,
         k: u64,
         source: &Dim,

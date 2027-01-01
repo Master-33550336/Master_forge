@@ -339,6 +339,7 @@ pub use sources::RowSources;
 mod composition;
 mod dimensions;
 pub use binding::Checks;
+pub(crate) use binding::Occurrences;
 pub use composition::{Decision, Outcome, Unknown};
 
 /// A record error, as distinct from a fault at a reached row.

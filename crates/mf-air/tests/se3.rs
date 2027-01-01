@@ -1251,6 +1251,7 @@ fn a_registered_body_is_not_a_program_with_open_element_types() {
 fn stack_compares_every_axis_occurrence() {
     use mf_air::v3_types::*;
     for (inputs, tail, valid) in [
+        (vec![Dim::Length(0)], Dim::Length(0), true),
         (
             vec![Dim::Length(0), Dim::Literal(3), Dim::Literal(4)],
             Dim::Length(0),
@@ -1694,32 +1695,34 @@ fn a_missing_length_source_precedes_the_next_submitted_row() {
     );
 }
 
-#[test]
-fn stack_rejects_state_in_either_operand() {
+fn stack_with_state(
+    mut tensors: Vec<mf_air::v3_types::Port>,
+    y: mf_air::v3_types::Port,
+) -> se3::Program {
     use mf_air::v3_types::*;
     use se3::Input::{Parameter, Result};
-    let x = scalar(DType::I64);
-    let mut r = identity(x.clone());
+    let mut r = identity(tensors[0].clone());
     let state = Port {
-        ty: Type::State(Box::new(x.ty)),
+        ty: Type::State(Box::new(scalar(DType::I64).ty)),
         role: Role::State {
             law: StateLaw::Recurrent,
             delay: 1,
         },
         name: None,
     };
-    r.parameters.push(state.clone());
+    let index = tensors.len();
+    tensors.push(state.clone());
+    r.parameters = tensors;
     r.states.push(StateLink {
-        parameter: 1,
+        parameter: index as u64,
         yield_index: 1,
     });
     r.starts.push(Start::Given);
     r.resets.push(Reset::Never);
     r.interface.observations.push(Observation::Completion);
-    r.yields.push((state, Parameter(1)));
+    r.yields.push((state, Parameter(index)));
     let mut program = se3::Program { regions: vec![r] };
     checked(&program).unwrap();
-    let y = vector(DType::I64, &[Dim::Literal(2)]);
     let r = &mut program.regions[0];
     r.yields[0] = (y.clone(), Result(0, 0));
     r.rows.push(se3::Node {
@@ -1727,9 +1730,72 @@ fn stack_rejects_state_in_either_operand() {
         results: vec![y],
         ..Default::default()
     });
+    program
+}
+
+#[test]
+fn stack_rejects_state_in_either_operand() {
+    use mf_air::v3_types::*;
+    use se3::Input::Parameter;
+    let mut program = stack_with_state(
+        vec![scalar(DType::I64)],
+        vector(DType::I64, &[Dim::Literal(2)]),
+    );
     for [a, b] in [[0, 1], [1, 0]] {
         program.regions[0].rows[0].inputs = vec![Parameter(a), Parameter(b)];
         refuse(&program, "StateMisused", "state");
+    }
+}
+
+#[test]
+fn stack_compares_whole_operands_in_order() {
+    use mf_air::v3_types::{
+        DType,
+        Dim::{Length, Literal},
+    };
+    use se3::Input::Parameter;
+    let v = |n| vector(DType::I64, &[Literal(n)]);
+    let y = vector(DType::I64, &[Literal(3), Literal(2)]);
+    for second in [v(3), scalar(DType::I64), v(2)] {
+        let matches = second == v(2);
+        let mut program = stack_with_state(vec![v(2), second], y.clone());
+        for order in [[2, 0, 1], [0, 2, 1], [0, 1, 2]] {
+            program.regions[0].rows[0].inputs = order.map(Parameter).to_vec();
+            if !matches && order[2] == 2 {
+                refuse(&program, "ShapeMismatch", "shape");
+            } else {
+                refuse(&program, "StateMisused", "state");
+            }
+        }
+    }
+    let mut program = stack_with_state(
+        vec![v(3), v(4)],
+        vector(DType::I64, &[Literal(4), Length(0)]),
+    );
+    let r = &mut program.regions[0];
+    r.scope.lengths.push(mf_air::v3_types::Length::Open(None));
+    r.parameters.push(vector(DType::I64, &[Length(0)]));
+    // The first length is open, but 3 and 4 already contradict each other before the State.
+    r.rows[0].inputs = [3, 0, 1, 2].map(Parameter).to_vec();
+    refuse(&program, "ShapeMismatch", "shape");
+}
+
+#[test]
+fn singleton_stack_checks_operand_and_result_tail() {
+    use mf_air::v3_types::{DType, Dim::Literal};
+    for tail in [2, 3] {
+        let mut program = stack_with_state(
+            vec![vector(DType::I64, &[Literal(2)])],
+            vector(DType::I64, &[Literal(1), Literal(tail)]),
+        );
+        program.regions[0].rows[0].inputs = vec![se3::Input::Parameter(1)];
+        refuse(&program, "StateMisused", "state");
+        program.regions[0].rows[0].inputs = vec![se3::Input::Parameter(0)];
+        if tail == 2 {
+            checked(&program).unwrap();
+        } else {
+            refuse(&program, "ShapeMismatch", "shape");
+        }
     }
 }
 
@@ -1739,41 +1805,64 @@ fn reader_rejects_state_in_either_stack_operand() {
     let scalar = s(0, &[&precision, &n(0)]);
     let x = t(&[&scalar, &e(0), &e(0)]);
     let state = t(&[&s(3, &[&scalar]), &s(5, &[&e(0), &n(1)]), &e(0)]);
-    let axis = t(&[&s(1, &[&n(2)]), &e(1)]);
-    let y = t(&[&s(0, &[&precision, &t(&[&axis])]), &e(0), &e(0)]);
+    let axis = |k| t(&[&s(1, &[&n(k)]), &e(1)]);
+    let tensor = |dims: &[&[u8]]| t(&[&s(0, &[&precision, &t(dims)]), &e(0), &e(0)]);
     let m = se3::meaning("core.tensor/stack@1").unwrap();
-    let p = Record::encode(Tag::Parameter, &[&n(0), &x]).unwrap();
-    let q = Record::encode(Tag::Parameter, &[&n(1), &state]).unwrap();
-    let a = t(&[&e(1), p.digest(), &n(0)]);
-    let b = t(&[&e(1), q.digest(), &n(0)]);
-    for inputs in [t(&[&a, &b]), t(&[&b, &a])] {
+    let check = |params: &[&[u8]], order: &[usize], y: &[u8], expected| {
+        let mut records = vec![m.clone()];
+        let mut refs = vec![];
+        for (i, port) in params.iter().enumerate() {
+            let p = Record::encode(Tag::Parameter, &[&n(i as u64), port]).unwrap();
+            refs.push(t(&[&e(1), p.digest(), &n(0)]));
+            records.push(p);
+        }
+        let inputs = t(&order
+            .iter()
+            .map(|&i| refs[i].as_slice())
+            .collect::<Vec<_>>());
         let node = Record::encode(
             Tag::Node,
-            &[m.digest(), &t(&[&y]), &t(&[&n(0), &e(0)]), &n(0), &inputs],
+            &[m.digest(), &t(&[y]), &t(&[&n(0), &e(0)]), &n(0), &inputs],
         )
         .unwrap();
         let output = t(&[&e(2), node.digest(), &n(0)]);
+        let last = params.len() - 1;
         let root = Record::encode(
             Tag::Region,
             &[
-                &t(&[&x, &state]),
+                &t(params),
                 &t(&[&n(0), &n(0)]),
-                &t(&[&t(&[&n(1), &n(1)])]),
+                &t(&[&t(&[&n(last as u64), &n(1)])]),
                 &t(&[&e(0)]),
                 &t(&[&e(3)]),
                 &t(&[&t(&[&e(0), &e(0)]), &n(0)]),
-                &t(&[&t(&[&y, &output]), &t(&[&state, &b])]),
+                &t(&[&t(&[y, &output]), &t(&[&state, &refs[last]])]),
             ],
         )
         .unwrap();
-        let bytes = se3::assemble(
-            *root.digest(),
-            &[m.clone(), p.clone(), q.clone(), node, root],
-        )
-        .unwrap()
-        .encode();
+        let digest = *root.digest();
+        records.extend([node, root]);
+        let bytes = se3::assemble(digest, &records).unwrap().encode();
         let err = se3::read_program(&bytes, &[pin()]).unwrap_err();
-        assert_eq!((err.name, err.reason), ("StateMisused", "state"));
+        assert_eq!((err.name, err.reason), expected);
+    };
+    let misuse = ("StateMisused", "state");
+    let mismatch = ("ShapeMismatch", "shape");
+    let two = tensor(&[&axis(2)]);
+    for order in [[0, 1], [1, 0]] {
+        check(&[&x, &state], &order, &two, misuse);
+    }
+    let y = tensor(&[&axis(3), &axis(2)]);
+    for second in [&x, &tensor(&[&axis(3)]), &two] {
+        let params: &[&[u8]] = &[&two, second, &state];
+        check(params, &[2, 0, 1], &y, misuse);
+        check(params, &[0, 2, 1], &y, misuse);
+        check(
+            params,
+            &[0, 1, 2],
+            &y,
+            if second == &two { misuse } else { mismatch },
+        );
     }
 }
 
