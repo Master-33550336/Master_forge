@@ -228,7 +228,10 @@ impl Run<'_> {
                     }
                     values.push(v)
                 }
-                let shape = self.list(values, NONE);
+                let mut shape = self.list(values, NONE);
+                if let Kind::List(_, _, input) = &mut shape.kind {
+                    *input = true;
+                }
                 self.product(shape.items()?, shape.dep)?;
                 Ok(shape)
             }
