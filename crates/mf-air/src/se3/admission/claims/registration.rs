@@ -303,3 +303,37 @@ fn local_proof_stops_keep_the_entry_offset_and_prior_checks() {
         }
     );
 }
+
+fn group_shape(minimum: u64) {
+    let m = changed_builtin();
+    let numeric = sum(1, &[&sum(10, &[&unit(3)])]);
+    let m = change(&m, 10, &numeric);
+    definition(&m).unwrap();
+    let group = sum(1, &[&minimum.to_le_bytes()]);
+    let sig = change(field(&m, 4), 2, &tuple(&[&group]));
+    let m = change(&m, 4, &sig);
+    assert_eq!(definition(&m).unwrap_err(), invalid("rule"));
+}
+
+#[test]
+fn group_shape_optional() {
+    group_shape(0)
+}
+
+#[test]
+fn group_shape_required() {
+    group_shape(1)
+}
+
+#[test]
+fn group_shape_two_required() {
+    group_shape(2)
+}
+
+#[test]
+fn declared_shape_of_an_explicit_primitive_result() {
+    let m = meaning("core.scalar/add@1").unwrap().bytes();
+    assert_eq!(tag(field(m, 10)), 0);
+    let reduction = sum(1, &[&sum(10, &[&unit(3)])]);
+    definition(&change(m, 10, &reduction)).unwrap();
+}

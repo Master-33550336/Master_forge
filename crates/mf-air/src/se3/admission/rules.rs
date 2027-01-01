@@ -172,7 +172,12 @@ pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
             )
         })
         .collect();
-    env.outputs = !sig.results.is_empty();
+    // A primitive group supplies no declared shape slot, even when its
+    // minimum is positive. Its ports are determined by the primitive.
+    env.outputs = matches!(
+        sig.results.first(),
+        Some(ResultRule::One(_) | ResultRule::Repeat(..))
+    );
     let numeric = field(m, 10);
     if tag(numeric) == 1 {
         env.expect(&decode::expr(arg(numeric, 0)), Int)?
