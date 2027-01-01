@@ -9,6 +9,7 @@ pub mod dyadic;
 pub mod error;
 pub mod id;
 pub mod object;
+pub mod records;
 pub mod segment;
 pub mod units;
 
