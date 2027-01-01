@@ -1975,3 +1975,80 @@ fn open_expectation_in_either_position_remains_independent() {
         }
     }
 }
+
+#[test]
+fn guard_sites_only_read_available_sources() {
+    let mut sig = producing_signature();
+    let ys = [array(&[Literal(2)])];
+    let first = sig.lengths[0][0].clone();
+    let mut second = first.clone();
+    let Source::Fresh(Fresh::Builtin { site, range, .. }) = &mut second else {
+        unreachable!()
+    };
+    *site = 1;
+    range.high = Some(Length(0));
+    sig.lengths.push(vec![second.clone()]);
+    let c = sig.bind(&[], &ys, &[], &open(0)).unwrap();
+    assert_eq!(c.run_with_fresh(&[], &[(1, 2), (0, 2)]), Ok(()));
+    assert_eq!(
+        c.run_with_fresh(&[], &[(0, 2), (1, 3)]),
+        Err(Stop::Fault(Fault::ShapeMismatch))
+    );
+    sig.lengths.swap(0, 1);
+    unbound(sig.bind(&[], &ys, &[], &open(0)));
+    sig.lengths.swap(0, 1);
+    sig.lengths[1][0] = first.clone();
+    unbound(sig.bind(&[], &ys, &[], &open(0)));
+    sig.lengths.truncate(1);
+    for invalid in 0..5 {
+        let mut source = first.clone();
+        let Source::Fresh(Fresh::Builtin {
+            site,
+            range,
+            inputs,
+            computation,
+            ..
+        }) = &mut source
+        else {
+            unreachable!()
+        };
+        match invalid {
+            0 => *site = 1,
+            1 => inputs.push(0),
+            2 => computation.clear(),
+            3 => range.high = Some(Length(0)),
+            _ => range.low = Length(0),
+        }
+        sig.lengths[0][0] = source;
+        unbound(sig.bind(&[], &ys, &[], &open(0)));
+    }
+}
+
+#[test]
+fn result_dependency_must_exist_on_entry_in_either_order() {
+    for swap in [false, true] {
+        let caller = fresh_child(vec![]).scope;
+        let mut sig = producing_signature();
+        sig.results.push(ResultRule::One(port(array(&[Length(1)]))));
+        let result = u64::from(!swap);
+        sig.lengths.push(vec![Source::Result {
+            port: result,
+            path: vec![0],
+        }]);
+        if swap {
+            sig.lengths.reverse();
+        }
+        let ys = [array(&[Length(0)]), array(&[Length(0)])];
+        let mut rows = caller.rows().unwrap();
+        unbound(
+            sig.bind(&[], &ys, &[], &caller)
+                .and_then(|c| rows.admit(&[], &ys, &[], &c)),
+        );
+        unbound(rows.finish());
+        let mut good = ys;
+        good[result as usize] = array(&[Literal(3)]);
+        let c = sig.bind(&[], &good, &[], &caller).unwrap();
+        rows.admit(&[], &good, &[], &c).unwrap();
+        rows.finish().unwrap();
+    }
+}
