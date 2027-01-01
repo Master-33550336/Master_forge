@@ -410,7 +410,7 @@ mod tests {
     }
 }
 #[cfg(test)]
-fn field_changed(b: &[u8], i: usize, replacement: &[u8]) -> Vec<u8> {
+pub(super) fn field_changed(b: &[u8], i: usize, replacement: &[u8]) -> Vec<u8> {
     let mut fields = items(b).collect::<Vec<_>>();
     fields[i] = replacement;
     tuple(&fields)
@@ -966,4 +966,4 @@ mod mutations {
 }
 
 #[cfg(test)]
-mod registration;
+pub(super) mod registration;

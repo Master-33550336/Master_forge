@@ -342,3 +342,6 @@ pub(super) fn stopping_rule(name: &str) -> Option<&'static str> {
 pub(super) fn body_record(k: &exchange::Key) -> Option<&'static Record> {
     definitions::REGISTERED.records.get(k)
 }
+
+#[cfg(test)]
+pub(super) use definitions::{expr as test_expression, instruction as test_instruction};

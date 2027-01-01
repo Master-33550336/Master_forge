@@ -4,7 +4,11 @@ use boundary::{sum, unit};
 
 use super::field_changed as change;
 
-fn exchange_for(m: &[u8], earlier: bool, unused: bool) -> (Vec<u8>, usize) {
+pub(in crate::se3::admission) fn exchange_for(
+    m: &[u8],
+    earlier: bool,
+    unused: bool,
+) -> (Vec<u8>, usize) {
     let meaning_record =
         Record::encode(Tag::Meaning, &items(m).skip(1).collect::<Vec<_>>()).unwrap();
     let zero = 0u64.to_le_bytes();
@@ -63,7 +67,7 @@ fn exchange_for(m: &[u8], earlier: bool, unused: bool) -> (Vec<u8>, usize) {
     };
     (bytes, offset)
 }
-fn refusal(m: &[u8], earlier: bool, unused: bool) -> (Error, usize) {
+pub(in crate::se3::admission) fn refusal(m: &[u8], earlier: bool, unused: bool) -> (Error, usize) {
     let (bytes, offset) = exchange_for(m, earlier, unused);
     let pin = Pin::new(PROFILE, Some(*schema()), Codec::Se3).unwrap();
     let error = read_regions(&bytes, &[pin], &Approvals::default()).unwrap_err();
@@ -79,7 +83,7 @@ pub(super) fn unsupported_at_row(m: &[u8]) {
     );
 }
 
-fn changed_builtin() -> Vec<u8> {
+pub(in crate::se3::admission) fn changed_builtin() -> Vec<u8> {
     let m = meaning("core.scalar/sqrt@1").unwrap().bytes();
     change(m, 12, &change(field(m, 12), 0, b"Different arithmetic"))
 }
@@ -164,7 +168,7 @@ fn computed_count_is_checked_before_the_use() {
     }
 }
 
-fn view(extent: i64, high: i64) -> Vec<u8> {
+pub(in crate::se3::admission) fn view(extent: i64, high: i64) -> Vec<u8> {
     // The only input has exactly two elements. The sole setting is its stride.
     let digit = sum(27, &[&int(extent), &sum(2, &[&0u64.to_le_bytes()])]);
     let group = sum(5, &[&unit(2), &tuple(&[&digit])]);

@@ -187,6 +187,104 @@ impl ProofReader {
 }
 
 #[cfg(test)]
+pub(super) fn vector(
+    c: &super::tests::vectors::Case,
+    all: &super::tests::vectors::Cases,
+) -> String {
+    use super::tests::vectors::{answer, expr, get};
+    use super::tests::{empty, plan};
+    let mut r = ProofReader::default();
+    let budget = get(c, "budget").parse().unwrap_or(4);
+    let official = wire::limit_named("proof_steps");
+    if c["test"] == "local continuation" {
+        let outcome = match c["continuation"] {
+            "success" => Some(Outcome {
+                events: budget,
+                answer: Ok(()),
+            }),
+            "failure" => Some(Outcome {
+                events: budget,
+                answer: Err(invalid()),
+            }),
+            "exhaustion" => None,
+            _ => unreachable!(),
+        };
+        let a = r.verdict(outcome, official, budget);
+        assert_eq!(r.larger, c["note"] != "null");
+        return answer(a);
+    }
+    let subject = &all[c["subject"]];
+    let sig = empty();
+    let n = expr(subject["repeat"]);
+    let mut p = plan(&sig);
+    p.repeat = Some(&n);
+    p.body = Some(1);
+    let compute = |cap| {
+        let mut meter = Meter { used: 0, cap };
+        let answer = match p.arity(&mut meter) {
+            Ok(()) => Ok(()),
+            Err(Stop::Check(_, e)) => Err(e),
+            Err(Stop::Exhausted) => return None,
+            Err(Stop::Excluded) => panic!(),
+        };
+        assert_eq!(meter.used, subject["events"].parse::<u64>().unwrap());
+        Some(Outcome {
+            events: meter.used,
+            answer,
+        })
+    };
+    let outcome = if get(c, "cache") == "cold" {
+        compute(budget)
+    } else {
+        let folder =
+            std::env::temp_dir().join(format!("mf-vector-{}-{}", std::process::id(), c["id"]));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("entry");
+        let subject_bytes = subject["repeat"].as_bytes();
+        let key = cache_key(subject_bytes, schema(), "reader", "order");
+        r.save(key, &path, compute(official).unwrap());
+        let lookup = match get(c, "change") {
+            "M byte" => cache_key(b"other", schema(), "reader", "order"),
+            "schema digest" => cache_key(subject_bytes, &[0; 32], "reader", "order"),
+            "reader version" => cache_key(subject_bytes, schema(), "next", "order"),
+            "traversal order" => cache_key(subject_bytes, schema(), "reader", "another"),
+            "truncated" => {
+                std::fs::write(&path, []).unwrap();
+                key
+            }
+            "wrong answer" => {
+                std::fs::write(
+                    &path,
+                    Outcome {
+                        events: 4,
+                        answer: Ok(()),
+                    }
+                    .bytes(&key),
+                )
+                .unwrap();
+                key
+            }
+            "absent" => {
+                std::fs::remove_file(&path).unwrap();
+                key
+            }
+            "" => key,
+            _ => unreachable!(),
+        };
+        let found = r.lookup(&lookup, &path);
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(found.is_none(), c.contains_key("rebuild"));
+        found.or_else(|| compute(budget))
+    };
+    let a = r.verdict(outcome, official, budget);
+    if r.undecided {
+        "undecided within budget".into()
+    } else {
+        answer(a)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

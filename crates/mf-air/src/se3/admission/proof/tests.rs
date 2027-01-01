@@ -22,7 +22,7 @@ fn yes() -> Expr {
 fn int_list(items: Vec<Expr>) -> Expr {
     List(ExprType::Int, items)
 }
-fn empty() -> Signature {
+pub(super) fn empty() -> Signature {
     Signature {
         elements: vec![],
         settings: vec![],
@@ -33,7 +33,7 @@ fn empty() -> Signature {
         children: ChildRule::Exactly(0),
     }
 }
-fn plan(sig: &Signature) -> Plan<'_> {
+pub(super) fn plan(sig: &Signature) -> Plan<'_> {
     Plan {
         sig,
         optional: BTreeSet::new(),
@@ -837,3 +837,5 @@ fn depth_and_event_boundaries_are_inclusive() {
     assert!(matches!(meter.charge(), Err(Stop::Exhausted)));
     assert_eq!(meter.used, cap);
 }
+
+pub(super) mod vectors;

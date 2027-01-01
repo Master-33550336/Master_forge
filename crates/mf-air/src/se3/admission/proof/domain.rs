@@ -426,6 +426,58 @@ impl Run<'_> {
 }
 
 #[cfg(test)]
+pub(super) fn vector(c: &super::tests::vectors::Case) -> String {
+    use super::tests::vectors::{array, get, stopped};
+    let start = get(c, "start").parse().unwrap_or(0);
+    let mut m = Meter {
+        cap: wire::limit_named("proof_steps"),
+        used: start,
+    };
+    let b = Bounds::new();
+    let mut r = Run::new(&mut m, &b, get(c, "mode") == "replay");
+    let result = if c["test"] == "constraint truth" {
+        let s = Span(0, 3);
+        r.lengths = vec![r.num(s, Dependency(0, s)), r.num(s, Dependency(1, s))];
+        let premise = super::tests::vectors::cases::condition(array(c["premises"])[0]);
+        let mut premises = vec![premise];
+        if array(c["premises"]).len() == 2 {
+            premises.push(Constraint::Equal(Dim::Literal(0), Dim::Literal(1)))
+        }
+        let x = Constraint::Conditioned {
+            left: Dim::Literal(0),
+            right: Dim::Literal(1),
+            premises,
+        };
+        let pred = r.predicate(&x).unwrap();
+        r.second(&x, &pred).unwrap();
+        r.truth_test(&pred)
+    } else {
+        let low = r.int(c["low"].parse().unwrap());
+        let high = c["high"].parse().ok().map(|x| r.int(x));
+        let range = RangeValues(low, high);
+        let value = if c["test"] == "range emptiness" {
+            r.empty(&range).map(|_| False)
+        } else {
+            let v = if c["N"].starts_with('[') {
+                let s = Span(2, 4);
+                r.num(s, Dependency(0, s))
+            } else {
+                r.int(c["N"].parse().unwrap())
+            };
+            r.member(&v, &range)
+        };
+        assert_eq!(m.used - start, c["pairs"].parse::<u64>().unwrap());
+        value
+    };
+    match result {
+        Ok(True) => "true".into(),
+        Ok(False) => "false".into(),
+        Ok(Unknown(_)) => "unknown".into(),
+        Err(e) => stopped::<()>(Err(e)),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

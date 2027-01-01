@@ -194,6 +194,10 @@ fn regions(exchange: &Exchange<'_>, program: bool) -> Result<BTreeMap<Digest, re
     check_regions(exchange, program, &mut ProofReader::default())
 }
 
+fn body_data_count<'a>(ports: impl Iterator<Item = &'a [u8]>) -> usize {
+    ports.filter(|p| tag(field(p, 0)) != 2).count()
+}
+
 fn check_regions(
     exchange: &Exchange<'_>,
     program: bool,
@@ -205,9 +209,7 @@ fn check_regions(
         let meaning = field(m, 13);
         let body = (tag(meaning) == 2).then(|| {
             let region = entries[&(Tag::Region, digest(arg(meaning, 0)))];
-            items(field(region, 7))
-                .filter(|y| tag(field(field(y, 0), 0)) != 2)
-                .count()
+            body_data_count(items(field(region, 7)).map(|y| field(y, 0)))
         });
         signatures.insert(
             d,

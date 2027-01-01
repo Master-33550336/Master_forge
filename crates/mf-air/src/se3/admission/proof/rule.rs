@@ -118,7 +118,7 @@ impl Run<'_> {
         }
         d.check(upper < size.span().0, invalid())
     }
-    fn emit(&mut self, args: &[Argument], rounds: Option<&Value>) -> Step<()> {
+    pub(super) fn emit(&mut self, args: &[Argument], rounds: Option<&Value>) -> Step<()> {
         for index in 0..rounds.map_or(1, |v| v.span().0) {
             if let Some(r) = rounds {
                 self.charge()?;

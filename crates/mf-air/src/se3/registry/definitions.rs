@@ -151,7 +151,7 @@ fn expr_type(s: &str) -> Vec<u8> {
         enumeration("expr_type", s)
     }
 }
-pub(super) fn expr(s: &str) -> Vec<u8> {
+pub(in crate::se3) fn expr(s: &str) -> Vec<u8> {
     if s == "declared" {
         return unit(3);
     }
@@ -182,7 +182,7 @@ fn argument(s: &str) -> Vec<u8> {
         sum(1, &[&boundary::dtype(element_type(a[0])), &expr(a[1])])
     }
 }
-fn instruction(name: &str, s: &str) -> Vec<u8> {
+pub(in crate::se3) fn instruction(name: &str, s: &str) -> Vec<u8> {
     match name {
         "let" => sum(0, &[&expr(s)]),
         "need" => {

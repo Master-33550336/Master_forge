@@ -751,6 +751,39 @@ fn reduction(
     frame(inputs, outputs, settings)?.reduction(rule)
 }
 #[cfg(test)]
+pub(super) fn test_visits(n: u64) -> Result<()> {
+    let mut m = Meter {
+        visits: n - 1,
+        ..Meter::default()
+    };
+    m.visit()
+}
+#[cfg(test)]
+pub(super) fn test_expression(e: &Expr) -> Result<()> {
+    frame(&[], &[], &[])?.eval(e).map(drop)
+}
+
+#[cfg(test)]
+pub(super) fn test_view(groups: Vec<Vec<(i64, i64)>>, source: &[Dim]) -> Result<()> {
+    let gs = groups
+        .into_iter()
+        .map(|group| {
+            List(
+                group
+                    .into_iter()
+                    .map(|(n, s)| Digit(Box::new(int(n)), Box::new(int(s))))
+                    .collect(),
+            )
+        })
+        .collect();
+    view(
+        &List(gs),
+        &List(source.iter().cloned().map(Number).collect()),
+    )
+    .map(drop)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
