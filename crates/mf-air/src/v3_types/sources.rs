@@ -8,7 +8,7 @@ pub struct RowSources<'a> {
     next: u64,
     constants: super::control::Constants,
     supplied: BTreeSet<u64>,
-    producers: BTreeMap<(u64, u64, Vec<u64>), u64>,
+    producers: BTreeMap<(u64, u64, Vec<u64>), (u64, u64)>,
 }
 impl Scope {
     pub fn rows(&self) -> Result<RowSources<'_>> {
@@ -62,7 +62,7 @@ impl RowSources<'_> {
             available(d)?;
         }
         for &(producer, k) in &checks.fresh {
-            if self.supplied.contains(&k) || new.insert(k, producer).is_some() {
+            if new.insert(k, producer).is_some() {
                 return Err(MULTIPLE.at(k, &[]));
             }
             let Some(Length::Fresh(range)) = self.scope.lengths.get(index(k)?) else {
@@ -81,7 +81,25 @@ impl RowSources<'_> {
                     && let Some(&producer) = new.get(k)
                 {
                     found.insert(*k);
-                    places.push(((self.next, i as u64, path.to_vec()), producer));
+                    if self.supplied.contains(k) {
+                        let mut sites = Vec::new();
+                        if let Some(((row, result, path), _)) =
+                            self.producers.iter().find(|(_, (_, slot))| slot == k)
+                        {
+                            sites.push(Source::Fresh(Fresh::Row {
+                                row: *row,
+                                result: *result,
+                                path: path.clone(),
+                            }));
+                        }
+                        sites.push(Source::Fresh(Fresh::Row {
+                            row: self.next,
+                            result: i as u64,
+                            path: path.to_vec(),
+                        }));
+                        return Err(MULTIPLE.at(*k, &sites));
+                    }
+                    places.push(((self.next, i as u64, path.to_vec()), (producer, *k)));
                 }
                 for k in d.variables()? {
                     if !self.supplied.contains(&k) && !new.contains_key(&k) {
@@ -119,6 +137,6 @@ impl RowSources<'_> {
     pub(super) fn producer(&self, row: u64, result: u64, path: &[u64]) -> Option<(u64, u64)> {
         self.producers
             .get(&(row, result, path.to_vec()))
-            .map(|&k| (row, k))
+            .map(|&(k, _)| (row, k))
     }
 }

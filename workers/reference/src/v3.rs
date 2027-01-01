@@ -285,14 +285,47 @@ impl TypedControl<'_> {
     ) -> Result<Vec<Tensor>> {
         self.execute(Some(caller), args, results, lengths, visit)
     }
-    fn execute(
+    /// A call can return data-dependent widths without a predicted
+    /// result type. Publish values and bindings together after all checks.
+    pub fn call_in(
+        &self,
+        caller: &Scope,
+        args: &[Tensor],
+        lengths: &[Option<i64>],
+        visit: impl FnOnce(&[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
+    ) -> Result<(Vec<Tensor>, VisitLengths)> {
+        if self.op != Control::Call {
+            return Err(InvalidProgram);
+        }
+        let checks = self.prepare(Some(caller), args, None, lengths)?;
+        self.call_results(&checks, args, lengths, visit)
+    }
+    fn call_results(
+        &self,
+        checks: &Checks,
+        args: &[Tensor],
+        lengths: &[Option<i64>],
+        visit: impl FnOnce(&[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
+    ) -> Result<(Vec<Tensor>, VisitLengths)> {
+        let mut produced = Vec::new();
+        let ys = visit(args, &mut produced)?;
+        let values = checks.return_values(lengths, &produced)?;
+        if ys.len() != self.outputs.len() {
+            return Err(ShapeMismatch);
+        }
+        for (p, y) in self.outputs.iter().zip(&ys) {
+            matches_port(p, &y.ty, &values, false)?;
+            y.check("result")?;
+        }
+        Ok((ys, values))
+    }
+    fn prepare(
         &self,
         caller: Option<&Scope>,
         args: &[Tensor],
-        results: &[Type],
+        results: Option<&[Type]>,
         lengths: &[Option<i64>],
-        mut visit: impl FnMut(usize, usize, &[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
-    ) -> Result<Vec<Tensor>> {
+    ) -> Result<Checks> {
         let control = self.op;
         let children = self.children;
         let checks = control
@@ -303,7 +336,9 @@ impl TypedControl<'_> {
                 "ProductTooLarge" | "LimitExceeded" => Budget,
                 _ => ShapeMismatch,
             })?;
-        if self.inputs.len() != args.len() || self.outputs.len() != results.len() {
+        if self.inputs.len() != args.len()
+            || results.is_some_and(|ys| self.outputs.len() != ys.len())
+        {
             return Err(ShapeMismatch);
         }
         let entry = checks.entry_values(lengths)?;
@@ -311,29 +346,40 @@ impl TypedControl<'_> {
             input(t)?;
             matches_port(p, &t.ty, &entry, false)?;
         }
-        for (p, t) in self.outputs.iter().zip(results) {
+        for (p, t) in self.outputs.iter().zip(results.into_iter().flatten()) {
             matches_port(p, t, &entry, true)?;
+        }
+        Ok(checks)
+    }
+    fn execute(
+        &self,
+        caller: Option<&Scope>,
+        args: &[Tensor],
+        results: &[Type],
+        lengths: &[Option<i64>],
+        mut visit: impl FnMut(usize, usize, &[Tensor], &mut Vec<(u64, i64)>) -> Result<Vec<Tensor>>,
+    ) -> Result<Vec<Tensor>> {
+        let control = self.op;
+        let children = self.children;
+        let checks = self.prepare(caller, args, Some(results), lengths)?;
+        if control == Control::Call {
+            let (ys, _) = self.call_results(&checks, args, lengths, |frame, produced| {
+                visit(0, 0, frame, produced)
+            })?;
+            verify(&ys, results)?;
+            return Ok(ys);
         }
         let mut enter = |i: usize, j, frame: &[Tensor], expected: &[Type]| {
             let child = checks.children.get(i).ok_or(InvalidProgram)?;
-            if control != Control::Call {
-                child.entry_values(lengths)?;
-            }
+            child.entry_values(lengths)?;
             let mut produced = Vec::new();
             let ys = visit(i, j, frame, &mut produced)?;
-            if control == Control::Call {
-                let values = checks.return_values(lengths, &produced)?;
-                for (p, t) in self.outputs.iter().zip(results) {
-                    matches_port(p, t, &values, false)?;
-                }
-            } else {
-                child.return_values(lengths, &produced)?;
-            }
+            child.return_values(lengths, &produced)?;
             verify(&ys, expected)?;
             Ok(ys)
         };
         let (c, s, axis, reverse) = match control {
-            Control::Call => return enter(0, 0, args, results),
+            Control::Call => unreachable!("call handled above"),
             Control::Switch | Control::Cond => {
                 let (selector, rest) = args.split_first().ok_or(ShapeMismatch)?;
                 let n = scalar(selector)?;
