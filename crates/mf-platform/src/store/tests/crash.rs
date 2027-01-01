@@ -1332,3 +1332,29 @@ fn record_registered_identity_checked_before_staging() {
     publication::assert_sync_count(Path::new("before stage"), 0);
     assert_unchanged(&mut s, Head::EMPTY, before);
 }
+
+#[test]
+fn record_registered_size_checked_before_staging() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut s = seeded(&root);
+    let a = candidate(0, None);
+    let spec = ObjectSpec {
+        kind: ObjectType::BLOB,
+        length: Bytes::new(8),
+        expected: a.1.lock,
+    };
+    let lock = s.put(spec, &b"registry"[..], spec.length).unwrap();
+    let _pin = s.pin(lock).unwrap();
+    s.db.execute(
+        "UPDATE object SET bytes=bytes+1 WHERE digest=?",
+        [a.1.lock.as_bytes()],
+    )
+    .unwrap();
+    let before = s.files.measure().unwrap();
+    publication::reset_events();
+    let err = publish_candidate(&mut s, Head::EMPTY, 71, "fixture", &a).unwrap_err();
+    assert_eq!(err.code.get(), 6011);
+    publication::assert_sync_count(Path::new("before stage"), 0);
+    assert_unchanged(&mut s, Head::EMPTY, before);
+}
