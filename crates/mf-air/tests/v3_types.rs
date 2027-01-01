@@ -2393,3 +2393,236 @@ fn receiving_ranges_cannot_reverse_child_dependencies_or_read_aliases() {
         unbound(caller.rows().unwrap().admit(&[], &ys, &[], &c));
     }
 }
+
+fn wrapper(inputs: &[Type], outputs: &[Type], exports: usize) -> Signature {
+    let mut sig = signature();
+    sig.operands = inputs
+        .iter()
+        .cloned()
+        .map(|ty| OperandRule::One(port(ty)))
+        .collect();
+    sig.results = outputs
+        .iter()
+        .cloned()
+        .map(|ty| ResultRule::One(port(ty)))
+        .collect();
+    if !inputs.is_empty() {
+        sig.lengths.push(vec![Source::Operand {
+            port: 0,
+            path: vec![0],
+        }]);
+    }
+    for i in 0..exports {
+        sig.lengths.push(vec![Source::Fresh(Fresh::Row {
+            row: 0,
+            result: i as u64,
+            path: vec![0],
+        })]);
+    }
+    sig
+}
+fn at_least_two(k: u64) -> Range {
+    Range {
+        low: Literal(2),
+        high: Some(Length(k)),
+    }
+}
+
+#[test]
+fn body_parameter_numbers_are_independent_of_signature_numbers() {
+    let b = Boundary {
+        parameters: vec![array(&[Length(0), Length(1)])],
+        yields: vec![array(&[Length(2)])],
+        scope: Scope {
+            lengths: vec![
+                Declaration::Open(None),
+                Declaration::Open(None),
+                Declaration::Fresh(at_least_two(1)),
+            ],
+            constraints: vec![],
+        },
+        entry: vec![],
+    };
+    let mut rows = b.scope.rows().unwrap();
+    let c = producing_signature()
+        .bind(&[], &b.yields, &[], &b.scope)
+        .unwrap();
+    rows.admit(&[], &b.yields, &[], &c).unwrap();
+    let sig = wrapper(&[array(&[Length(0), Length(0)])], &[array(&[Length(1)])], 1);
+    let ys = [array(&[Length(0)])];
+    for n in [1, 2] {
+        let args = [array(&[Literal(n), Literal(n)])];
+        let checked = sig.bind_body(&args, &ys, &[], &two_names(), &rows);
+        if n == 1 {
+            assert_eq!(checked.unwrap_err().reason, "empty range");
+        } else {
+            let c = checked.unwrap();
+            assert_eq!(c.run_with_fresh(&[], &[(1, 2)]), Ok(()));
+            assert_eq!(
+                c.run_with_fresh(&[], &[(1, 3)]),
+                Err(Stop::Fault(Fault::ShapeMismatch))
+            );
+        }
+    }
+}
+
+#[test]
+fn private_child_ranges_survive_a_body_even_on_an_unselected_arm() {
+    let xs = [array(&[Length(0)])];
+    let child = Boundary {
+        parameters: xs.to_vec(),
+        yields: xs.to_vec(),
+        scope: Scope {
+            lengths: vec![Declaration::Open(None), Declaration::Fresh(at_least_two(0))],
+            constraints: vec![],
+        },
+        entry: vec![],
+    };
+    let simple = Boundary {
+        scope: open(1),
+        parameters: xs.to_vec(),
+        yields: xs.to_vec(),
+        entry: vec![],
+    };
+    let caller = open(1);
+    let sig = wrapper(&xs, &xs, 0);
+    for (control, args, children) in [
+        (Control::Call, xs.to_vec(), vec![child.clone()]),
+        (
+            Control::Cond,
+            vec![tensor(DType::Bool, &[]), xs[0].clone()],
+            vec![simple, child],
+        ),
+    ] {
+        let c = control
+            .check_row(&args, &xs, &children, None, &caller)
+            .unwrap();
+        let mut rows = caller.rows().unwrap();
+        rows.admit(&args, &xs, &[], &c).unwrap();
+        for n in [2, 1] {
+            let actual = [array(&[Literal(n)])];
+            let result = sig.bind_body(&actual, &actual, &[], &open(0), &rows);
+            if n == 1 {
+                assert_eq!(result.unwrap_err().reason, "empty range")
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn two_body_exports_keep_the_producers_own_range() {
+    let sc = Scope {
+        lengths: vec![Declaration::Open(None), Declaration::Fresh(fresh_range(10))],
+        constraints: vec![],
+    };
+    let xs = [array(&[Length(0)])];
+    let ys = [array(&[Length(1)])];
+    let sig = wrapper(&xs, &ys, 1);
+    let mut builtin = sig.clone();
+    builtin.lengths[1] = vec![Source::Fresh(Fresh::Builtin {
+        computation: "count".into(),
+        inputs: vec![0],
+        range: at_least_two(0),
+        fault: Fault::IndexOutside,
+        guard: Guard::WithinRange,
+        site: 0,
+    })];
+    let mut rows = sc.rows().unwrap();
+    rows.admit(&xs, &ys, &[], &builtin.bind(&xs, &ys, &[], &sc).unwrap())
+        .unwrap();
+    let mut level = sc.rows().unwrap();
+    level
+        .admit(
+            &xs,
+            &ys,
+            &[],
+            &sig.bind_body(&xs, &ys, &[], &sc, &rows).unwrap(),
+        )
+        .unwrap();
+    let arg = [array(&[Literal(1)])];
+    for body in [&rows, &level] {
+        assert_eq!(
+            sig.bind_body(&arg, &xs, &[], &two_names(), body)
+                .unwrap_err()
+                .reason,
+            "empty range"
+        );
+    }
+    let c = sig
+        .bind_body(&[array(&[Literal(2)])], &xs, &[], &two_names(), &level)
+        .unwrap();
+    assert_eq!(
+        c.run_with_fresh(&[], &[(1, 1)]),
+        Err(Stop::Fault(Fault::IndexOutside))
+    );
+}
+
+#[test]
+fn explicit_returns_keep_named_faults_in_guard_site_order() {
+    let scope = two_names();
+    let ys = [array(&[Length(0)]), array(&[Length(1)])];
+    let sig = wrapper(&[], &ys, 2);
+    let mut builtin = sig.clone();
+    for (k, fault) in [Fault::IndexOutside, Fault::NotExact]
+        .into_iter()
+        .enumerate()
+    {
+        builtin.lengths[k] = vec![Source::Fresh(Fresh::Builtin {
+            computation: "count".into(),
+            inputs: vec![],
+            range: Range {
+                low: Literal(2),
+                high: Some(Literal(2)),
+            },
+            guard: Guard::WithinRange,
+            fault,
+            site: 1 - k as u64,
+        })];
+    }
+    let mut rows = scope.rows().unwrap();
+    let c = builtin.bind(&[], &ys, &[], &scope).unwrap();
+    rows.admit(&[], &ys, &[], &c).unwrap();
+    let out = sig.bind_body(&[], &ys, &[], &scope, &rows).unwrap();
+    for (a, b) in [(2, 2), (1, 2), (1, 1), (-1, -1), (2, 3)] {
+        let values = [(0, a), (1, b)];
+        assert_eq!(
+            out.run_with_fresh(&[], &values),
+            c.run_with_fresh(&[], &values)
+        );
+    }
+}
+#[test]
+fn a_wrapper_cannot_order_independent_call_results() {
+    let sc = two_names();
+    let ys = [array(&[Length(0)]), array(&[Length(1)])];
+    let child = Boundary {
+        yields: ys.to_vec(),
+        scope: sc.clone(),
+        ..Default::default()
+    };
+    let check = Control::Call
+        .check_row(&[], &ys, &[child], None, &sc)
+        .unwrap();
+    let mut rows = sc.rows().unwrap();
+    rows.admit(&[], &ys, &[], &check).unwrap();
+    let sig = wrapper(&[], &ys, 2);
+    for reverse in [false, true] {
+        let mut scope = sibling_scope();
+        if reverse {
+            scope.lengths = vec![
+                Declaration::Fresh(Range {
+                    low: Literal(0),
+                    high: Some(Length(1)),
+                }),
+                Declaration::Fresh(fresh_range(4)),
+            ];
+        }
+        let c = sig.bind_body(&[], &ys, &[], &scope, &rows).unwrap();
+        let mut outer = scope.rows().unwrap();
+        outer.admit(&[], &ys, &[], &c).unwrap();
+        outer.finish().unwrap();
+        assert_eq!(c.run_with_fresh(&[], &[(0, 2), (1, 2)]), Ok(()));
+    }
+}

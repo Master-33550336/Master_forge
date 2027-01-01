@@ -878,7 +878,7 @@ mod mutations {
         assert_eq!(checks.fresh, [(0, 0)]);
     }
 
-    fn check_internal_range(name: &str, rank: usize) {
+    fn check_internal_range(name: &str, rank: usize, nested: bool) {
         let m = meaning(name).unwrap().bytes();
         let sig = decode::signature(field(m, 4));
         let ty = |dims: Vec<Dim>| {
@@ -907,28 +907,40 @@ mod mutations {
                 high: Some(Dim::Length(0)),
             }),
         ];
-        let ys = [ty(vec![Dim::Length(1)])];
-        let mut rows = b.scope.rows().unwrap();
-        let c = Control::Call
-            .check_row(
-                &[],
-                &ys,
-                &[Boundary {
-                    yields: vec![ty(vec![Dim::Length(0)])],
-                    scope: Scope {
-                        lengths: vec![Length::Fresh(Range {
-                            low: Dim::Literal(0),
-                            high: None,
-                        })],
-                        constraints: vec![],
-                    },
-                    ..Default::default()
-                }],
-                None,
-                &b.scope,
-            )
-            .unwrap();
-        rows.admit(&[], &ys, &[], &c).unwrap();
+        let rows = if nested {
+            let child = b.clone();
+            b.scope.lengths.truncate(1);
+            let mut rows = b.scope.rows().unwrap();
+            let c = Control::Call
+                .check_row(&b.parameters, &b.yields, &[child], None, &b.scope)
+                .unwrap();
+            rows.admit(&b.parameters, &b.yields, &[], &c).unwrap();
+            rows
+        } else {
+            let ys = [ty(vec![Dim::Length(1)])];
+            let mut rows = b.scope.rows().unwrap();
+            let c = Control::Call
+                .check_row(
+                    &[],
+                    &ys,
+                    &[Boundary {
+                        yields: vec![ty(vec![Dim::Length(0)])],
+                        scope: Scope {
+                            lengths: vec![Length::Fresh(Range {
+                                low: Dim::Literal(0),
+                                high: None,
+                            })],
+                            constraints: vec![],
+                        },
+                        ..Default::default()
+                    }],
+                    None,
+                    &b.scope,
+                )
+                .unwrap();
+            rows.admit(&[], &ys, &[], &c).unwrap();
+            rows
+        };
         rows.finish().unwrap();
         summary.producers = rows.into_producers();
         let row = operation::Row {
@@ -952,10 +964,14 @@ mod mutations {
     }
     #[test]
     fn elementwise_body_uses_the_aligned_product_for_internal_ranges() {
-        check_internal_range("core.tensor/stop_gradient@1", 2);
+        for nested in [false, true] {
+            check_internal_range("core.tensor/stop_gradient@1", 2, nested);
+        }
     }
     #[test]
     fn table_body_uses_the_emitted_view_for_internal_ranges() {
-        check_internal_range("core.tensor/reshape@1", 2);
+        for nested in [false, true] {
+            check_internal_range("core.tensor/reshape@1", 2, nested);
+        }
     }
 }
