@@ -696,6 +696,7 @@ mod setting_tests {
                     &[],
                     std::slice::from_ref(&ty),
                     &[Some(result)],
+                    &mut Default::default(),
                 );
                 if len == 16 {
                     assert_eq!(check, Ok(false));

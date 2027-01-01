@@ -2305,3 +2305,139 @@ fn element_choices_of_an_unselected_child_restrict_its_caller() {
     program.regions[2].rows[1].operation = "core.scalar/add@1".into();
     refuse(&program, "Unsupported", "open program");
 }
+
+// The row itself can bind the two slots. Only later rows make their
+// equality impossible. All three constraints belong to the same region.
+fn check_part_equality(op: &str) {
+    use mf_air::v3_types::*;
+    use se3::Input::Parameter;
+    let x = variable_port(0);
+    let y = variable_port(1);
+    let vector = |mut p: Port, n| {
+        let Type::Tensor(_, axes) = &mut p.ty else {
+            unreachable!()
+        };
+        axes.push(Axis {
+            dim: Dim::Literal(n),
+            role: AxisRole::None,
+        });
+        p
+    };
+    let state = |p: &Port| Port {
+        ty: Type::State(Box::new(p.ty.clone())),
+        ..p.clone()
+    };
+    let mut r = identity(x.clone());
+    r.parameters.push(y.clone());
+    let (inputs, result) = match op {
+        "core.tensor/stack@1" => (vec![Parameter(0), Parameter(1)], vector(y.clone(), 2)),
+        "core.tensor/index@1" => {
+            r.parameters
+                .extend([vector(x.clone(), 2), scalar(DType::I64)]);
+            (vec![Parameter(2), Parameter(3)], y.clone())
+        }
+        "core.ctrl/state_read@1" => {
+            r.parameters.push(state(&x));
+            (vec![Parameter(2)], y.clone())
+        }
+        "core.ctrl/state_out@1" => {
+            r.parameters.push(state(&x));
+            (vec![Parameter(2), Parameter(1)], state(&y))
+        }
+        _ => unreachable!(),
+    };
+    r.rows.push(se3::Node {
+        operation: op.into(),
+        inputs,
+        results: vec![result],
+        ..Default::default()
+    });
+    let mut program = se3::Program { regions: vec![r] };
+    refuse(&program, "Unsupported", "open program");
+    let rows = &mut program.regions[0].rows;
+    rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![Parameter(0)],
+        results: vec![x],
+        ..Default::default()
+    });
+    rows.push(se3::Node {
+        operation: "core.scalar/mod@1".into(),
+        inputs: vec![Parameter(1); 2],
+        results: vec![y],
+        ..Default::default()
+    });
+    refuse(&program, "Unsupported", "element type");
+}
+#[test]
+fn element_equality_stack() {
+    check_part_equality("core.tensor/stack@1")
+}
+#[test]
+fn element_equality_index() {
+    check_part_equality("core.tensor/index@1")
+}
+#[test]
+fn element_equality_state_read() {
+    check_part_equality("core.ctrl/state_read@1")
+}
+#[test]
+fn element_equality_state_out() {
+    check_part_equality("core.ctrl/state_out@1")
+}
+
+#[test]
+fn element_equality_scan_carry() {
+    use mf_air::v3_types::*;
+    use se3::Input::{Parameter, Result};
+    let x = variable_port(0);
+    let y = variable_port(1);
+    let mut child = identity(x.clone());
+    child.parameters.push(y.clone());
+    child.yields[0] = (y.clone(), Parameter(1));
+    let mut parent = identity(x.clone());
+    let mut seq = y.clone();
+    let Type::Tensor(_, axes) = &mut seq.ty else {
+        unreachable!()
+    };
+    axes.push(Axis {
+        dim: Dim::Literal(1),
+        role: AxisRole::None,
+    });
+    parent.parameters.push(seq);
+    let one = Some(Setting::Number(DType::U64, 1u64.to_le_bytes().to_vec()));
+    parent.rows.push(se3::Node {
+        operation: "core.ctrl/scan@1".into(),
+        children: vec![0],
+        inputs: vec![Parameter(0), Parameter(1)],
+        results: vec![y.clone()],
+        attributes: Attributes {
+            settings: vec![
+                one.clone(),
+                one,
+                Some(Setting::Number(DType::U8, vec![0])),
+                Some(Setting::Number(DType::Bool, vec![0])),
+            ],
+            instance: None,
+        },
+    });
+    parent.rows.push(se3::Node {
+        operation: "core.scalar/sqrt@1".into(),
+        inputs: vec![Parameter(0)],
+        results: vec![x],
+        ..Default::default()
+    });
+    parent.rows.push(se3::Node {
+        operation: "core.scalar/mod@1".into(),
+        inputs: vec![Result(0, 0); 2],
+        results: vec![y],
+        ..Default::default()
+    });
+    refuse(
+        &se3::Program {
+            regions: vec![child, parent],
+        },
+        "Unsupported",
+        "element type",
+    );
+}

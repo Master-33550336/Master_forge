@@ -11,9 +11,46 @@ pub(super) struct Row<'a> {
     pub body: Option<&'a Summary>,
 }
 
-fn same(x: &Type, y: &Type) -> Result<bool> {
+fn precision_matches(a: &Precision, b: &Precision, choices: &mut Choices) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.floor != b.floor
+        || a.unit != b.unit
+        || matches!(
+            (a.element, b.element),
+            (Element::Concrete(_), Element::Concrete(_))
+        )
+    {
+        return false;
+    }
+    choices.equal(a.element, b.element);
+    true
+}
+
+// State parts must agree exactly, including axis roles. Only an element
+// slot can be specialised, and tuple nesting must still match.
+fn exact(x: &Type, y: &Type, choices: &mut Choices) -> bool {
+    let mut pairs = vec![(x, y)];
+    while let Some((a, b)) = pairs.pop() {
+        match (a, b) {
+            (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
+                pairs.extend(xs.iter().zip(ys).rev())
+            }
+            (Type::Tensor(p, xs), Type::Tensor(q, ys))
+                if xs == ys && precision_matches(p, q, choices) => {}
+            _ if a == b => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn same(x: &Type, y: &Type, choices: &mut Choices) -> Result<bool> {
     match (x, y) {
-        (Type::Tensor(a, xs), Type::Tensor(b, ys)) if a == b && xs.len() == ys.len() => {
+        (Type::Tensor(a, xs), Type::Tensor(b, ys))
+            if precision_matches(a, b, choices) && xs.len() == ys.len() =>
+        {
             let mut stop = false;
             for (a, b) in xs.iter().zip(ys) {
                 match a.dim.compare(&b.dim)? {
@@ -24,13 +61,14 @@ fn same(x: &Type, y: &Type) -> Result<bool> {
             }
             Ok(stop)
         }
+        (Type::State(a), Type::State(b)) if exact(a, b, choices) => Ok(false),
         _ if x == y => Ok(false),
         (Type::State(_), _) | (_, Type::State(_)) => Err(state()),
         _ => Err(shape()),
     }
 }
 
-fn stack(inputs: &[Type], result: &Type) -> Result<bool> {
+fn stack(inputs: &[Type], result: &Type, choices: &mut Choices) -> Result<bool> {
     fn tensor(ty: &Type) -> Result<(&Precision, &[Axis])> {
         match ty {
             Type::Tensor(p, axes) => Ok((p, axes)),
@@ -56,14 +94,14 @@ fn stack(inputs: &[Type], result: &Type) -> Result<bool> {
     };
     for input in rest {
         let (p, other) = tensor(input)?;
-        if p != precision {
+        if !precision_matches(p, precision, choices) {
             return Err(shape());
         }
         compare_axes(other)?;
     }
 
     let (p, output) = tensor(result)?;
-    if p != precision {
+    if !precision_matches(p, precision, choices) {
         return Err(shape());
     }
     let (count, tail) = output.split_first().ok_or_else(shape)?;
@@ -81,6 +119,7 @@ pub(super) fn special(
     inputs: &[Type],
     outputs: &[Type],
     settings: &[Option<Setting>],
+    choices: &mut Choices,
 ) -> Result<bool> {
     let mut open = false;
     match op {
@@ -97,7 +136,7 @@ pub(super) fn special(
                     if matches!(result, Type::State(_)) {
                         return Err(state());
                     }
-                    if result != part {
+                    if !exact(result, part, choices) {
                         return Err(shape());
                     }
                 }
@@ -106,9 +145,9 @@ pub(super) fn special(
                     return Err(count());
                 }
                 for (a, b) in parts.into_iter().zip(&inputs[1..]) {
-                    open |= same(a, b)?
+                    open |= same(a, b, choices)?
                 }
-                open |= same(&inputs[0], &outputs[0])?
+                open |= same(&inputs[0], &outputs[0], choices)?
             }
         }
         "index" => {
@@ -116,9 +155,13 @@ pub(super) fn special(
                 return Err(shape());
             };
             let rest = axes.get(1..).ok_or_else(|| error("AxisMissing", "axis"))?;
-            open |= same(&Type::Tensor(p.clone(), rest.to_vec()), &outputs[0])?;
+            open |= same(
+                &Type::Tensor(p.clone(), rest.to_vec()),
+                &outputs[0],
+                choices,
+            )?;
         }
-        "stack" => open = stack(inputs, &outputs[0])?,
+        "stack" => open = stack(inputs, &outputs[0], choices)?,
         "const" => {
             let bits = match &settings[0] {
                 Some(Setting::Literal(b)) => Some(b.as_slice()),
@@ -264,7 +307,7 @@ impl Row<'_> {
                 }
                 stops.always |= checks.can_stop();
             } else {
-                stops.always |= special(name, args, results, self.settings)?
+                stops.always |= special(name, args, results, self.settings, choices)?
             }
             match registry::stopping_rule(text(arg(rule, 0))).ok_or_else(unsupported)? {
                 "0" => (),
