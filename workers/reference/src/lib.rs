@@ -16,6 +16,7 @@ mod ops;
 mod random;
 mod run;
 mod types;
+pub mod v3;
 pub use mf_wire::record::ElementType as Element;
 pub use numbers::{arithmetic, exp};
 pub use random::{PathStep, block, blocks, derive};
@@ -40,6 +41,7 @@ pub enum Error {
     NotPermutation,
     ElementCount,
     LoopBoundExceeded,
+    SwitchIndexOutside,
     WrongArithmetic,
     InvalidProgram,
     Budget,
@@ -60,6 +62,7 @@ impl Error {
             NotPermutation => "NotPermutation",
             ElementCount => "ElementCount",
             LoopBoundExceeded => "LoopBoundExceeded",
+            SwitchIndexOutside => "SwitchIndexOutside",
             WrongArithmetic => "WrongArithmetic",
             InvalidProgram => "InvalidProgram",
             Budget => "Budget",

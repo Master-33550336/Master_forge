@@ -252,7 +252,7 @@ fn same(b: bool) -> Result<()> {
     if b { Ok(()) } else { Err(ShapeMismatch) }
 }
 /// The name of the element in the registry.
-fn dtype(e: Element) -> Result<DType> {
+pub(super) fn dtype(e: Element) -> Result<DType> {
     use Element as E;
     Ok(match e {
         E::Bool => DType::Bool,
