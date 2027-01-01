@@ -100,6 +100,93 @@ class WorkerChecks(unittest.TestCase):
         )
         self.check("workers", "test_answer", False)
 
+    def test_concrete_inherited_cases(self):
+        path = self.root / "workers/import/test_cases.py"
+        path.parent.mkdir(parents=True)
+        cases = (
+            "import unittest\n"
+            "class CheckResult:\n"
+            "    def test_value(self): self.assertEqual(self.value, 1)\n"
+            "class First(CheckResult, unittest.TestCase): value = 1\n"
+            "class Second(CheckResult, unittest.TestCase):\n"
+            "    value = 2\n"
+        )
+        for extra, reason in [
+            ("def load_tests(loader, tests, pattern):\n"
+             "    return loader.loadTestsFromTestCase(First)\n", "load_tests"),
+            ("    def run(self, result): return result\n", "Second.test_value"),
+            ("", "2 != 1"),
+        ]:
+            with self.subTest(reason=reason):
+                path.write_text(cases + extra)
+                self.check("workers", reason, False)
+        path.write_text(cases.replace("value = 2", "value = 1"))
+        self.check("workers", "Ran 2 tests", True)
+
+    def test_factory_binding_beside_a_passing_case(self):
+        path = self.root / "workers/import/test_cases.py"
+        path.parent.mkdir(parents=True)
+        source = (
+            "import unittest\nclass Good(unittest.TestCase):\n    def test_ok(self): pass\n"
+            "def check_sum(a, b, expected):\n"
+            "    def check(): assert a + b == expected\n"
+            "    return check\n"
+        )
+        for prefix in ("", "class TestMore:\n    "):
+            with self.subTest(prefix=prefix):
+                path.write_text(source + prefix + "test_zero = check_sum(0, 0, 1)\n")
+                self.check("workers", "test_zero", False)
+
+    def test_shadowed_and_uncollected_methods(self):
+        path = self.root / "workers/data/test_bindings.py"
+        path.parent.mkdir(parents=True)
+        for source in [
+            "class Good(unittest.TestCase):\n"
+            "    def test_value(self): self.fail()\n"
+            "    test_value = lambda self: None\n",
+            "class TestParent:\n"
+            "    value = False\n"
+            "    def test_value(self): assert self.value\n"
+            "class Good(TestParent, unittest.TestCase): value = True\n",
+            "class Good(unittest.TestCase):\n"
+            "    def test_ok(self): pass\n"
+            "    class Nested(unittest.TestCase):\n"
+            "        def test_value(self): self.fail()\n",
+        ]:
+            with self.subTest(source=source):
+                path.write_text("import unittest\n" + source)
+                self.check("workers", "test_value", False)
+
+    def test_async_body_must_run(self):
+        path = self.root / "workers/data/test_async.py"
+        path.parent.mkdir(parents=True)
+        source = (
+            "import unittest\nfrom contextlib import contextmanager\n"
+            "@contextmanager\ndef setup_context(): yield\n"
+            "class Data(unittest.IsolatedAsyncioTestCase):\n"
+        )
+        body = "    async def test_answer(self): self.fail('async case ran')\n"
+        path.write_text(source + body)
+        self.check("workers", "async case ran", False)
+        path.write_text(source + "    @setup_context()\n" + body)
+        self.check("workers", "test_answer", False)
+
+    def test_unawaited_coroutines(self):
+        path = self.root / "workers/data/test_async.py"
+        path.parent.mkdir(parents=True)
+        source = (
+            "import unittest\nheld = []\nasync def answer(): assert False\n"
+            "class Data(unittest.IsolatedAsyncioTestCase):\n"
+        )
+        for body, reason in [
+            ("def test_return(self): held.append(answer()); return held[0]", "test_return"),
+            ("async def test_return(self): held.append(answer()); return held[0]", "test_return"),
+            ("def test_drop(self): answer()", "never awaited"),
+        ]:
+            with self.subTest(body=body):
+                path.write_text(source + "    " + body + "\n")
+                self.check("workers", reason, False)
+
     def test_decorated_and_async_unittest_cases(self):
         path = self.root / "workers/import/tests/test_ok.py"
         path.parent.mkdir(parents=True)

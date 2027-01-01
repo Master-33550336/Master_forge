@@ -1,5 +1,6 @@
 """Offline worker test discovery and Lean project checks for xtask."""
 import ast
+from functools import wraps
 import inspect
 import os
 from pathlib import Path
@@ -25,31 +26,90 @@ def workers():
             print(f"{root} not checked: no tests yet", flush=True)
             continue
         # Isolate each root. Modules in both workers can have the same name.
-        subprocess.run([sys.executable, "-B", Path(__file__).resolve(), "suite"],
-                       cwd=root, check=True)
+        # Watch stderr through interpreter shutdown. A discarded coroutine may
+        # warn only when its last reference goes away, after unittest said OK.
+        command = [sys.executable, "-B", "-Walways::RuntimeWarning", Path(__file__).resolve(), "suite"]
+        with subprocess.Popen(command, cwd=root, stderr=subprocess.PIPE) as process:
+            unawaited = False
+            for line in process.stderr:
+                sys.stderr.buffer.write(line)
+                if b"RuntimeWarning:" in line and b"never awaited" in line:
+                    unawaited = True
+            if process.wait():
+                sys.exit(f"{root}: Worker checks failed. Check the test output.")
+            if unawaited:
+                sys.exit(f"{root}: A coroutine was never awaited. Await it in an async test.")
 
 
-def test_definitions(path):
-    # Include module functions and class methods, but not local helpers.
-    definitions = {}
-
+def check_declarations(path, module, covered):
+    # Guard against shadowed or unreachable definitions. Only the loader
+    # supplies test identities, including inherited and dynamic methods.
     class Visitor(ast.NodeVisitor):
+        owner = module
+
+        def visit_ClassDef(self, node):
+            outer = self.owner
+            self.owner = getattr(outer, node.name, None)
+            self.generic_visit(node)
+            self.owner = outer
+
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Store) and (self.owner, node.id) in seen:
+                sys.exit(f"{path}:{node.lineno}: {node.id} was replaced. Keep the original test.")
+
         def visit_FunctionDef(self, node):
-            if node.name.startswith("test"):
-                first = (node.decorator_list or [node])[0]
-                definitions[first.lineno] = node.name
+            if not node.name.startswith("test"):
+                return
+            key = (self.owner, node.name)
+            if key in seen:
+                sys.exit(f"{path}:{node.lineno}: {node.name} is shadowed. Give each test a unique name.")
+            if key not in covered:
+                sys.exit(f"{path}:{node.lineno}: {node.name} did not run. Use a unittest.TestCase method.")
+            seen.add(key)
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
+    seen = set()
     Visitor().visit(ast.parse(path.read_bytes(), filename=str(path)))
-    return definitions
+
+
+def track_method(test, path, pending):
+    name = test._testMethodName
+    method = getattr(test, name)
+    key = unittest.TestCase.id(test)
+    if key in pending:
+        sys.exit(f"{path}: {key} collected twice. Use distinct test names.")
+    pending.add(key)
+
+    def check(value):
+        if inspect.isawaitable(value) or inspect.isgenerator(value) or inspect.isasyncgen(value):
+            if inspect.iscoroutine(value):
+                value.close()
+            pending.add(key)
+            raise AssertionError(
+                f"{path}: {key} returned an awaitable or generator. Run the body in the test."
+            )
+        return value
+
+    # Preserve unittest's async dispatch and skip/expected-failure decorators.
+    if inspect.iscoroutinefunction(method) and isinstance(test, unittest.IsolatedAsyncioTestCase):
+        @wraps(method)
+        async def run():
+            pending.remove(key)
+            return check(await method())
+    else:
+        @wraps(method)
+        def run():
+            pending.remove(key)
+            return check(method())
+
+    setattr(test, name, run)
 
 
 def suite():
     # Discovery only descends into packages. Start again at each directory
     # separated from its parent by a missing __init__.py.
     files = test_files(Path.cwd())
-    missing = {path: test_definitions(path) for path in files}
     roots = {Path.cwd()}
     for path in files:
         root = path.parent
@@ -57,28 +117,47 @@ def suite():
             root = root.parent
         roots.add(root)
 
-    class Result(unittest.TextTestResult):
-        def startTest(self, test):
-            super().startTest(test)
-            # Importing a file does not mean unittest ran each test in it.
-            method = inspect.unwrap(getattr(test, test._testMethodName, None))
-            code = getattr(method, "__code__", None)
-            if not code or inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method):
-                return
-            if inspect.iscoroutinefunction(method) and not isinstance(test, unittest.IsolatedAsyncioTestCase):
-                return
-            path = Path(code.co_filename).absolute()
-            files.discard(path)
-            if path in missing:
-                missing[path].pop(code.co_firstlineno, None)
+    pending = set()
 
-    tests = unittest.TestSuite(unittest.TestLoader().discover(str(root)) for root in sorted(roots))
-    result = unittest.TextTestRunner(resultclass=Result).run(tests)
+    class Loader(unittest.TestLoader):
+        def loadTestsFromModule(self, module, *, pattern=None):
+            path = Path(module.__file__).absolute()
+            if getattr(module, "load_tests", None) is not None:
+                sys.exit(f"{path}: Remove load_tests so every unittest case is collected.")
+            tests = super().loadTestsFromModule(module, pattern=pattern)
+            covered = set()
+            for cases in tests:
+                for test in cases:
+                    track_method(test, path, pending)
+                    # An inherited method covers the mixin that supplied it.
+                    for cls in type(test).__mro__:
+                        covered.add((cls, test._testMethodName))
+                        if test._testMethodName in vars(cls):
+                            break
+
+            for name, obj in vars(module).items():
+                if not isinstance(obj, type):
+                    if name.startswith("test") and callable(obj):
+                        sys.exit(f"{path}: {name} did not run. Use a unittest.TestCase method.")
+                    continue
+                if obj.__module__ != module.__name__ and not name.startswith("Test"):
+                    continue
+                standalone = name.startswith("Test") and not issubclass(obj, unittest.TestCase)
+                for method in self.getTestCaseNames(obj):
+                    if standalone or (obj, method) not in covered:
+                        sys.exit(f"{path}: {name}.{method} did not run. Use a unittest.TestCase method.")
+            if path in files:
+                check_declarations(path, module, covered)
+                if covered:
+                    files.remove(path)
+            return tests
+
+    tests = unittest.TestSuite(Loader().discover(str(root)) for root in sorted(roots))
+    result = unittest.TextTestRunner().run(tests)
     if not result.wasSuccessful() or result.skipped:
         sys.exit("Worker test failed or skipped. Check the test output.")
-    for path, definitions in sorted(missing.items()):
-        for line, name in definitions.items():
-            sys.exit(f"{path}:{line}: {name} did not run. Use a unittest.TestCase method.")
+    if pending:
+        sys.exit(f"{min(pending)} did not run. Use the standard unittest runner.")
     if files:
         sys.exit(f"Test file not discovered: {min(files)}. Supply a runnable unittest.TestCase.")
     if not result.testsRun:
