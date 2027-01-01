@@ -12,6 +12,21 @@ fn shape(s: &str) -> Vec<Dim> {
         .map(|x| Dim::Literal(x.parse().unwrap()))
         .collect()
 }
+fn specialize(sig: &Signature, formal: &Type, dims: &[Dim]) -> Type {
+    let Type::Tensor(precision, axes) = formal else {
+        panic!()
+    };
+    assert_eq!(axes.len(), dims.len());
+    let mut precision = precision.clone();
+    if let Element::Variable(i) = precision.element {
+        precision.element = Element::Concrete(sig.elements[i as usize].domain[0]);
+    }
+    let mut axes = axes.clone();
+    for (axis, dim) in axes.iter_mut().zip(dims) {
+        axis.dim = dim.clone();
+    }
+    Type::Tensor(precision, axes)
+}
 fn weights(c: &Case) -> Result<()> {
     let record = meaning(c["base"]).unwrap();
     assert_eq!(
@@ -29,9 +44,18 @@ fn weights(c: &Case) -> Result<()> {
         .collect::<Vec<_>>();
     let inputs = array(c["operands"])
         .iter()
-        .map(|v| tensor(&shape(v)))
+        .zip(&sig.operands)
+        .map(|(v, formal)| {
+            let OperandRule::One(p) = formal else {
+                panic!()
+            };
+            specialize(&sig, &p.ty, &shape(v))
+        })
         .collect::<Vec<_>>();
-    let outputs = [tensor(&shape(c["declared"]))];
+    let ResultRule::One(p) = &sig.results[0] else {
+        panic!()
+    };
+    let outputs = [specialize(&sig, &p.ty, &shape(c["declared"]))];
     let row = operation::Row {
         m,
         sig: &sig,
@@ -42,7 +66,19 @@ fn weights(c: &Case) -> Result<()> {
     let mut reader = ProofReader::default();
     reader.set_budget(Some(0));
     check(m, &sig, Some(1), &mut reader)?;
-    table::expand(&row, &inputs, &outputs, &mut Checks::default()).map(drop)
+    let mut checks = sig.bind(&inputs, &outputs, &settings, &Scope::default())?;
+    let actual = table::expand(&row, &inputs, &outputs, &mut checks).map(drop);
+    let products = array(c["products"]);
+    let first = products
+        .iter()
+        .position(|x| x.parse::<u128>().unwrap() > i64::MAX as u128);
+    let place = table::test_weight_products(&row, &inputs, &outputs);
+    assert_eq!(place, first);
+    assert_eq!(
+        place.map(|i| ["first product", "second product"][i]),
+        c.get("place").copied().filter(|s| *s != "null")
+    );
+    actual
 }
 fn split(c: &Case) -> Result<()> {
     let m = meaning("core.key/rng_split@1").unwrap().bytes();
@@ -77,17 +113,32 @@ fn count_row(c: &Case) -> Result<()> {
         .filter(|s| **s != "null")
         .map(|s| encoded(s));
     let m = rule(reshape(), &[sum(4, &[&option(e.as_deref()), &tuple(&[])])]);
+    // A local-boundary row starts at step five. Supply its actual references
+    // and scope, including a missing port that step six must not inspect.
     let mut sig = empty();
+    sig.settings.push(SettingType::Length(0));
+    sig.lengths.push(vec![Source::Setting(0)]);
+    sig.operands.push(operand(&[]));
     sig.results.push(match get(c, "repeat") {
         "" | "null" => ResultRule::One(port(&[])),
         v => ResultRule::Repeat(port(&[]), expr(v)),
     });
+    let scope = Scope {
+        lengths: vec![Length::Open(c.get("lower").map(|v| Range {
+            low: Dim::Literal(v.parse().unwrap()),
+            high: None,
+        }))],
+        constraints: vec![],
+    };
     let setting = if let Some(fixed) = c.get("fixed") {
         Dim::Literal(array(fixed)[0].parse().unwrap())
     } else {
         Dim::Length(0)
     };
-    let settings = [Some(Setting::Length(setting))];
+    let value = sum(3, &[&Projection::default().dim(&setting, 1)?]);
+    let attr = tuple(&[&tuple(&[&option(Some(&value))]), &unit(0)]);
+    let m = change(&m, 5, &tuple(&[&unit(0)]));
+    let settings = settings::check(&m, &sig, &attr, &[], &scope, &[], false)?;
     let row = operation::Row {
         m: &m,
         sig: &sig,
@@ -95,40 +146,77 @@ fn count_row(c: &Case) -> Result<()> {
         body: None,
         children: vec![],
     };
-    row.counts(0, get(c, "declared").parse().unwrap_or(1))
+    let k = u64::from(get(c, "dangling_operand") == "true");
+    let param = Record::parameter(0, &port(&[]))?;
+    let refs = tuple(&[&tuple(&[&unit(1), param.digest(), &k.to_le_bytes()])]);
+    let result = row.counts(
+        items(&refs).count(),
+        get(c, "declared").parse().unwrap_or(1),
+    );
+    let mut place = None;
+    for (site, count) in [("repeat", get(c, "repeat")), ("emit", get(c, "emit_count"))] {
+        if !matches!(count, "" | "null")
+            && let Err(e) = table::arity(&expr(count), &settings)
+        {
+            assert_eq!(result, Err(e));
+            place = Some(site);
+            break;
+        }
+    }
+    assert_eq!(place, c.get("place").copied());
+    if result.is_ok() {
+        assert_eq!(k, 0);
+    }
+    result
 }
 
 fn limited(c: &Case) -> Result<()> {
-    let mut sig = empty();
-    sig.elements.push(ElementVariable {
-        domain: vec![DType::F64, DType::F32],
-        unit_class: None,
-    });
-    sig.lengths.push(vec![Source::Operand {
-        port: 0,
-        path: vec![0],
-    }]);
-    sig.operands.push(operand(&[Dim::Length(0)]));
-    sig.results.push(ResultRule::One(port(&[Dim::Length(0)])));
-    sig.constraints
-        .push(Constraint::Divisible(Dim::Length(0), 2));
-    let m = rule(
-        reshape(),
-        &[
-            registry::test_instruction(
-                "need",
-                "equal(at(shape(0), int(0)), int(6)) else AxisMissing",
-            ),
-            registry::test_instruction("gives", "shape(0)"),
-            registry::test_instruction(
-                "emit",
-                "none [view(0, list(list(digit), [list(digit, [digit(at(shape(0), int(0)), int(1))])]))]",
-            ),
-        ],
-    );
+    // The worked fixture's plain(a: E[N]) -> a is the published copy body.
+    let zero = 0u64.to_le_bytes();
+    let element = tuple(&[&tuple(&[&unit(0), &unit(1)]), &unit(0)]);
+    let mut p = port(&[Dim::Length(0)]);
+    let Type::Tensor(precision, _) = &mut p.ty else {
+        unreachable!()
+    };
+    precision.element = Element::Variable(0);
+    let mut projection = Projection::default();
+    let ports = tuple(&[&sum(0, &[&projection.port(&p)?])]);
+    let sources = tuple(&[&tuple(&[&sum(0, &[&zero, &tuple(&[&zero])])])]);
+    let constraints = projection.set(&[Constraint::Divisible(Dim::Length(0), 2)])?;
+    let sig = tuple(&[
+        &tuple(&[&element]),
+        &ports,
+        &ports,
+        &zero,
+        &sources,
+        &constraints,
+        &sum(0, &[&zero]),
+    ]);
+    let m = change(&change(reshape(), 1, b"mf.test"), 2, b"limited");
+    let m = change(&change(&m, 4, &sig), 7, &unit(0));
+    let fixture = include_str!("../../../../../../../../schemas/air-se3/examples-v1.txt")
+        .split_once("  definition mf.test/limited@1")
+        .unwrap()
+        .1
+        .split_once("  body plain")
+        .unwrap()
+        .0;
+    let inst = fixture
+        .lines()
+        .filter_map(|s| s.trim().split_once(' '))
+        .filter(|(k, _)| matches!(*k, "need" | "gives" | "emit"))
+        .map(|(k, v)| registry::test_instruction(k, v))
+        .collect::<Vec<_>>();
+    let m = rule(&m, &inst);
     if c["test"] == "definition" {
-        return check(&m, &sig, Some(1), &mut ProofReader::default());
+        assert_eq!(
+            wire::limit_named("proof_steps"),
+            c["limit"].parse::<u64>().unwrap()
+        );
+        return claims::checked_definition(&m, Some(1), &mut ProofReader::default()).map(drop);
     }
+    let sig = decode::signature(field(&m, 4));
+    assert_eq!(c["dtype"], "f32");
     let inputs = [tensor(&shape(array(c["operands"])[0]))];
     let outputs = [tensor(&shape(c["declared"]))];
     let mut checks = sig.bind(&inputs, &outputs, &[], &Scope::default())?;

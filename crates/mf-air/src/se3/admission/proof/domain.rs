@@ -540,6 +540,10 @@ pub(super) fn vector(c: &super::tests::vectors::Case) -> String {
             };
             r.member(&v, &range)
         };
+        if matches!(value, Err(Stop::Exhausted)) {
+            assert!(range.1.is_some());
+            assert_eq!(if m.used == start { "lower" } else { "upper" }, c["place"]);
+        }
         assert_eq!(m.used - start, c["pairs"].parse::<u64>().unwrap());
         value
     };

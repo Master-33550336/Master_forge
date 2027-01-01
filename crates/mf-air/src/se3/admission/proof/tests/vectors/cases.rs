@@ -195,17 +195,39 @@ fn run_part(c: &Case, all: &Cases, m: &mut Meter) -> Step<()> {
         "arity" | "signature domain" => (),
         _ => panic!("{site}"),
     }
+    let run = |r: &mut Run<'_>| {
+        let result = if matches!(site, "repeat" | "emit") {
+            r.counts(&p)
+        } else {
+            r.rule(&p)
+        };
+        if r.replay && matches!(result, Err(Stop::Check(..))) {
+            let actual = if !r.failed_path.is_empty() {
+                "range"
+            } else if matches!(site, "repeat" | "emit") {
+                site
+            } else if p.emit.is_some() && site == "view" {
+                assert_eq!(r.locals.last().unwrap().fixed().unwrap(), 1);
+                "round 1"
+            } else {
+                "view"
+            };
+            if !matches!(get(c, "place"), "" | "null") {
+                assert_eq!(actual, c["place"]);
+            }
+        }
+        result
+    };
     match site {
         "arity" => p.arity(m),
         "signature domain" => from_box(m, true, bounds, |r| r.prefix(&p).map(|_| ())),
-        "repeat" | "emit" => from_box(m, false, bounds, |r| r.counts(&p)),
         "count expression" => from_box(m, false, bounds, |r| {
             r.settings(&p)?;
             r.multiplicity(p.repeat, false)?;
             r.multiplicity(p.emit.as_ref(), false)?;
             Ok(())
         }),
-        _ => from_box(m, false, bounds, |r| r.rule(&p)),
+        _ => from_box(m, false, bounds, run),
     }
 }
 

@@ -839,6 +839,52 @@ fn reduction(
 ) -> Result<Option<Dim>> {
     frame(inputs, outputs, settings)?.reduction(rule)
 }
+// Replay the two compared products in the published weight predicate,
+// retaining its preceding locals and the actual row's dtypes and shapes.
+#[cfg(test)]
+pub(super) fn test_weight_products(
+    row: &operation::Row,
+    inputs: &[Type],
+    outputs: &[Type],
+) -> Option<usize> {
+    fn products<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::Mul(..) => out.push(e),
+            Expr::Less(a, b) | Expr::And(a, b) => {
+                products(a, out);
+                products(b, out);
+            }
+            Expr::Not(x) => products(x, out),
+            _ => (),
+        }
+    }
+    let mut state = frame(inputs, outputs, row.settings).unwrap();
+    for inst in items(field(arg(field(row.m, 6), 0), 1)) {
+        let e = decode::expr(arg(inst, 0));
+        if tag(inst) == 0 {
+            let x = state.eval(&e).unwrap();
+            state.locals.push(x);
+            continue;
+        }
+        assert_eq!(tag(inst), 1);
+        let mut factors = vec![];
+        products(&e, &mut factors);
+        if factors.is_empty() {
+            assert_eq!(state.eval(&e).unwrap().flag(), Ok(True));
+            continue;
+        }
+        assert_eq!(factors.len(), 2);
+        return factors.iter().position(|f| match state.eval(f) {
+            Ok(_) => false,
+            Err(e) => {
+                assert_eq!(e, large());
+                true
+            }
+        });
+    }
+    panic!("no weight predicate")
+}
+
 #[cfg(test)]
 pub(super) fn test_visits(n: u64) -> Result<()> {
     let mut m = Meter {

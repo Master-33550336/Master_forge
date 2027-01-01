@@ -235,7 +235,7 @@ fn check_regions(
                     let mut e = e;
                     let part = &m[e.offset..];
                     e.offset = 0;
-                    e.at(exchange.bytes,part)
+                    e.at(exchange.bytes, part)
                 } else {
                     e.at(exchange.bytes, at)
                 }
