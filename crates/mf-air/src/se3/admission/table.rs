@@ -22,8 +22,11 @@ enum Item {
     Entry(usize),
     Factors(Rc<[Item]>),
     Open,
+    // A reached calculation under an undecided condition failed. Unlike
+    // an open term this value has no identity, even with itself (§5.7).
+    NoValue,
 }
-use Item::{Bool, Digit, Entry, Factors, List, Number, Open, Term};
+use Item::{Bool, Digit, Entry, Factors, List, NoValue, Number, Open, Term};
 fn term(e: &Expr, args: impl Into<Rc<[Item]>>) -> Item {
     Term(std::mem::discriminant(e), args.into())
 }
@@ -66,7 +69,17 @@ fn truth(x: bool) -> Item {
     Bool(if x { True } else { False })
 }
 impl Item {
+    fn has_value(&self) -> bool {
+        match self {
+            NoValue => false,
+            List(entries) => entries.iter().all(Self::has_value),
+            _ => true,
+        }
+    }
     fn compare(&self, rhs: &Self) -> Result<Comparison> {
+        if !self.has_value() || !rhs.has_value() {
+            return Ok(Unknown);
+        }
         Ok(match (self, rhs) {
             (Number(a), Number(b)) => a.compare(b)?,
             (List(a), List(b)) => {
@@ -109,19 +122,19 @@ impl Item {
         match self {
             Number(Dim::Literal(x)) => Ok(Some(*x)),
             Number(d) => Ok(d.constant()?),
-            Open | Term(..) | Entry(_) | Factors(_) => Ok(None),
+            NoValue | Open | Term(..) | Entry(_) | Factors(_) => Ok(None),
             _ => Err(invalid()),
         }
     }
     fn flag(&self) -> Result<Comparison> {
         match self {
             Bool(x) => Ok(*x),
-            Open | Term(..) | Entry(_) => Ok(Unknown),
+            NoValue | Open | Term(..) | Entry(_) => Ok(Unknown),
             _ => Err(invalid()),
         }
     }
     fn open_list(&self) -> bool {
-        matches!(self, Open | Term(..) | Entry(_))
+        matches!(self, NoValue | Open | Term(..) | Entry(_))
     }
     fn list(&self) -> Result<&[Item]> {
         match self {
@@ -142,12 +155,18 @@ fn product(values: &[Item]) -> Result<Item> {
             match v {
                 Number(x) => factors.push(x.clone()),
                 Term(..) | Entry(_) => other.push(v.clone()),
-                Open => return Ok(Open),
+                Open | NoValue => other.push(v.clone()),
                 _ => return Err(invalid()),
             }
         }
     }
     let value = dimension_product(factors)?;
+    if other.contains(&NoValue) {
+        return Ok(NoValue);
+    }
+    if other.contains(&Open) {
+        return Ok(Open);
+    }
     if other.is_empty() {
         return Ok(value);
     }
@@ -210,6 +229,7 @@ struct Eval<'a> {
     settings: &'a [Option<Setting>],
     locals: Vec<Item>,
     open_depth: usize,
+    missing_part: bool,
     operands: Vec<Item>,
     declared: Item,
 }
@@ -245,6 +265,17 @@ impl Eval<'_> {
         }
     }
     fn eval(&mut self, e: &Expr) -> Result<Item> {
+        // Each frame sees only its own reached children. Keep constructed
+        // lists intact so that product admission still sees all factors.
+        let outer = std::mem::take(&mut self.missing_part);
+        let value = self.measured(e);
+        let missing = std::mem::replace(&mut self.missing_part, outer);
+        match value {
+            Ok(_) if missing && !matches!(e, Expr::List(..)) => Ok(NoValue),
+            other => other,
+        }
+    }
+    fn measured(&mut self, e: &Expr) -> Result<Item> {
         // Section 13.1 step 5 enforces generated-list lengths but the
         // three expansion counters start at step 11, after constraints.
         if self.meter.arity_only {
@@ -280,15 +311,21 @@ impl Eval<'_> {
     // A row points at a node in the exchange. Keep the operation inside
     // the invoked table as a separate path, even for identical subtrees.
     fn child(&mut self, e: &Expr, index: usize) -> Result<Item> {
-        self.eval(e)
-            .map_err(|err| err.product_site(RuleSite::Child(index)))
+        let value = self
+            .eval(e)
+            .map_err(|err| err.product_site(RuleSite::Child(index)))?;
+        self.missing_part |= !value.has_value();
+        Ok(value)
     }
 
     // An undecided branch can contain a calculation with no value. Its
     // completed work still counts, and a limit is never a branch result.
     fn arm(&mut self, expr: &Expr, index: usize) -> Result<Item> {
         match self.child(expr, index) {
-            Err(e) if matches!(e.name, "DefinitionInvalid" | "ProductTooLarge") => Ok(Open),
+            Err(e) if matches!(e.name, "DefinitionInvalid" | "ProductTooLarge") => {
+                self.missing_part = true;
+                Ok(NoValue)
+            }
             other => other,
         }
     }
@@ -559,6 +596,7 @@ pub(super) fn arity(e: &Expr, settings: &[Option<Setting>]) -> Result<usize> {
         settings,
         locals: vec![],
         open_depth: 0,
+        missing_part: false,
         operands: vec![],
         declared: Open,
     };
@@ -612,6 +650,7 @@ fn frame<'a>(
         meter: Meter::initial(inputs, outputs, settings)?,
         locals: vec![],
         open_depth: 0,
+        missing_part: false,
         settings,
         operands: inputs
             .iter()
@@ -977,6 +1016,7 @@ mod tests {
             operands: vec![],
             locals: vec![],
             open_depth: 0,
+            missing_part: false,
             declared: Open,
         }
     }
