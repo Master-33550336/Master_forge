@@ -118,18 +118,24 @@ impl Store {
             RevisionId::from_raw(revision as u64),
         ))
     }
-    fn generation(&self, key: i64, m: &Manifest, expected: Option<Head>) -> store::Result<()> {
+    fn generation(
+        &self,
+        key: i64,
+        m: &Manifest,
+        expected: Option<Head>,
+    ) -> store::Result<Option<RevisionId>> {
         let mut parents = BTreeMap::new();
         for &p in &m.parents {
             let (manifest, r) = self.parent_manifest(key, p)?;
             parents.insert(p, (manifest.generation, r));
         }
-        if let Some(prior) = expected
-            && m.parents.first().map(|p| parents[p].1) != prior.revision
-        {
+        let first = m.parents.first().map(|p| parents[p].1);
+        if expected.is_some_and(|prior| first != prior.revision) {
             return Err(invalid(super::MANIFEST));
         }
-        m.check_generation(|id| Ok(parents[&id].0)).map_err(invalid)
+        m.check_generation(|id| Ok(parents[&id].0))
+            .map_err(invalid)?;
+        Ok(first)
     }
 
     /// JOIN: the production writer stays off until the pinned language
@@ -192,6 +198,34 @@ impl Store {
         uses: &mut Uses,
         codec: &impl Language,
     ) -> store::Result<Revision> {
+        self.checked_revision(project, revision, uses, codec)
+            .map(|(value, _)| value)
+    }
+
+    /// JOIN: the side-table reader checks the old address and kind in this parent.
+    /// Read the revision that was edited, even when the child is a merge.
+    /// A parentless manifest is the only successful lookup with no result.
+    /// A broken parent or an unavailable attachment fails the read.
+    pub fn load_first_parent(
+        &self,
+        project: ProjectId,
+        revision: RevisionId,
+        uses: &mut Uses,
+        codec: &impl Language,
+    ) -> store::Result<Option<Revision>> {
+        let (_, first) = self.checked_revision(project, revision, uses, codec)?;
+        first
+            .map(|id| self.load_record(project, id, uses, codec))
+            .transpose()
+    }
+
+    fn checked_revision(
+        &self,
+        project: ProjectId,
+        revision: RevisionId,
+        uses: &mut Uses,
+        codec: &impl Language,
+    ) -> store::Result<(Revision, Option<RevisionId>)> {
         let key = commit::project(&self.db, self.domain(), project)?;
         let rev = revision.raw() as i64;
         let (body,root)=self.db.query_row(
@@ -224,10 +258,10 @@ impl Store {
             a.objects.insert(id, (spec.kind, b));
         }
         let (regions, _) = a.revision(&manifest, codec, uses).map_err(invalid)?;
-        self.generation(key, &manifest, None)?;
+        let first = self.generation(key, &manifest, None)?;
         if *manifest.root.as_bytes() != root {
             return Err(invalid(Error::Root));
         }
-        Ok(Revision { manifest, regions })
+        Ok((Revision { manifest, regions }, first))
     }
 }
