@@ -149,6 +149,10 @@ def writer(site, v):
 
 
 def materialize(site, v):
+    if site == 'region' and v['scan 2 constant type'] == 'log token':
+        from records import KEY, LOG
+        return ('uses', v['uses of Key parameter 2'], v['uses of token parameter 3'],
+                types([tensor('i32', 2), LOG[0], KEY, LOG[0]]), types([tensor('i32'), LOG[0]]))
     if site in ('child', 'child-entry', 'switch'):
         return child(site, v)
     if site in ('writer-rows', 'writer-children'):
@@ -168,6 +172,11 @@ def materialize(site, v):
 
 
 def checks():
+    rights = {r['id']: r['hex'] for r in rows('refusals') if r['id'] in ('unapproved-promise', 'key-right')}
+    for name, a, b, answer in [('unapproved-promise', 0, 1, 'NotApproved/promise'),
+                               ('key-right', 1, 0, 'NotApproved/key'),
+                               ('approved-both', 1, 1, 'accept')]:
+        case(name, 'local', 'rights', answer, rights['unapproved-promise'], rights['key-right'], a, b)
     for i, r in enumerate(rows('elements')):
         for field, answer in [('hex', 'accept'), ('longer', r['answer'])]:
             case(f'element-{i}-{field}', 'local', 'number', answer, r[field])
@@ -176,6 +185,10 @@ def checks():
         if 'input' not in c:
             continue
         result = materialize(c['stage'], c['input'])
+        if c['stage'] == 'rights':
+            v = c['input']
+            result = ('rights', rights['unapproved-promise'], rights['key-right'],
+                      int(v['M[0] promise approval']), int(v['M[1] key_open approval']))
         if result:
             hits = list(staged(c['stage'], c['input']))
             assert [place for place, _ in hits] == c['defects']

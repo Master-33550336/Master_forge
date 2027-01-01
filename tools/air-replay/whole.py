@@ -72,6 +72,47 @@ def table(v):
     return graph
 
 
+def region(v):
+    # The subject contains one declared State, one Key and one named token.
+    # Make each constant a separate parameter, even if its type repeats.
+    from records import LOG
+    scalar = port(tensor('i32'))
+    state = port(['state', scalar[0]], ['state', ['recurrent'], 1])
+    vector = port(tensor('i32', 2))
+    key = port(KEY)
+    first = v['first length number']
+    numbered = port(tensor('i32', length(first), length(1 - first)))
+    names = ['map 0 constant type', 'map 1 constant type', 'scan 2 constant type']
+    types = {'i32': scalar, 'State': port(state[0]), 'Key': key, 'log token': LOG}
+    constants = [types[v[name]] for name in names]
+    empty = not v['element choices left']
+    e = port(tensor(0 if empty else 'i64'))
+    strict = bool(v['strict links for one stopping row'])
+    g = Region([state, scalar, key, LOG, vector, numbered, e, *constants], 2, strict, True)
+    s, i, k, log, x, _, t, *cs = g.params
+    out = [g.params[v['state 0 source at linked yield']]]
+    for j, (c, p) in enumerate(zip(cs, constants, strict=True)):
+        child = Region([scalar, p])
+        child.finish(child.params[:1])
+        settings = [number('u64', 1), number('u8', 0)]
+        if j == 2:
+            settings = [number('u64', 0), *settings, number('bool', 0)]
+        out += g.row('map' if j != 2 else 'scan', [x, c], [vector], settings, [child])
+    out += [k] * v['uses of Key parameter 2'] + [log] * v['uses of token parameter 3']
+    if empty:
+        # sqrt is floating only, mod is integer only. There is no common E.
+        out += g.row('sqrt', [t], [e])
+    out += g.row('mod', [t, t], [e], strict=strict)
+    leaf = Region([scalar])
+    leaf.finish(leaf.params)
+    for _ in range(1, v['level']):
+        parent = Region([scalar])
+        leaf = parent.finish(parent.row('call', parent.params, [scalar], children=[leaf]))
+    out += g.row('call', [i], [scalar], children=[leaf])
+    ports = [state] + [port(o.port[0]) for o in out[1:]]
+    return exchange(g.finish(out, ports, [[0, 0]], [['given']], [['never']]))
+
+
 def checks():
     for r in rows('J-pending'):
         c = r['case']
@@ -85,10 +126,18 @@ def checks():
             assert op.endswith('@1') and op[:-2] + ': refused, Unsupported' in SPEC['inventory']['map']
             case(c['id'], 'submission', op, c['name']+'/'+c['reason'], '')
             continue
-        if site not in ('region-fields', 'table', 'envelope', 'program'):
+        if site not in ('region-fields', 'table', 'envelope', 'program', 'region'):
             continue
         v = c['input']
         answer = c['name'] + '/' + c['reason']
+        if site == 'region':
+            if c['id'] == 'control-region-0-a':
+                clean = v | {'state 0 source at linked yield': 0}
+                assert not list(staged(site, clean))
+                case('region-pass', 'program', 'exchange', 'accept', raw('exchange', region(clean)))
+            if v['scan 2 constant type'] != 'log token':
+                case(c['id'], 'program', 'exchange', answer, raw('exchange', region(v)))
+            continue
         if site == 'program':
             params = [port(tensor('i32', length(0)))] * v['sources of positions result N']
             key = v['direct key_open rows']

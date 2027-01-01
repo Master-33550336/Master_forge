@@ -108,12 +108,133 @@ fn writer_cases(site: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+// Rebuild only a definition's body and let the reader establish its Key
+// usage. Approvals apply to the original meaning, including its real ID.
+fn rights(args: &[&str]) -> Result<()> {
+    let data = [value("exchange", args[0]), value("exchange", args[1])];
+    let mut entries = Table::new();
+    let mut checked = BTreeMap::new();
+    let mut rights = Approvals::default();
+    let mut ids = Vec::new();
+    for (i, bytes) in data.iter().enumerate() {
+        let g = inspect(bytes)?;
+        let (id, m) = records(&g.entries, Tag::Meaning)
+            .find(|(_, m)| field(m, 1) == b"mf.test")
+            .unwrap();
+        let root = digest(arg(field(m, 13), 0));
+        let body = g
+            .entries
+            .iter()
+            .map(|(&(tag, id), b)| {
+                let fields = items(b).skip(1).collect::<Vec<_>>();
+                let r = Record::encode(tag, &fields).unwrap();
+                assert_eq!(id, *r.digest());
+                r
+            })
+            .collect::<Vec<_>>();
+        let body = assemble(root, &body)?;
+        let summaries = regions(&body, false)?;
+        assert_eq!(summaries[&root].key_ops, i == 1);
+        checked.extend(summaries);
+        ids.push(id);
+        entries.insert((Tag::Meaning, id), m);
+        if args[i + 2] == "1" {
+            if i == 0 {
+                rights.promises.insert(id);
+            } else {
+                rights.keys.insert(id);
+            }
+        }
+    }
+    assert!(ids[0] < ids[1]);
+    rights.check(&entries, &checked)
+}
+
 fn check(site: &str, args: &[&str]) -> Result<()> {
     let scope = Scope {
         lengths: vec![Length::Open(None); 3],
         ..Default::default()
     };
     match site {
+        "lookup" => {
+            let p = Port {
+                ty: Type::Key("threefry2x32".into(), 1),
+                role: Role::Value,
+                name: None,
+            };
+            let region = Region {
+                parameters: vec![p.clone()],
+                yields: vec![(p, Input::Parameter(0))],
+                rows: vec![Node {
+                    operation: format!("{}@1", args[0]),
+                    ..Default::default()
+                }],
+                interface: Interface {
+                    observations: vec![Observation::Completion],
+                    entry: vec![],
+                },
+                ..Default::default()
+            };
+            let pin = Pin::new(PROFILE, Some(*schema()), Codec::Se3)?;
+            Program {
+                regions: vec![region],
+            }
+            .encode(&[pin], &Approvals::default())?;
+        }
+        "reference" => region::replay_reference(
+            decode::port(&value("port", args[0])),
+            args[1].parse().unwrap(),
+        )?,
+        "result-role" => ports::check(
+            &decode::port(&value("port", args[0])),
+            ports::Place::Row,
+            &Boundary::default(),
+        )?,
+        "binding" => {
+            let sig = decode::signature(&value("signature", args[0]));
+            sig.bind(&types(args[1]), &types(args[2]), &[], &scope)?;
+        }
+        "counts" | "instructions" => {
+            let m = value("meaning", args[0]);
+            let sig = decode::signature(field(&m, 4));
+            let child = region::Summary::default();
+            let n = if site == "counts" {
+                args[1].parse().unwrap()
+            } else {
+                0
+            };
+            let row = operation::Row {
+                m: &m,
+                sig: &sig,
+                children: vec![&child; n],
+                settings: &[],
+                body: None,
+            };
+            if site == "counts" {
+                row.counts(args[2].parse().unwrap(), args[3].parse().unwrap())?;
+            } else {
+                table::expand(&row, &types(args[1]), &types(args[2]))?;
+            }
+        }
+        "sources" => {
+            let mut sig = decode::signature(field(
+                meaning("core.tensor/positions@1").unwrap().bytes(),
+                4,
+            ));
+            sig.lengths[0].truncate(args[0].parse().unwrap());
+            let ResultRule::One(p) = &sig.results[0] else {
+                unreachable!()
+            };
+            sig.bind(&[], std::slice::from_ref(&p.ty), &[], &scope)?;
+        }
+
+        "uses" => region::replay_uses(
+            args[0].parse().unwrap(),
+            args[1].parse().unwrap(),
+            &types(args[2]),
+            &types(args[3]),
+        )?,
+        "rights" => rights(args)?,
         "writer-rows" | "writer-children" => writer_cases(site, args)?,
         "child" | "child-entry" | "switch" => {
             let child = Boundary {
