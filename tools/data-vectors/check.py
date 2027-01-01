@@ -12,7 +12,7 @@ import orders
 def check_rows(rows, counts, digest):
     assert digest(b'').hex() == 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262'
     expected = {
-        'text': ([0, 4, 9, 10, 15, 17, 21], {'invalid_utf8': 1}),
+        'text': ([0, 4, 9, 10, 15, 17, 21], {'invalid_utf8': 1, 'lone_cr': 1}),
         'numbers': ([0, 16], {}),
         'short.f32': ([0], {}),
         'fields': ([0, 4, 8, 12, 15, 17], {'field_count': 1}),
@@ -41,8 +41,11 @@ def check_rows(rows, counts, digest):
                 data = bytes.fromhex(r['normalized'])
                 assert r['encoded'] == data.hex() and r['object_id'] == blob(data)
                 assert r['duplicate_key'] == digest(data).hex()
-    assert [r['normalized'] for r in rows[:6]] == ['616263', '616263', '', 'cebb5a', None, '656e640d']
+    assert [r['normalized'] for r in rows[:6]] == ['616263', '616263', '', 'cebb5a', None, None]
     assert rows[4]['reason'] == 'invalid_utf8' and rows[-1]['reason'] == 'field_count'
+    assert rows[5]['reason'] == 'lone_cr'
+    assert [g.text(raw) for _, _, raw in g.lines(b'a\rb\nok\r\nend\r')] == [
+        (None, 'lone_cr'), (b'ok', None), (None, 'lone_cr')]
     assert g.numeric(bytes(15)) is None
     assert g.numeric(bytes.fromhex('0000807f') + bytes(12)) is None
     assert g.numeric(bytes.fromhex('0000c07f') + bytes(12)) is None

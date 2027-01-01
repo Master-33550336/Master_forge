@@ -25,6 +25,17 @@ def lines(data):
         start = lf + 1
 
 
+def text(raw):
+    # Framing has already removed the CR in each CRLF delimiter.
+    if b'\r' in raw:
+        return None, 'lone_cr'
+    try:
+        raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return None, 'invalid_utf8'
+    return raw, None
+
+
 def numeric(data):
     if len(data) != 16 or not all(map(math.isfinite, struct.unpack('<4f', data))):
         return None
@@ -62,10 +73,7 @@ def records():
             row = dict(source=source, revision=revision, split='train', ordinal=ordinal,
                        start=start, end=end)
             if source == 'text':
-                try:
-                    encoded = raw.decode('utf-8').encode('utf-8')
-                except UnicodeDecodeError:
-                    encoded, reason = None, 'invalid_utf8'
+                encoded, reason = text(raw)
             elif source == 'fields':
                 encoded, reason = fields(raw, schema, blob(schema))
                 if ordinal == 0:
