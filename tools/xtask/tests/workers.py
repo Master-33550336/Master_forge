@@ -63,6 +63,54 @@ class WorkerChecks(unittest.TestCase):
         (worker / "test-invalid.py").write_text("raise AssertionError('must not be skipped')\n")
         self.check("workers", "Test file not discovered", False)
 
+    def test_each_worker_test_must_be_collected(self):
+        passing = "import unittest\nclass Good(unittest.TestCase):\n    def test_ok(self): pass\n"
+        plain = "def test_answer(): assert 1 == 2\n"
+        for area, name, source in [
+            ("import", "test_mixed.py", passing + plain),
+            ("import", "tests/test_nested.py", plain),
+            ("data", "test_class.py", "class TestMore:\n    " + plain),
+            ("data", "test_async.py", "async " + plain),
+            ("data", "test_empty.py", "import unittest\n"),
+            ("data", "other_test.py", plain),
+            ("data", "test_filtered.py",
+             passing + "def load_tests(loader, tests, pattern): return unittest.TestSuite()\n"),
+            ("data", "test_shadowed.py", passing + "    def test_ok(self): pass\n"),
+            ("data", "test_coroutine.py", passing + "    async def test_hidden(self): assert False\n"),
+            ("data", "test_generator.py", passing + "    def test_gen(self): yield False\n"),
+        ]:
+            with self.subTest(area=area, name=name):
+                root = self.root / "workers" / area
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                (root / "test_success.py").write_text(passing)
+                path.write_text(source)
+                try:
+                    self.check("workers", name, False)
+                finally:
+                    path.unlink()
+        self.check("workers", "Ran 1 test", True)
+
+    def test_single_mixed_worker_file(self):
+        path = self.root / "workers/data/test_both.py"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "import unittest\nclass Good(unittest.TestCase):\n    def test_ok(self): pass\n"
+            "def test_answer(): assert 1 == 2\n"
+        )
+        self.check("workers", "test_answer", False)
+
+    def test_decorated_and_async_unittest_cases(self):
+        path = self.root / "workers/import/tests/test_ok.py"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "import unittest\n"
+            "class Good(unittest.IsolatedAsyncioTestCase):\n"
+            "    @unittest.skipUnless(True, 'available')\n"
+            "    async def test_ok(self): self.assertTrue(True)\n"
+        )
+        self.check("workers", "Ran 1 test", True)
+
     def test_proof_audit(self):
         formal = self.root / "formal"
         formal.mkdir()
@@ -84,6 +132,26 @@ class WorkerChecks(unittest.TestCase):
             with self.subTest(text=text):
                 source.write_text(text + "\n")
                 self.check("lean", reason, False)
+        valid = "theorem valid : True := by trivial\nset_option warn.sorry false in\n"
+        for declaration in [
+            "example : True := by sorry",
+            "example : True := by admit",
+            "example : True := sorryAx True false",
+            "example : True := by exact (by sorry)",
+            "instance : Inhabited Nat := by sorry",
+            "private def incompleteDef : Nat := by sorry",
+            "theorem incomplete : True := by admit",
+        ]:
+            with self.subTest(declaration=declaration):
+                source.write_text(valid + declaration + "\n")
+                self.check("lean", "sorryAx", False)
+        source.write_text(
+            'module\nnamespace Scope\nmacro "makeHole" : term => `(sorry)\n'
+            + valid + "example : True := makeHole\nend Scope\n"
+        )
+        self.check("lean", "sorryAx", False)
+        source.write_text(valid + "example : True := by trivial\n")
+        self.check("lean", "Checked axioms", True)
         source.write_text(
             "-- sorry in a comment\n"
             "noncomputable def usesChoice : Nonempty Nat → Nat := Classical.choice\n"

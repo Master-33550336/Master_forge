@@ -1,4 +1,6 @@
 """Offline worker test discovery and Lean project checks for xtask."""
+import ast
+import inspect
 import os
 from pathlib import Path
 import shutil
@@ -11,10 +13,15 @@ LEAN = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
 RELEASE = "leanprover/lean4:v4.36.0"
 
 
+def test_files(root):
+    return {path for pattern in ("test*.py", "*_test.py")
+            for path in root.rglob(pattern) if path.is_file()}
+
+
 def workers():
     for name in ("import", "data"):
         root = Path("workers") / name
-        if not root.is_dir() or not any(root.rglob("test*.py")):
+        if not root.is_dir() or not test_files(root):
             print(f"{root} not checked: no tests yet", flush=True)
             continue
         # Isolate each root. Modules in both workers can have the same name.
@@ -22,10 +29,27 @@ def workers():
                        cwd=root, check=True)
 
 
+def test_definitions(path):
+    # Include module functions and class methods, but not local helpers.
+    definitions = {}
+
+    class Visitor(ast.NodeVisitor):
+        def visit_FunctionDef(self, node):
+            if node.name.startswith("test"):
+                first = (node.decorator_list or [node])[0]
+                definitions[first.lineno] = node.name
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+    Visitor().visit(ast.parse(path.read_bytes(), filename=str(path)))
+    return definitions
+
+
 def suite():
     # Discovery only descends into packages. Start again at each directory
     # separated from its parent by a missing __init__.py.
-    files = {path for path in Path.cwd().rglob("test*.py") if path.is_file()}
+    files = test_files(Path.cwd())
+    missing = {path: test_definitions(path) for path in files}
     roots = {Path.cwd()}
     for path in files:
         root = path.parent
@@ -33,20 +57,32 @@ def suite():
             root = root.parent
         roots.add(root)
 
-    class Loader(unittest.TestLoader):
-        def loadTestsFromModule(self, module, *args, **kwargs):
-            if filename := getattr(module, "__file__", None):
-                files.discard(Path(filename).absolute())
-            return super().loadTestsFromModule(module, *args, **kwargs)
+    class Result(unittest.TextTestResult):
+        def startTest(self, test):
+            super().startTest(test)
+            # Importing a file does not mean unittest ran each test in it.
+            method = inspect.unwrap(getattr(test, test._testMethodName, None))
+            code = getattr(method, "__code__", None)
+            if not code or inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method):
+                return
+            if inspect.iscoroutinefunction(method) and not isinstance(test, unittest.IsolatedAsyncioTestCase):
+                return
+            path = Path(code.co_filename).absolute()
+            files.discard(path)
+            if path in missing:
+                missing[path].pop(code.co_firstlineno, None)
 
-    tests = unittest.TestSuite(Loader().discover(str(root)) for root in sorted(roots))
-    if files:
-        sys.exit(f"Test file not discovered: {min(files)}. Check its name and package.")
-    if not tests.countTestCases():
-        sys.exit("Test files found but no tests discovered. Check the test packages.")
-    result = unittest.TextTestRunner().run(tests)
+    tests = unittest.TestSuite(unittest.TestLoader().discover(str(root)) for root in sorted(roots))
+    result = unittest.TextTestRunner(resultclass=Result).run(tests)
     if not result.wasSuccessful() or result.skipped:
         sys.exit("Worker test failed or skipped. Check the test output.")
+    for path, definitions in sorted(missing.items()):
+        for line, name in definitions.items():
+            sys.exit(f"{path}:{line}: {name} did not run. Use a unittest.TestCase method.")
+    if files:
+        sys.exit(f"Test file not discovered: {min(files)}. Supply a runnable unittest.TestCase.")
+    if not result.testsRun:
+        sys.exit("Test files found but no tests ran. Check the test packages.")
 
 
 AUDIT = """
@@ -89,17 +125,9 @@ def lean():
         sys.exit("Wrong Lean build. Check the pinned commit.")
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
     lake = [bin_dir / "lake"]
-    # Anonymous examples do not survive in the exported environment.
-    # Reject their proof-hole warnings before auditing exported declarations.
-    build = subprocess.run([*lake, "--no-ansi", "build"], cwd=root, env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    print(build.stdout, end="", flush=True)
-    build.check_returncode()
-    if any(line.startswith("warning: ") and ": declaration uses `sorry`" in line
-           for line in build.stdout.splitlines()):
-        sys.exit("Proof hole (sorryAx). Replace sorry or admit with a proof.")
+    subprocess.run([*lake, "build"], cwd=root, env=env, check=True)
     lib = root / ".lake/build/lib/lean"
-    modules = []
+    sources = {}
     for source in sorted(root.rglob("*.lean")):
         rel = source.relative_to(root)
         if ".lake" in rel.parts or rel == Path("lakefile.lean"):
@@ -111,12 +139,19 @@ def lean():
         parts = matches[0].relative_to(lib).with_suffix("").parts
         if not all(part.isidentifier() for part in parts):
             sys.exit(f"Cannot identify the module for {source}.")
-        modules.append(".".join(parts))
-    if not modules or len(set(modules)) != len(modules):
-        sys.exit("Expected distinct built proof modules in formal/.")
+        module = ".".join(parts)
+        if module in sources:
+            sys.exit(f"Multiple sources for {module}. Check the Lake targets.")
+        sources[module] = rel
+    if not sources:
+        sys.exit("Expected built proof modules in formal/.")
+    frontend = Path(__file__).resolve().with_name("CheckProofs.lean")
+    for module, source in sources.items():
+        subprocess.run([*lake, "env", "lean", "--run", frontend, source, module],
+                       cwd=root, env=env, check=True)
     # A non-module root imports private declarations too.
-    imports = "".join(f"import {m}\n" for m in modules)
-    names = ", ".join("`" + m for m in modules)
+    imports = "".join(f"import {m}\n" for m in sources)
+    names = ", ".join("`" + m for m in sources)
     audit = AUDIT.replace("projectModules", f"#[{names}]")
     with tempfile.TemporaryDirectory() as tmp:
         check = Path(tmp) / "Audit.lean"
