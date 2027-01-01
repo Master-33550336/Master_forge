@@ -237,10 +237,7 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
         return Err(source_error(k, sites, "multiple length sources"));
     }
     boundary.scope.validate(&[])?;
-    // Only built-in rules have a registration proof. Do not run a caller's
-    // expressions, even to work out how many results a rule would emit.
-    let registered = meaning(&name).ok_or_else(unsupported)?.bytes();
-    rules::check(m, &sig, registered)?;
+    rules::check(m, &sig)?;
     let mut deps = vec![];
     let mut add = |kind, digest: &[u8]| {
         let value = tuple(&[&boundary::unit(kind), digest]);
@@ -293,13 +290,6 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
             return Err(invalid("claim"));
         }
         previous = Some(p);
-    }
-    if registered != m {
-        return Err(if form == 3 {
-            invalid("rule")
-        } else {
-            error("Unsupported", "operation")
-        });
     }
     Ok(sig)
 }
@@ -409,14 +399,16 @@ mod tests {
     }
 }
 #[cfg(test)]
+fn field_changed(b: &[u8], i: usize, replacement: &[u8]) -> Vec<u8> {
+    let mut fields = items(b).collect::<Vec<_>>();
+    fields[i] = replacement;
+    tuple(&fields)
+}
+
+#[cfg(test)]
 mod mutations {
     use super::*;
     use boundary::{list, sum, unit};
-    fn field_changed(b: &[u8], i: usize, replacement: &[u8]) -> Vec<u8> {
-        let mut fields = items(b).collect::<Vec<_>>();
-        fields[i] = replacement;
-        tuple(&fields)
-    }
     fn refusal(m: &[u8], name: &str, reason: &str) {
         Value::read("meaning", m).unwrap();
         let e = definition(m).unwrap_err();
@@ -681,30 +673,25 @@ mod mutations {
             "core.tensor/reshape@1",
         ] {
             let m = meaning(name).unwrap().bytes();
-            refusal(&field_changed(m, 1, b"example"), "Unsupported", "operation");
-            refusal(
-                &field_changed(m, 3, &2u32.to_le_bytes()),
-                "Unsupported",
-                "operation",
-            );
+            registration::unsupported_at_row(&field_changed(m, 1, b"example"));
+            registration::unsupported_at_row(&field_changed(m, 3, &2u32.to_le_bytes()));
         }
     }
 
     #[test]
-    fn unregistered_count_expressions_are_never_run() {
+    fn definition_count_checks_are_independent_of_registration() {
         let m = meaning("core.key/rng_split@1").unwrap().bytes();
         let signature = field(m, 4);
         let port = arg(field(field(signature, 2), 0), 0);
         let zero = sum(0, &[&0i64.to_le_bytes()]);
-        // A computed zero would fail the count check if the evaluator ran.
         let computed = sum(15, &[&zero, &zero]);
         let repeated = sum(2, &[port, &computed]);
         let changed = field_changed(m, 4, &field_changed(signature, 2, &tuple(&[&repeated])));
-        refusal(&changed, "DefinitionInvalid", "rule");
+        refusal(&changed, "PortMismatch", "count");
         refusal(
             &field_changed(&changed, 1, b"example"),
-            "Unsupported",
-            "operation",
+            "PortMismatch",
+            "count",
         );
         let t = arg(field(m, 6), 0);
         let rows = field(t, 1);
@@ -726,8 +713,11 @@ mod mutations {
         let changed = field_changed(t, 1, &field_changed(rows, 3, &other));
         refusal(
             &field_changed(m, 6, &sum(3, &[&changed])),
-            "DefinitionInvalid",
-            "rule",
+            "PortMismatch",
+            "count",
         );
     }
 }
+
+#[cfg(test)]
+mod registration;

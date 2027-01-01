@@ -148,9 +148,13 @@ pub(super) fn check(
     for d in nodes {
         let k = (Tag::Node, *d);
         let node = entries[&k];
-        let m = op(entries, *d);
+        let id = digest(field(node, 1));
+        if !registry::registered(&id) {
+            return Err(at(unsupported(), node));
+        }
+        let m = entries[&(Tag::Meaning, id)];
         let name = text(field(m, 2));
-        let sig = &sigs[&digest(field(node, 1))];
+        let sig = &sigs[&id];
         let children = items(field(node, 4))
             .map(|r| &checked[&digest(r)])
             .collect::<Vec<_>>();
