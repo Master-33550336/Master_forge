@@ -135,3 +135,239 @@ fn support_is_current_for_one_query_device_and_driver() {
         assert!(!current_support(&reply, D, 8, D, D));
     }
 }
+
+use search::{Block, Family, Gate, Limits, Pathway, Space, Variant};
+
+fn blob(bytes: &[u8]) -> [u8; 32] {
+    *mf_types::ObjectType::BLOB.id_of(bytes).as_bytes()
+}
+
+struct Trial {
+    plan: r::CompilePlan,
+    program: r::Program,
+    support: Vec<r::RegionSupport>,
+    check: Result<(), Block>,
+}
+
+impl CompileChecks for Trial {
+    fn gate(&mut self, _: Gate, _: &[Option<usize>]) -> Result<(), Block> {
+        Ok(())
+    }
+    fn region(&self, _: usize, _: usize) -> &r::RegionChoice {
+        &self.plan.regions.0[0]
+    }
+    fn lower(
+        &mut self,
+        _: &r::CompileRequest,
+        _: &[Option<usize>],
+    ) -> Result<(r::CompilePlan, r::Program), Block> {
+        Ok((self.plan.clone(), self.program.clone()))
+    }
+    fn support(
+        &self,
+        id: se3::Digest,
+        _: se3::Digest,
+    ) -> Result<(&r::RegionSupport, u64, se3::Digest), Block> {
+        self.support
+            .iter()
+            .find(|s| blob(&s.encode(LIMIT.bytes, LIMIT.depth).unwrap()) == id)
+            .map(|s| (s, 1, D))
+            .ok_or(Block::Excluded("Cannot reopen support."))
+    }
+    fn readback(
+        &mut self,
+        _: &r::CompileRequest,
+        p: &r::CompilePlan,
+        _: &r::Program,
+    ) -> Result<r::CompiledArtifact, Block> {
+        self.check?;
+        Ok(r::CompiledArtifact {
+            pathway: "cpu".into(),
+            backend: "native".into(),
+            device: D,
+            artifact_hash: D,
+            schedule_id: p.program.schedule_id,
+            program_id: p.program.program_id,
+            structural_answer: D,
+            assumptions: r::Set(vec![]),
+            precision_promotions: vec![],
+            memory_estimate: 0,
+            obligations: vec![],
+            applied_rules: vec![],
+            status: r::ArtifactStatus::Experimental,
+        })
+    }
+    fn fallback(&mut self, _: &r::CompilePlan, _: &r::Fallback) -> Result<(), Block> {
+        Err(Block::Excluded("No fallback admission."))
+    }
+}
+
+fn fixture(d: &se3::Program) -> (r::CompileRequest, Trial) {
+    let root = analyse::<Facts>(d).unwrap().root;
+    let request = r::CompileRequest {
+        root: r::OrderedRoot {
+            profile: se3::PROFILE.into(),
+            schema: *se3::schema(),
+            root,
+        },
+        pathway_preference: vec!["cpu".into()],
+        target: D,
+        precision: D,
+        probes: vec![],
+        transformations: vec![],
+        policy: D,
+        budget: D,
+    };
+    let mut parts = resolved();
+    parts.2.source_closure = r::NonEmpty(vec![root]);
+    parts.2.entry = root;
+    let program = compile_schedule(parts, LIMIT).unwrap();
+    let query = r::QueryRegion {
+        scope: r::QueryScope::Region(D),
+        shapes: vec![],
+        layouts: vec![],
+        aliasing: D,
+        types: vec![],
+        minima: vec![],
+        effects: D,
+        observations: D,
+        control_bounds: D,
+        allowed_fallbacks: r::Set(vec![]),
+        placement: D,
+        memory: vec![],
+    };
+    let whole_plan = r::QueryRegion {
+        scope: r::QueryScope::WholePlan(Box::new(r::AssembledPlan {
+            lowered: D,
+            regions: r::NonEmpty(vec![D]),
+            boundaries: vec![],
+        })),
+        ..query.clone()
+    };
+    let support: Vec<_> = [&query, &whole_plan]
+        .into_iter()
+        .map(|q| r::RegionSupport {
+            query: blob(&q.encode(LIMIT.bytes, LIMIT.depth).unwrap()),
+            inventory_epoch: 1,
+            device: D,
+            driver: D,
+            answer: r::Support::Yes(D),
+        })
+        .collect();
+    let id = |i: usize| blob(&support[i].encode(LIMIT.bytes, LIMIT.depth).unwrap());
+    let plan = r::CompilePlan {
+        request: blob(&request.encode(LIMIT.bytes, LIMIT.depth).unwrap()),
+        variant: D,
+        regions: r::NonEmpty(vec![r::RegionChoice {
+            region: D,
+            pathway: "cpu".into(),
+            backend: "native".into(),
+            device: D,
+            query,
+            support: id(0),
+        }]),
+        whole_plan,
+        support: id(1),
+        fallbacks: r::Set(vec![]),
+        edge_costs: vec![],
+        capacity: vec![],
+        transfers: vec![],
+        fences: vec![],
+        memory_plan: D,
+        selection_rule: D,
+        program: r::ProgramRef {
+            schedule_id: program.schedule_id,
+            program_id: program.program_id(LIMIT.bytes, LIMIT.depth).unwrap(),
+        },
+        certificate: None,
+        refused: vec![],
+    };
+    (
+        request,
+        Trial {
+            plan,
+            program,
+            support,
+            check: Ok(()),
+        },
+    )
+}
+
+#[test]
+fn request_result_requires_full_scope_and_checked_program() {
+    let d = chain(DType::F32, Dim::Literal(2));
+    let (req, mut trial) = fixture(&d);
+    let v = Variant {
+        path: Pathway::Primary(0),
+        family: Family::Stock,
+        preference: 0,
+        key: b"cpu",
+    };
+    let space = Space {
+        domains: vec![vec![v, v]],
+        edges: vec![],
+        fork: false,
+        reset: false,
+    };
+    let run = |t: &mut Trial, kernels| {
+        compile(
+            &d,
+            &req,
+            &space,
+            Limits {
+                steps: 100,
+                kernels,
+                record_slots: 50,
+            },
+            LIMIT,
+            t,
+        )
+        .unwrap()
+    };
+    let (answer, plan) = run(&mut trial, 1);
+    assert!(matches!(answer.result, r::Compilation::Compiled(_)));
+    assert!(
+        plan.unwrap()
+            .refused
+            .iter()
+            .any(|f| f.reason.contains("unfinished"))
+    );
+    assert!(matches!(
+        run(&mut trial, 0).0.result,
+        r::Compilation::Inconclusive(_)
+    ));
+    trial.check = Err(Block::Budget);
+    assert!(matches!(
+        run(&mut trial, 2).0.result,
+        r::Compilation::Inconclusive(_)
+    ));
+    trial.check = Err(Block::Excluded("No readback proof."));
+    let (denied, none) = run(&mut trial, 2);
+    assert!(none.is_none());
+    let r::Compilation::NotLowerable(n) = denied.result else {
+        panic!()
+    };
+    assert_eq!(n.reasons.0.len(), 2);
+    assert!(n.reasons.0[0].reason.contains("readback"));
+    for change in 0..7 {
+        let (_, mut bad) = fixture(&d);
+        match change {
+            0 => bad.plan.program.program_id = [0; 32],
+            1 => bad.plan.support = bad.plan.regions.0[0].support,
+            2 => bad.plan.request = [0; 32],
+            3 => bad.support[0].inventory_epoch = 2,
+            4 => bad.program.placement.target = [0; 32],
+            5 => bad.plan.whole_plan.memory.push(r::Capacity {
+                device: D,
+                pool: "host".into(),
+                required_bytes: 2,
+                available_bytes: 1,
+            }),
+            _ => bad.plan.regions.0[0].pathway = "other".into(),
+        }
+        assert!(matches!(
+            run(&mut bad, 2).0.result,
+            r::Compilation::NotLowerable(_)
+        ));
+    }
+}

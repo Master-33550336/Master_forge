@@ -134,7 +134,7 @@ struct Branch {
 }
 
 impl Space<'_> {
-    /// JOIN: opening CompilePlan, PlanFailure and CompileResult. Resolve
+    /// Resolve
     /// each gate against the actual request, including the external lease.
     /// Budget stops never prove exclusion, even if no incumbent survives.
     pub fn search(
@@ -331,7 +331,7 @@ impl Space<'_> {
         Ok(())
     }
 
-    fn better(&self, left: &[usize], right: &[usize]) -> bool {
+    pub(super) fn better(&self, left: &[usize], right: &[usize]) -> bool {
         let crossings = |x: &[usize]| {
             self.edges
                 .iter()

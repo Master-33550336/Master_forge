@@ -1,6 +1,8 @@
 //! Analysis and planning of checked designs.
 
 mod analysis;
+mod compile;
+pub use compile::{CompileChecks, compile};
 mod bindings;
 pub use bindings::{RecordLimits, compile_schedule, current_support};
 mod kernel;

@@ -132,7 +132,7 @@ fn check_boundary(region: &Region) -> Result<(), ScanError> {
 }
 
 /// Validate all submitted rows with the registry before selecting a template.
-/// JOIN: opening CompilePlan and Program bind this candidate after selection.
+/// The compile plan binds the resolved program after selection.
 pub fn plan(design: &se3::Program) -> Result<ScanPlan<'_>, ScanError> {
     let pins = [se3::Pin::new(
         se3::PROFILE,
