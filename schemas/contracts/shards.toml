@@ -1,0 +1,35 @@
+version = 1
+
+# README digest = 42d0ed79dea144acf023047f0b190dd3dbd0e8001a28f0af2dd30513f5fb1564
+# See shards/README.md for the three bare object preimages.
+# Population = *PopulationEntry. Eligible table = *u64.
+# Component identity = blob ID of ComponentIds.
+[tuple]
+PopulationEntry = "manifest:digest occurrence:Occurrence start:u64"
+ComponentIds = "population:digest index_table:digest"
+
+[record]
+ParquetProfile = """
+crate_version:ParquetCrate writer:ParquetWriter format:ParquetFormat
+root:ParquetRoot column:ParquetColumn created_by:ParquetCreator
+row_group_rows:ParquetGroupRows calls_per_group:ParquetCalls
+encoding:ParquetEncoding dictionary:false compression:ParquetCompression
+statistics:ParquetStatistics column_index:false offset_index:false
+bloom_filter:false key_value_metadata:false
+data_page_size_limit:ParquetPageBytes data_page_row_count_limit:ParquetGroupRows
+write_batch_size:ParquetBatchRows"""
+
+[literal]
+ParquetCrate = "57.3.3"
+ParquetWriter = "SerializedFileWriter"
+ParquetFormat = "PARQUET_1_0"
+ParquetRoot = "schema"
+ParquetColumn = "REQUIRED BYTE_ARRAY fragment"
+ParquetCreator = "ParquetProfile@1"
+ParquetGroupRows = "65536"
+ParquetCalls = "1"
+ParquetEncoding = "PLAIN"
+ParquetCompression = "UNCOMPRESSED"
+ParquetStatistics = "NONE"
+ParquetPageBytes = "1048576"
+ParquetBatchRows = "1024"
