@@ -132,9 +132,11 @@ fn status(error: Error) -> Status {
         Error::NotFound => Status::not_found(error.to_string()),
         Error::Conflict => Status::aborted(error.to_string()),
         Error::CatalogFull(_) => Status::resource_exhausted(error.to_string()),
-        Error::UnknownViewport | Error::PageTooSmall | Error::InvalidLicense => {
-            Status::invalid_argument(error.to_string())
-        }
+        Error::UnknownViewport
+        | Error::PageTooSmall
+        | Error::InvalidLicense
+        | Error::OutputMismatch
+        | Error::UnrestrictedQuarantine => Status::invalid_argument(error.to_string()),
         Error::MissingProject | Error::Unstaged | Error::ProjectMismatch => {
             Status::failed_precondition(error.to_string())
         }
@@ -408,6 +410,22 @@ fn test_directory(name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_output_mismatch_is_invalid_argument() {
+        let error = Error::OutputMismatch;
+        let reply = status(error);
+        assert_eq!(reply.code(), tonic::Code::InvalidArgument);
+        assert_eq!(reply.message(), error.to_string());
+    }
+
+    #[test]
+    fn install_unrestricted_quarantine_is_invalid_argument() {
+        let error = Error::UnrestrictedQuarantine;
+        let reply = status(error);
+        assert_eq!(reply.code(), tonic::Code::InvalidArgument);
+        assert_eq!(reply.message(), error.to_string());
+    }
 
     #[test]
     fn one_directory_only_after_negotiation() {
