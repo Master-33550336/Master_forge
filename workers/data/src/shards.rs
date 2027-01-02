@@ -1,5 +1,9 @@
 //! The manifest identifies the entire file, including the footer. The writer's
 //! schema, grouping, batch boundaries and page limits are part of that identity.
+use mf_types::{
+    ObjectType,
+    records::{Occurrence, ParquetProfile, Representation, Shard},
+};
 use parquet::{
     basic::{Compression, Encoding},
     data_type::{ByteArray, ByteArrayType},
@@ -23,12 +27,16 @@ const BATCH: usize = 1024;
 pub enum ShardError {
     Limit,
     Write,
+    Span,
 }
 impl fmt::Display for ShardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Limit => {
                 "Shard exceeds the byte budget or page format. Check the quota and fragment sizes."
+            }
+            Self::Span => {
+                "Shard differs from the accepted records. Check the spans, order and file contents."
             }
             Self::Write => {
                 "Cannot encode the Parquet shard. Check the fragment layout and output budget."
@@ -85,6 +93,13 @@ pub fn write_parquet(rows: &[&[u8]], limit: usize) -> Result<Vec<u8>, ShardError
             }
         }
     }
+    write_groups(rows.chunks(GROUP), limit)
+}
+
+fn write_groups<'a>(
+    groups: impl Iterator<Item = &'a [&'a [u8]]>,
+    limit: usize,
+) -> Result<Vec<u8>, ShardError> {
     let schema = parse_message_type("message schema { REQUIRED BYTE_ARRAY fragment; }")?;
     let properties = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_1_0)
@@ -107,7 +122,7 @@ pub fn write_parquet(rows: &[&[u8]], limit: usize) -> Result<Vec<u8>, ShardError
         limit,
     };
     let mut writer = SerializedFileWriter::new(output, schema.into(), properties.into())?;
-    for group in rows.chunks(GROUP) {
+    for group in groups {
         let mut values = Vec::new();
         values
             .try_reserve_exact(group.len())
@@ -126,4 +141,74 @@ pub fn write_parquet(rows: &[&[u8]], limit: usize) -> Result<Vec<u8>, ShardError
         rg.close()?;
     }
     Ok(writer.into_inner()?.bytes)
+}
+
+#[cfg(test)]
+mod span_tests;
+
+/// One accepted source row in supplied order. Raw ranges include delimiters.
+pub struct Accepted<'a> {
+    pub occurrence: Occurrence,
+    pub raw: std::ops::Range<u64>,
+    pub payload: &'a [u8],
+}
+
+/// Check coverage independently of shard cut policy. Recreate the expected
+/// file from verified rows so that a changed value, group or footer cannot
+/// pass by presenting plausible spans. The profile has only literal fields.
+pub fn check_parquet_spans(
+    _profile: &ParquetProfile,
+    accepted: &[Accepted<'_>],
+    shards: &[Shard],
+    limit: usize,
+) -> Result<(), ShardError> {
+    let mut records = accepted.iter();
+    let mut row = records.next();
+    let mut offset = 0usize;
+    for shard in shards {
+        if shard.representation != Representation::Parquet || shard.spans.is_empty() {
+            return Err(ShardError::Span);
+        }
+        let mut position = 0u64;
+        let mut fragments = Vec::new();
+        if shard.spans.len() > limit / 4 {
+            return Err(ShardError::Limit);
+        }
+        fragments
+            .try_reserve_exact(shard.spans.len())
+            .map_err(|_| ShardError::Limit)?;
+        for span in &shard.spans {
+            let record = row.ok_or(ShardError::Span)?;
+            if span.occurrence != record.occurrence
+                || span.raw_start != record.raw.start
+                || span.raw_end != record.raw.end
+                || span.raw_start > span.raw_end
+                || span.record_offset != offset as u64
+                || span.shard_offset != position
+                || (span.length == 0 && !record.payload.is_empty())
+            {
+                return Err(ShardError::Span);
+            }
+            let len = usize::try_from(span.length).map_err(|_| ShardError::Limit)?;
+            let end = offset.checked_add(len).ok_or(ShardError::Limit)?;
+            fragments.push(record.payload.get(offset..end).ok_or(ShardError::Span)?);
+            position = position.checked_add(span.length).ok_or(ShardError::Limit)?;
+            offset = end;
+            if end == record.payload.len() {
+                offset = 0;
+                row = records.next();
+            }
+        }
+        if position != shard.elements {
+            return Err(ShardError::Span);
+        }
+        let file = write_parquet(&fragments, limit)?;
+        if ObjectType::BLOB.id_of(&file).as_bytes() != &shard.content {
+            return Err(ShardError::Span);
+        }
+    }
+    if row.is_some() {
+        return Err(ShardError::Span);
+    }
+    Ok(())
 }
