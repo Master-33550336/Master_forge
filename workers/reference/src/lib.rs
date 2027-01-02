@@ -11,16 +11,19 @@ pub fn two_tap<const N: usize>(x: [f64; N], lag: [f64; N]) -> [f64; N] {
     u
 }
 
+mod budget;
 mod numbers;
 mod ops;
 mod random;
 mod run;
 mod types;
 pub mod v3;
+pub mod weights;
+pub use budget::ReferenceBudget;
 pub use mf_wire::record::ElementType as Element;
 pub use numbers::{arithmetic, exp};
 pub use random::{PathStep, block, blocks, derive};
-pub use run::reference;
+pub use run::{reference, reference_with_budget};
 // The limits of the registry, not a copy of them.
 use mf_air::inspection::{self, MAX_TYPE_DEPTH};
 use std::{
@@ -37,6 +40,8 @@ pub enum Error {
     DivisorNotPositive,
     OpaqueFault,
     NotExact,
+    KeyReused,
+    StartNotLegal(u64),
     ShapeMismatch,
     AxisMissing,
     AxisRepeated,
@@ -48,6 +53,7 @@ pub enum Error {
     WrongArithmetic,
     InvalidProgram,
     Budget,
+    ReferenceTooLarge,
     InvalidArtifact,
 }
 impl Error {
@@ -61,6 +67,8 @@ impl Error {
             DivisorNotPositive => "DivisorNotPositive",
             OpaqueFault => "OpaqueFault",
             NotExact => "NotExact",
+            KeyReused => "KeyReused",
+            StartNotLegal(_) => "StartNotLegal",
             ShapeMismatch => "ShapeMismatch",
             AxisMissing => "AxisMissing",
             AxisRepeated => "AxisRepeated",
@@ -72,6 +80,7 @@ impl Error {
             WrongArithmetic => "WrongArithmetic",
             InvalidProgram => "InvalidProgram",
             Budget => "Budget",
+            ReferenceTooLarge => "ReferenceTooLarge",
             InvalidArtifact => "InvalidArtifact",
         }
     }
@@ -113,14 +122,11 @@ fn count(d: &[usize]) -> Result<usize> {
     if d.len() > mf_wire::MAX_LINKS {
         return Err(Error::Budget);
     }
-    if d.contains(&0) {
-        return Ok(0);
+    let len = ops::elements(d)?;
+    if len > MAX_ELEMENTS {
+        return Err(Error::Budget);
     }
-    d.iter().try_fold(1usize, |a, &b| {
-        a.checked_mul(b)
-            .filter(|n| *n <= MAX_ELEMENTS)
-            .ok_or(Error::Budget)
-    })
+    Ok(len)
 }
 
 #[derive(Clone, Debug)]
@@ -136,12 +142,21 @@ impl Tensor {
         }
     }
     fn check(&self, name: &str) -> Result<()> {
+        self.check_with_budget(name, None)
+    }
+    fn check_with_budget(&self, name: &str, budget: Option<ReferenceBudget>) -> Result<()> {
         let (e, d) = self.ty.array()?;
-        if self.data.len() != count(d)? {
+        let len = if budget.is_some() {
+            ops::elements(d)?
+        } else {
+            count(d)?
+        };
+        if self.data.len() != len {
             return Err(Error::ShapeMismatch);
         }
         numbers::supported(e, name)?;
-        for &v in self.data.iter() {
+        for (i, &v) in self.data.iter().enumerate() {
+            budget::poll(budget, i)?;
             v.check(e)?;
             if matches!(name, "input" | "weight" | "state_in")
                 && let Number::Float(x) = v

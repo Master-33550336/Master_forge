@@ -55,7 +55,7 @@ fn check_mask(w: u32, rank: usize) -> Result<()> {
 }
 
 /// Without the size limit of a run: this counts for a region that never runs too.
-fn elements(d: &[usize]) -> Result<usize> {
+pub(super) fn elements(d: &[usize]) -> Result<usize> {
     if d.contains(&0) {
         return Ok(0);
     }
@@ -238,24 +238,38 @@ pub(super) fn check(n: &Node, args: &[&Type]) -> Result<Vec<Option<usize>>> {
 }
 
 pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
+    eval_with_budget(n, args, None)
+}
+
+pub(super) fn eval_with_budget(
+    n: &Node,
+    args: &[&Tensor],
+    budget: Option<ReferenceBudget>,
+) -> Result<Tensor> {
     let src_axes = check(n, &args.iter().map(|a| &a.ty).collect::<Vec<_>>())?;
     let name = n.op.as_str();
     let w = n.word;
     let ty = &n.types[0];
     let (e, d) = ty.array()?;
-    let len = count(d)?;
+    let len = if budget.is_some() {
+        elements(d)?
+    } else {
+        count(d)?
+    };
     let data: Vec<Number> = match (name, args) {
         ("const", []) => vec![numbers::literal(e, w)?; len],
         ("add" | "sub" | "mul" | "div" | "lt" | "ge", [a, b]) => {
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
+                budget::poll(budget, i)?;
                 out.push(binary(name, a.data[i], b.data[i], e)?)
             }
             out
         }
         ("neg" | "square" | "exp" | "sqrt" | "convert" | "stop_gradient", [a]) => {
             let mut out = Vec::with_capacity(len);
-            for &x in a.data.iter() {
+            for (i, &x) in a.data.iter().enumerate() {
+                budget::poll(budget, i)?;
                 out.push(match (name, x) {
                     ("neg", Float(f)) => Float(-f),
                     ("neg", Int(i)) => Int(-i),
@@ -273,13 +287,14 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             let scalar = c.ty.array()?.1.is_empty();
             (0..len)
                 .map(|i| {
-                    if c.data[if scalar { 0 } else { i }].truth() {
+                    budget::poll(budget, i)?;
+                    Ok(if c.data[if scalar { 0 } else { i }].truth() {
                         a.data[i]
                     } else {
                         b.data[i]
-                    }
+                    })
                 })
-                .collect()
+                .collect::<Result<_>>()?
         }
         ("matmul", [a, b, start]) => {
             let ([_, k], [_, cols]) = (a.ty.array()?.1, b.ty.array()?.1) else {
@@ -289,6 +304,7 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             for (index, r) in out.iter_mut().enumerate() {
                 let (i, j) = (index / cols, index % cols);
                 for q in 0..*k {
+                    budget::poll(budget, q)?;
                     let product = binary("mul", a.data[i * k + q], b.data[q * cols + j], e)?;
                     *r = binary("add", *r, product, e)?;
                 }
@@ -303,6 +319,7 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
                 None => vec![Int(0); len],
             };
             for (mut i, &x) in a.data.iter().enumerate() {
+                budget::poll(budget, i)?;
                 let (mut j, mut stride, mut first) = (0, 1, true);
                 for (axis, &width) in ad.iter().enumerate().rev() {
                     let pos = i % width;
@@ -328,15 +345,20 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
         ("roll", [a]) => {
             let axis = (w & 255) as usize;
             let width = a.ty.array()?.1[axis];
-            let stride = if len == 0 { 0 } else { count(&d[axis + 1..])? };
+            let stride = if len == 0 {
+                0
+            } else {
+                elements(&d[axis + 1..])?
+            };
             let shift = (w as i32 >> 8) as i64;
             (0..len)
                 .map(|i| {
+                    budget::poll(budget, i)?;
                     let pos = i / stride % width;
                     let src = (pos as i64 + shift).rem_euclid(width as i64) as usize;
-                    a.data[i - pos * stride + src * stride]
+                    Ok(a.data[i - pos * stride + src * stride])
                 })
-                .collect()
+                .collect::<Result<_>>()?
         }
         ("broadcast" | "transpose", [a]) => {
             let (_, ad) = a.ty.array()?;
@@ -348,6 +370,7 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             }
             (0..len)
                 .map(|mut i| {
+                    budget::poll(budget, i)?;
                     let mut j = 0;
                     for (width, axis) in d.iter().zip(&src_axes).rev() {
                         if let Some(k) = axis {
@@ -355,9 +378,9 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
                         }
                         i /= width;
                     }
-                    a.data[j]
+                    Ok(a.data[j])
                 })
-                .collect()
+                .collect::<Result<_>>()?
         }
         _ => return Err(ShapeMismatch),
     };

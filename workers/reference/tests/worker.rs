@@ -82,6 +82,20 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
         grant: Some(vec![1; 16]),
         program: Some(vec![1; 32]),
         deadline_ms: Some(u64::MAX),
+        limits: if matches!(broken, "memory" | "time" | "sufficient") {
+            vec![
+                Charge {
+                    meter: Some(Meter::WallNanoseconds as i32),
+                    amount: Some(if broken == "time" { 1 } else { 60_000_000_000 }),
+                },
+                Charge {
+                    meter: Some(Meter::MemoryBytes as i32),
+                    amount: Some(if broken == "memory" { 1 } else { 1 << 20 }),
+                },
+            ]
+        } else {
+            vec![]
+        },
         inputs: vec![NamedObject {
             name: Some("design".into()),
             object: Some(id.as_bytes().to_vec()),
@@ -352,4 +366,23 @@ fn a_single_repeat_and_a_refused_load() {
         if f.outcome() == Outcome::Refused && f.reason() == "AlreadyLoaded"),
         "{messages:?}"
     );
+}
+
+#[test]
+fn worker_enforces_assignment_budget() {
+    for which in ["memory", "time", "sufficient"] {
+        let result = run(&[CallKind::Load, CallKind::Run], which);
+        let [Message::Capture(a), Message::Capture(b), Message::Final(_)] = result.as_slice()
+        else {
+            panic!("{result:?}")
+        };
+        for capture in [a, b] {
+            if which == "sufficient" {
+                assert_eq!(capture.outputs[0].words(), 0.25f64.to_le_bytes().repeat(2));
+            } else {
+                assert_eq!(capture.refusal.as_deref(), Some("ReferenceTooLarge"));
+                assert!(capture.outputs.is_empty());
+            }
+        }
+    }
 }

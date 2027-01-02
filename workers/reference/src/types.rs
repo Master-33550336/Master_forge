@@ -209,9 +209,14 @@ struct Check<'a> {
     /// Another input became a key. All types that depend on it are read again.
     again: bool,
     fuel: usize,
+    budget: Option<crate::ReferenceBudget>,
 }
 /// Check all types. The floors draw from the fuel of the run.
-pub(super) fn check(program: &Program, run: &mut usize) -> Result<()> {
+pub(super) fn check(
+    program: &Program,
+    run: &mut usize,
+    budget: Option<crate::ReferenceBudget>,
+) -> Result<()> {
     // Choice of fuel, in nodes and operands.
     const FUEL: usize = 16 * mf_wire::MAX_NODES;
     let mut check = Check {
@@ -223,6 +228,7 @@ pub(super) fn check(program: &Program, run: &mut usize) -> Result<()> {
         slots: HashMap::new(),
         again: false,
         fuel: FUEL,
+        budget,
     };
     loop {
         let result = check.region("main", Place::Main, &[], 0);
@@ -350,6 +356,9 @@ fn can_fail(n: &Node, args: &[&Type]) -> Result<bool> {
 
 impl<'a> Check<'a> {
     fn spend(&mut self, n: usize) -> Result<()> {
+        if let Some(budget) = self.budget {
+            budget.check()?;
+        }
         self.fuel = self.fuel.checked_sub(n).ok_or(Budget)?;
         Ok(())
     }

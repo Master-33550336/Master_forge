@@ -271,3 +271,113 @@ fn unbound_control_rejects_negative_delivery() {
         assert_eq!(g.status(id), Some(&State::Unverified));
     }
 }
+
+#[test]
+fn retained_sites_keep_positions_and_identity() {
+    use mf_types::ObjectType;
+    let mut b = AirBuilder::new();
+    let v = Type::f32([Dim::Lit(2)]);
+    let x = b.op(Op::builtin("input", v.clone(), 0), &[]);
+    let y = b.op(Op::builtin("input", v.clone(), 1), &[]);
+    let added = b.op(Op::builtin("add", v.clone(), 0), &[x, x]);
+    let out = b.op(Op::builtin("sub", v, 0), &[added, y]);
+    let r = b.region(&[], &[out]);
+    let bytes = b.encode_segment(r).unwrap();
+    let id = ObjectType::AIR_SEGMENT.id_of(&bytes);
+    let limits = inspection::Limits {
+        nodes: 5,
+        depth: 5,
+        bytes: bytes.len(),
+        items: bytes.len(),
+    };
+    let lock = inspection::lock();
+    let opened = retained_sites(&bytes, id, &lock, limits).unwrap();
+    let uses = opened.uses().collect::<Vec<_>>();
+    assert_eq!(
+        uses,
+        [
+            (1, LinkPosition::Operand(0), 0),
+            (1, LinkPosition::Operand(1), 0),
+            (3, LinkPosition::Operand(0), 1),
+            (3, LinkPosition::Operand(1), 2),
+            (4, LinkPosition::Exit(0), 3)
+        ]
+    );
+    assert_eq!(opened.digest(), b.ordered(r).unwrap());
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(retained_sites(&changed, id, &lock, limits).is_err());
+    assert!(
+        retained_sites(
+            &changed,
+            ObjectType::AIR_SEGMENT.id_of(&changed),
+            &lock,
+            limits
+        )
+        .is_err()
+    );
+    let mut incomplete = lock.clone();
+    incomplete.retain(|e| e.definition.name != "add");
+    assert!(retained_sites(&bytes, id, &incomplete, limits).is_err());
+    assert!(retained_sites(&bytes, id, &lock, inspection::Limits { nodes: 4, ..limits }).is_err());
+}
+
+#[test]
+fn stored_walk_separates_operands_from_nesting() {
+    let reopen = |b: &AirBuilder, r| {
+        let bytes = b.encode_segment(r).unwrap();
+        let id = ObjectType::AIR_SEGMENT.id_of(&bytes);
+        retained_sites(
+            &bytes,
+            id,
+            &inspection::lock(),
+            inspection::Limits {
+                nodes: b.rows().len(),
+                depth: b.rows().len(),
+                bytes: bytes.len(),
+                items: bytes.len(),
+            },
+        )
+        .unwrap()
+    };
+    for blocks in [1, 4, 5, 6, 32, 128] {
+        for len in [Dim::Lit(8), Dim::Var("T".into())] {
+            let (b, r) = attention::stack(blocks, len);
+            let opened = reopen(&b, r);
+            assert_eq!(opened.reader().views().len(), 40 * blocks + 2);
+            assert_eq!(
+                opened.uses().count(),
+                b.rows().iter().map(|row| row.links.len()).sum::<usize>()
+            );
+        }
+    }
+    for length in [127, 128, 129] {
+        let mut b = AirBuilder::new();
+        let t = Type::f32([Dim::Lit(4)]);
+        let mut x = b.op(Op::builtin("input", t.clone(), 0), &[]);
+        for _ in 0..length {
+            x = b.op(Op::builtin("add", t.clone(), 0), &[x, x]);
+        }
+        let r = b.region(&[], &[x]);
+        let opened = reopen(&b, r);
+        let expected = (1..=length)
+            .flat_map(|row| {
+                [
+                    (row, LinkPosition::Operand(0), row - 1),
+                    (row, LinkPosition::Operand(1), row - 1),
+                ]
+            })
+            .chain([(length + 1, LinkPosition::Exit(0), length)]);
+        assert!(opened.uses().eq(expected));
+    }
+    let (b, r) = nested(64);
+    assert_eq!(
+        reopen(&b, r)
+            .uses()
+            .filter(|(_, kind, _)| matches!(kind, LinkPosition::Child(_)))
+            .count(),
+        64
+    );
+    let (b, r) = nested(65);
+    assert_eq!(b.encode_segment(r), Err(mf_air::Error::RegionDepth));
+}

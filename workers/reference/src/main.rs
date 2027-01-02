@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! JOIN Replace the framing loop with the shared supervised worker loop.
-use mf_reference::{Design, Element, Error, Number, Report, Tensor, Type, arithmetic, reference};
+use mf_reference::{
+    Design, Element, Error, Number, ReferenceBudget, Report, Tensor, Type, arithmetic, reference,
+    reference_with_budget,
+};
 use mf_types::{ObjectId, RequestId};
 use mf_wire::{
     Codec, Frame, JOBS, MAX_BYTES, MAX_DEPTH, MAX_OBJECTS, Message, StreamError, record::*,
@@ -15,7 +18,27 @@ use std::{
 fn reason(e: Error) -> String {
     match e {
         Error::Unsupported(name) => format!("Unsupported({name})"),
+        Error::StartNotLegal(port) => format!("StartNotLegal({port})"),
         other => other.kind().into(),
+    }
+}
+
+fn assigned_budget(a: &Assignment, start: Instant) -> Result<Option<ReferenceBudget>, Error> {
+    let amount = |meter| {
+        a.limits
+            .iter()
+            .find(|v| v.meter() == meter)
+            .map(Charge::amount)
+    };
+    match (amount(Meter::MemoryBytes), amount(Meter::WallNanoseconds)) {
+        (None, None) => Ok(None),
+        (Some(bytes), Some(ns)) => Ok(Some(ReferenceBudget {
+            memory_bytes: bytes.try_into().map_err(|_| Error::ReferenceTooLarge)?,
+            deadline: start
+                .checked_add(Duration::from_nanos(ns))
+                .ok_or(Error::ReferenceTooLarge)?,
+        })),
+        _ => Err(Error::ReferenceTooLarge),
     }
 }
 
@@ -263,7 +286,11 @@ impl<W: Write> Sender<W> {
                             ..Default::default()
                         };
                         let begin = Instant::now();
-                        let answer = reference(&p, &slots);
+                        let answer = match assigned_budget(a, start) {
+                            Ok(Some(budget)) => reference_with_budget(&p, &slots, budget),
+                            Ok(None) => reference(&p, &slots),
+                            Err(e) => Err(e),
+                        };
                         let end = Instant::now();
                         result.refusal = match answer {
                             Ok(r) => capture(&mut result, r).err().map(String::from),
@@ -335,6 +362,7 @@ mod tests {
             "Unsupported(sample)"
         );
         assert_eq!(reason(Error::ShapeMismatch), "ShapeMismatch");
+        assert_eq!(reason(Error::StartNotLegal(2)), "StartNotLegal(2)");
     }
 
     #[test]
