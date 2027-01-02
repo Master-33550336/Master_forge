@@ -35,6 +35,7 @@ fn policy(role: &str, licence: &str, notice: bool) -> Result<(), &'static str> {
                 "BSD-3-Clause",
                 "MIT OR APACHE-2.0",
                 "MIT/APACHE-2.0",
+                "APACHE-2.0 / MIT",
                 "APACHE-2.0 OR MIT",
                 "UNLICENSE OR MIT",
                 "(MIT OR APACHE-2.0) AND UNICODE-3.0",
@@ -152,6 +153,37 @@ fn notices(dir: &Path) -> bool {
                     .is_some_and(|s| !s.trim_matches(preamble).is_empty())
         })
     })
+}
+
+// The two reviewed archives carry their full MIT notice in the source
+// header. Updating either version requires a fresh review of the archive.
+fn package_notice(root: &Path, package: &Value, dir: &Path) -> bool {
+    let file = match (package["name"].as_str(), package["version"].as_str()) {
+        (Some("tonic-prost" | "tonic-prost-build"), Some("0.14.9")) => "src/lib.rs",
+        _ => return notices(dir),
+    };
+    if package["license"] != "MIT" {
+        return false;
+    }
+    let (Ok(source), Ok(reference)) = (
+        fs::read_to_string(dir.join(file)),
+        fs::read_to_string(root.join("LICENSE-MIT")),
+    ) else {
+        return false;
+    };
+    let Some((header, _)) = source.strip_prefix("/*").and_then(|s| s.split_once("*/")) else {
+        return false;
+    };
+    let Some((_, body)) = reference.split_once("Permission is hereby granted") else {
+        return false;
+    };
+    let header = header
+        .lines()
+        .map(|line| line.trim().trim_start_matches('*'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expected = format!("Copyright 2025 gRPC authors. Permission is hereby granted{body}");
+    header.split_whitespace().eq(expected.split_whitespace())
 }
 
 fn preamble(c: char) -> bool {
@@ -516,7 +548,7 @@ pub fn check(root: &Path, meta: &Value) -> Result<(), Vec<String>> {
             && p["manifest_path"]
                 .as_str()
                 .and_then(|s| Path::new(s).parent())
-                .is_some_and(notices);
+                .is_some_and(|dir| package_notice(root, p, dir));
         let license = p["license"].as_str().unwrap_or_default();
         if let Err(e) = policy(role, license, notice) {
             reasons.push(format!("{} ({license}): {e}", p["name"]));
@@ -1359,4 +1391,59 @@ fn wrapped_notice_headings() {
     }
     fs::remove_dir_all(root).unwrap();
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+// Local transport registration.
+#[test]
+fn transport_dual_spelling() {
+    assert!(policy("library", "Apache-2.0 / MIT", true).is_ok());
+    assert!(policy("library", "Apache-2.0 / MIT", false).is_err());
+    assert!(policy("library", "Apache-2.0 / GPL", true).is_err());
+}
+
+#[test]
+fn transport_embedded_notices() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = repo
+        .join("target")
+        .join(format!("transport-notices-{}", std::process::id()));
+    let dir = root.join("dependency");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(root.join("tools/xtask")).unwrap();
+    for name in ["LICENSE", "LICENSE-MIT", "tools/xtask/licences.toml"] {
+        fs::copy(repo.join(name), root.join(name)).unwrap();
+    }
+    let mit = fs::read_to_string(root.join("LICENSE-MIT")).unwrap();
+    let text = format!(
+        "/*\n * Copyright 2025 gRPC authors.\n *\n * Permission is hereby granted{}\n */",
+        mit.split_once("Permission is hereby granted")
+            .unwrap()
+            .1
+            .trim_end()
+            .replace('\n', "\n * ")
+    );
+    for name in ["tonic-prost", "tonic-prost-build"] {
+        let accepts = |name: &str, version: &str| {
+            let meta = serde_json::json!({"packages":[{"name":name, "version":version,
+                "license":"MIT", "manifest_path":dir.join("Cargo.toml")}],"workspace_members":[]});
+            check(&root, &meta).is_ok()
+        };
+        let src = dir.join("src/lib.rs");
+        fs::write(&src, &text).unwrap();
+        assert!(accepts(name, "0.14.9"));
+        assert!(!accepts(name, "0.14.10"));
+        assert!(!accepts("other", "0.14.9"));
+        for invalid in [
+            "",
+            "/* MIT License */",
+            &text.replace("WITHOUT WARRANTY", "WITH WARRANTY"),
+            &text.replace("Copyright 2025 gRPC authors.", ""),
+        ] {
+            fs::write(&src, invalid).unwrap();
+            assert!(!accepts(name, "0.14.9"));
+        }
+        fs::remove_file(src).unwrap();
+        assert!(!accepts(name, "0.14.9"));
+    }
+    fs::remove_dir_all(root).unwrap();
 }

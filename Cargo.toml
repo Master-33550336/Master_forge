@@ -36,6 +36,14 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+# Local control protocol.
+tonic = { version = "=0.14.9", default-features = false, features = ["codegen"] }
+tonic-prost = "=0.14.9"
+tonic-prost-build = { version = "=0.14.9", default-features = false }
+tokio = { version = "=1.54.1", features = ["rt", "net", "time"] }
+tokio-stream = { version = "=0.1.19", default-features = false, features = ["net"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 prost = "=0.14.6"
 prost-build = "=0.14.6"
 prost-types = "=0.14.6"

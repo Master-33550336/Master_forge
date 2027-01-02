@@ -1060,12 +1060,22 @@ fn only_parts(rust: &BTreeSet<PathBuf>, meta: &Value, table: &Table) -> Result<(
             .parent()
             .and_then(|d| d.canonicalize().ok())
             .ok_or("missing directory")?;
+        let mut sent = false;
         for file in rust.iter().filter(|f| f.starts_with(&dir)) {
             let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
             let tokens = module_tokens(&text)?;
             for (i, token) in tokens.iter().enumerate() {
                 let fits = matches!(&tokens[i + 1..], [":", ":", next, ..] if ident(next) == part);
-                if ident(token) == from && !fits {
+                if ident(token) != from {
+                    continue;
+                }
+                // The SDK shares the client's graph row, but only the
+                // transport implementation may name the OS sender, once.
+                let client_os = from == "mf_os"
+                    && (name != "mf-client"
+                        || *file != dir.join("src/transport/directory.rs")
+                        || std::mem::replace(&mut sent, true));
+                if !fits || client_os {
                     return Err(format!(
                         "{}: {name} may name only {from}::{part}",
                         file.display()
@@ -1416,4 +1426,37 @@ fn workspace_input_syntax() {
         let tokens = module_tokens(text).unwrap();
         assert_eq!(check_input_syntax(&tokens, false).is_ok(), ok, "{text}");
     }
+}
+
+#[test]
+fn client_cannot_make_a_second_os_call() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let table = Table::parse(include_str!("../edges.toml")).unwrap();
+    let meta = serde_json::json!({"packages": [{
+        "name":"mf-client", "manifest_path":root.join("Cargo.toml")
+    }]});
+    let fixture = root.join("fixtures/client_os.rs").canonicalize().unwrap();
+    let error = only_parts(&[fixture].into(), &meta, &table).unwrap_err();
+    assert!(error.contains("mf_os::send_directory"), "{error}");
+}
+
+#[test]
+fn client_sender_is_allowed_once_in_the_transport_file() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("client-sender-{}", std::process::id()));
+    let file = root.join("src/transport/directory.rs");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let table = Table::parse(include_str!("../edges.toml")).unwrap();
+    let meta = serde_json::json!({"packages": [{
+        "name":"mf-client", "manifest_path":root.join("Cargo.toml")
+    }]});
+    let call = "let _ = mf_os::send_directory::send(socket, dir, bytes);";
+    std::fs::write(&file, format!("fn send() {{ {call} }}")).unwrap();
+    let files = [file.canonicalize().unwrap()].into();
+    only_parts(&files, &meta, &table).unwrap();
+    std::fs::write(&file, format!("fn send() {{ {call} {call} }}")).unwrap();
+    let error = only_parts(&files, &meta, &table).unwrap_err();
+    assert!(error.contains("mf_os::send_directory"), "{error}");
+    std::fs::remove_dir_all(root).unwrap();
 }

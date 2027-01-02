@@ -1,0 +1,13 @@
+syntax = "proto3";
+package forge.service.v1;
+
+import "contract.proto";
+
+// Each call carries the version and request ID in its original envelope.
+// Negotiate must be the first call on each local connection.
+service Control {
+  rpc Negotiate(forge.v1.Frame) returns (forge.v1.Frame);
+  rpc Submit(forge.v1.Frame) returns (forge.v1.Frame);
+  rpc Watch(forge.v1.Frame) returns (stream forge.v1.Frame);
+  rpc GetView(forge.v1.Frame) returns (forge.v1.Frame);
+}

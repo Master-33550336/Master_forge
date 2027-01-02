@@ -504,3 +504,260 @@ fn unpack(body: Body, request: RequestId) -> Result<Message, Reason> {
         Body::Canonical(bytes) => Canonical(bytes),
     })
 }
+
+/// The local service uses the checked Frame envelope in both directions.
+pub mod service {
+    include!("../generated/forge.service.v1.rs");
+
+    use crate::{ALL, Codec, Frame, MAX_BYTES, MAX_DEPTH};
+    use prost::bytes::{Buf, BufMut};
+    use tonic::{
+        Status,
+        codec::{DecodeBuf, Decoder, EncodeBuf, Encoder},
+    };
+
+    /// Descriptors identify operations. Authorization always belongs to the broker.
+    pub struct Descriptor {
+        pub method: Method,
+        pub verb: &'static str,
+        pub rpc: &'static str,
+        pub streaming: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Access {
+        LocalHandshake,
+        CommitIntent,
+        ProjectRead,
+    }
+
+    impl Method {
+        pub fn access(self) -> Access {
+            match self {
+                Self::Negotiate => Access::LocalHandshake,
+                Self::Submit => Access::CommitIntent,
+                Self::Watch | Self::GetView => Access::ProjectRead,
+            }
+        }
+
+        pub fn feature(self) -> Option<u32> {
+            match self {
+                Self::Negotiate => None,
+                Self::Submit => Some(crate::SUBMIT),
+                Self::Watch => Some(crate::WATCH),
+                Self::GetView => Some(crate::VIEW),
+            }
+        }
+    }
+
+    /// View zero is the project object listing in catalog order.
+    pub fn registered_viewport(id: u64) -> Result<u64, &'static str> {
+        match id {
+            0 => Ok(id),
+            _ => Err("View unavailable for an unknown viewport. Use 0 for the project listing."),
+        }
+    }
+
+    pub const SOCKET: &str = "control.sock";
+    pub const SESSION: &str = "mf-session-bin";
+    pub const NONCE_BYTES: usize = 16;
+
+    pub fn peer_allowed(account: u32, peer: Option<u32>) -> bool {
+        peer == Some(account)
+    }
+
+    /// Tunable control budgets.
+    #[derive(Clone, Copy)]
+    pub struct Limits {
+        pub frame_bytes: u32,
+        pub rpc_ms: u32,
+        pub streams_per_client: u32,
+        pub clients: u32,
+    }
+
+    impl Default for Limits {
+        fn default() -> Self {
+            Self {
+                // Bytes per frame. Fits a page of 1024 object handles.
+                frame_bytes: 64 * 1024,
+                // Milliseconds per local call or idle peer. Include scheduling
+                // delays well beyond the measured 46.2 microsecond p99.
+                rpc_ms: 5000,
+                // Concurrent streams per client. One per control call.
+                streams_per_client: 4,
+                // Concurrent clients. Budget 8 MiB of frame data per direction.
+                clients: 32,
+            }
+        }
+    }
+    impl Limits {
+        pub fn deadline(self) -> std::time::Duration {
+            std::time::Duration::from_millis(self.rpc_ms.into())
+        }
+        pub fn validate(self) -> Result<(), &'static str> {
+            for (value, bound, name) in [
+                (self.frame_bytes, MAX_BYTES as u32, "frame_bytes"),
+                (self.rpc_ms, 60_000, "rpc_ms"),
+                (self.streams_per_client, 64, "streams_per_client"),
+                (self.clients, 256, "clients"),
+            ] {
+                if !(1..=bound).contains(&value) {
+                    return Err(name);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // Tonic enforces the configured length before allocating a frame. Keep
+    // the wire scan before Prost too, including duplicate and depth checks.
+    struct FrameCodec {
+        wire: Codec,
+    }
+    impl Default for FrameCodec {
+        fn default() -> Self {
+            Self {
+                wire: Codec::new(MAX_BYTES, MAX_DEPTH, ALL).expect("built-in wire limits"),
+            }
+        }
+    }
+    impl FrameCodec {
+        fn read(&self, bytes: &[u8]) -> Result<Frame, mf_types::Reason> {
+            self.wire.decode(bytes)
+        }
+    }
+    impl tonic::codec::Codec for FrameCodec {
+        type Encode = Frame;
+        type Decode = Frame;
+        type Encoder = Self;
+        type Decoder = Self;
+        fn encoder(&mut self) -> Self {
+            Self::default()
+        }
+        fn decoder(&mut self) -> Self {
+            Self::default()
+        }
+    }
+    impl Encoder for FrameCodec {
+        type Item = Frame;
+        type Error = Status;
+        fn encode(&mut self, item: Frame, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+            let bytes = self
+                .wire
+                .encode(item)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            dst.put_slice(&bytes);
+            Ok(())
+        }
+    }
+    impl Decoder for FrameCodec {
+        type Item = Frame;
+        type Error = Status;
+        fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Frame>, Status> {
+            let bytes = src.copy_to_bytes(src.remaining());
+            self.read(&bytes).map(Some).map_err(|e| match e {
+                mf_types::Reason::Version | mf_types::Reason::Required => {
+                    Status::failed_precondition(e.to_string())
+                }
+                _ => Status::invalid_argument(e.to_string()),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{ClientHello, Frame, Message, SUBMIT, pb};
+        use mf_types::RequestId;
+        use tonic_prost::prost::Message as _;
+
+        #[test]
+        fn control_frames_are_checked_before_prost_decoding() {
+            let id = RequestId::from_raw(1);
+            let hello = Frame {
+                request: id,
+                body: Message::Negotiate(ClientHello {
+                    offered: vec![SUBMIT],
+                    required: vec![SUBMIT],
+                }),
+            };
+            let bytes = FrameCodec::default().wire.encode(hello.clone()).unwrap();
+            let raw = pb::Frame::decode(bytes.as_slice()).unwrap();
+            assert_eq!(raw.version, Some(mf_types::VERSION));
+            assert_eq!(raw.request_id.unwrap(), id.raw().to_le_bytes());
+            assert!(matches!(raw.body, Some(pb::frame::Body::Negotiate(_))));
+            let mut duplicate = bytes;
+            duplicate.extend_from_slice(&[8, 1]);
+            assert!(pb::Frame::decode(duplicate.as_slice()).is_ok());
+            assert!(FrameCodec::default().read(&duplicate).is_err());
+        }
+
+        #[test]
+        fn descriptors_match_the_control_contract() {
+            use Access::*;
+            let expected = [
+                ("Negotiate", "negotiate", false, LocalHandshake, None),
+                ("Submit", "submit", false, CommitIntent, Some(SUBMIT)),
+                ("Watch", "watch", true, ProjectRead, Some(crate::WATCH)),
+                ("GetView", "get-view", false, ProjectRead, Some(crate::VIEW)),
+            ];
+            assert_eq!(COMMANDS.len(), expected.len());
+            for (d, expected) in COMMANDS.iter().zip(expected) {
+                assert_eq!(
+                    (
+                        d.rpc,
+                        d.verb,
+                        d.streaming,
+                        d.method.access(),
+                        d.method.feature()
+                    ),
+                    expected
+                );
+            }
+            // Local consent actions are never remote commands or tools.
+            for trusted in ["connect", "disconnect", "ai-mode-off"] {
+                assert!(!COMMANDS.iter().any(|d| d.verb == trusted));
+            }
+        }
+
+        #[test]
+        fn invalid_control_limits_name_the_setting() {
+            let defaults = Limits::default();
+            assert_eq!(defaults.validate(), Ok(()));
+            for n in [0, u32::MAX] {
+                for (limits, name) in [
+                    (
+                        Limits {
+                            frame_bytes: n,
+                            ..defaults
+                        },
+                        "frame_bytes",
+                    ),
+                    (
+                        Limits {
+                            rpc_ms: n,
+                            ..defaults
+                        },
+                        "rpc_ms",
+                    ),
+                    (
+                        Limits {
+                            streams_per_client: n,
+                            ..defaults
+                        },
+                        "streams_per_client",
+                    ),
+                    (
+                        Limits {
+                            clients: n,
+                            ..defaults
+                        },
+                        "clients",
+                    ),
+                ] {
+                    assert_eq!(limits.validate(), Err(name));
+                }
+            }
+        }
+    }
+}

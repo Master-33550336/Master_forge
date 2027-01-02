@@ -217,7 +217,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
             let listed = row.allowed.contains(to)
                 || row.external.contains(to)
                 || kind == "dev" && row.tests.contains(to);
-            if !listed || kind == "build" {
+            if !listed || kind == "build" || (name == "mf-sdk" && to == "mf-os") {
                 reasons.push(format!(
                     "{name} declares forbidden {kind} dependency {to} as {alias} for {target}"
                 ));

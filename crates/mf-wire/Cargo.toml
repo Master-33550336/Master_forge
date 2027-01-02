@@ -11,3 +11,9 @@ mf-types.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 prost-derive.workspace = true
+
+# Generated control service and independent Prost interoperability check.
+tonic.workspace = true
+
+[dev-dependencies]
+tonic-prost.workspace = true
