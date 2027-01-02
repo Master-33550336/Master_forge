@@ -71,6 +71,7 @@ operations! {
     Effect "effect",
     #[cfg(test)]
     WithdrawRead "withdraw read",
+    InstallOutput "install output",
     StageIntent "stage intent",
     CommitIntent "commit intent",
     ReceiptOf "receipt of",
@@ -114,6 +115,7 @@ impl Operation {
             | Self::Submit
             | Self::Publish
             | Self::Seal
+            | Self::InstallOutput
             | Self::StageIntent
             | Self::CommitIntent
             | Self::SealReplay => Purpose::New,
@@ -231,6 +233,7 @@ fn stored_names_never_change() {
         "RIGHT_POLICY_ADMIN",
         "effect",
         "withdraw read",
+        "install output",
         "stage intent",
         "commit intent",
         "receipt of",

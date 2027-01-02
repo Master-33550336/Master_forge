@@ -52,6 +52,11 @@ fn staged_many_chunks() {
             );
             assert!(out.refusal().is_none());
         }
+        let item = NamedObject {
+            name: Some("out.0".into()),
+            length: Some(length),
+            object: Some(hash.finish().unwrap().as_bytes().to_vec()),
+        };
         let mut end = vec![];
         codec
             .send(
@@ -62,11 +67,7 @@ fn staged_many_chunks() {
                         attempt: Some(1),
                         sequence: Some(count + 1),
                         outcome: Some(Outcome::Complete as i32),
-                        outputs: vec![NamedObject {
-                            name: Some("out.0".into()),
-                            length: Some(length),
-                            object: Some(hash.finish().unwrap().as_bytes().to_vec()),
-                        }],
+                        outputs: vec![item.clone()],
                         reason: None,
                     }),
                 },
@@ -74,5 +75,83 @@ fn staged_many_chunks() {
             .unwrap();
         out.append(&end);
         assert!(out.accepted(1));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        measure_install(&mut out, &item);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn measure_install(output: &mut Output, item: &NamedObject) {
+    use mf_platform::{
+        authority::{Actor, Call, Constraint, Factor, Permit, Policy, Right, Scope},
+        broker::{Broker, Local},
+        store::Config,
+    };
+    use mf_types::{Bytes, DomainId, ProjectId};
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("install-memory-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let directory = |name: &str| {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    };
+    let scope = Scope {
+        domain: DomainId::from_raw(1),
+        project: ProjectId::from_raw(2),
+        incarnation: 1,
+    };
+    let local = Local {
+        control: directory("control"),
+        project: directory("project"),
+        backup: directory("backup"),
+        key: [42; 32],
+        store_id: 1,
+        generation: 1,
+    };
+    let config = Config::new(
+        Some(30.),
+        Bytes::new(item.length()),
+        Bytes::new(1 << 26),
+        Bytes::new(1 << 30),
+        Bytes::new(1 << 20),
+    )
+    .unwrap();
+    let mut b = Broker::create(&directory("catalog"), scope, config, local).unwrap();
+    let c = Call {
+        actor: Actor {
+            principal: 1,
+            session: 1,
+            audience: 1,
+            purpose: 1,
+            recipient: 1,
+            attempt: 1,
+        },
+        grant: 1,
+        now: 1,
+    };
+    let factors = Factor::ALL.map(|f| (f, Constraint::Rights([Right::WriteNew].into())));
+    let permit = Permit {
+        policy: Policy {
+            factors: factors.into(),
+            extension: false,
+            campaign: false,
+            revision: 1,
+        },
+        parent: None,
+        objects: None,
+        expires: 100,
+        quota: item.length(),
+    };
+    b.grant(c, permit).unwrap();
+
+    let start = MEMORY.reset_peak();
+    let id = b.install_output(c, output, item, false, "fixture").unwrap();
+    let peak = MEMORY.peak() - start;
+    assert_eq!(id.as_bytes().as_slice(), item.object());
+    // The store uses one fixed stack buffer. A second copy on the heap would
+    // reach at least the smallest worker part measured here.
+    assert_eq!(peak, 0, "install allocated {peak} bytes");
+    drop(b);
+    fs::remove_dir_all(root).unwrap();
 }

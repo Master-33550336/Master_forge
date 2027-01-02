@@ -456,14 +456,34 @@ pub(crate) fn register_artifact(
     o: VerifiedObject,
     license: &str,
 ) -> Result<()> {
+    register_output(tx, key, o, license, false)
+}
+
+pub(crate) fn register_output(
+    tx: &Connection,
+    key: i64,
+    o: VerifiedObject,
+    license: &str,
+    restricted: bool,
+) -> Result<()> {
     let domain = o.domain.raw() as i64;
+    let classification = if restricted { "restricted" } else { "local" };
     let written = write(
         tx,
         "artifact",
         "INSERT INTO artifact(project,domain,id,digest,media_type,classification,license_id)
-                VALUES(?1,?2,?3,?3,?4,'local',?5) ON CONFLICT(project,id)
-                DO UPDATE SET license_id=excluded.license_id WHERE license_id=excluded.license_id",
-        params![key, domain, o.id().as_bytes(), o.spec.kind.name(), license],
+                VALUES(?1,?2,?3,?3,?4,?5,?6) ON CONFLICT(project,id)
+                DO UPDATE SET classification=CASE WHEN excluded.classification='restricted'
+                    THEN 'restricted' ELSE artifact.classification END
+                WHERE artifact.license_id=excluded.license_id",
+        params![
+            key,
+            domain,
+            o.id().as_bytes(),
+            o.spec.kind.name(),
+            classification,
+            license
+        ],
     )?;
     if written != 1 {
         return Err(license_conflict());
