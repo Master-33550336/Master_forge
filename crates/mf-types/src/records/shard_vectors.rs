@@ -1,5 +1,7 @@
 //! Agreement on synthetic preimages, decoded fragments and span units.
 //! These checks do not read Parquet files or authorize a manifest.
+mod plan;
+
 use super::*;
 use crate::ObjectType;
 use serde_json::Value as Json;

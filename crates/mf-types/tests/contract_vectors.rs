@@ -72,7 +72,7 @@ fn every_record_round_trips_with_independent_identities() {
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (75, 306, 25, 27)
+        (76, 309, 25, 27)
     );
     let fields = [
         "candidate",
@@ -126,6 +126,11 @@ fn comparison_writer_rejects_invalid_metadata_and_order() {
 fn matches_reason(reason: &str, path: &str, actual: Reason) -> bool {
     match reason {
         "version" => actual == Reason::Version,
+        "ZeroShardLimit"
+        | "MissingParquetProfile"
+        | "UnexpectedParquetProfile"
+        | "WrongParquetProfile"
+        | "ShardWithoutSpans" => format!("{actual:?}") == reason,
         "unknown purpose text" => {
             actual == Reason::UnknownPurposeText
                 && actual.to_string().contains("Unknown purpose text")
@@ -197,7 +202,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1493);
+    assert_eq!(ids.len(), 1525);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
