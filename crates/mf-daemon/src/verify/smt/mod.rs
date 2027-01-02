@@ -9,8 +9,11 @@ mod emit;
 mod problems;
 mod search;
 pub use emit::{Commands, Engine};
-pub use problems::*;
-pub use search::*;
+pub use problems::{Corner, CostBound, Op, Pipeline, Relation, Test};
+pub use search::{
+    Answer, Core, Purpose, Question, RepairClass, Site, SiteKind, check_cost_bound, check_lengths,
+    check_widths, vacuity,
+};
 
 #[cfg(test)]
 mod tests;

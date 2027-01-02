@@ -2,8 +2,8 @@
 //! restriction but never add one. All counterexamples go through AIR.
 use super::{Corner, CostBound, ReplayError, problems::monotone, replay_widths};
 use mf_air::v3_types::{
-    Constraint::*,
-    Dim::{self, *},
+    Constraint::{Divisible, Equal, Within},
+    Dim::{self, Add, Length, Literal, Product, Quotient, Remainder, Scale},
     Length as Binder, Range,
 };
 

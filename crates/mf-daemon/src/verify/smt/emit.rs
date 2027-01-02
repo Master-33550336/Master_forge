@@ -1,6 +1,9 @@
 //! SMT-LIB is output only. All names are generated from binder and site
 //! positions. The worker requests the matching continuation after check-sat.
-use super::{search::Goal, *};
+use super::{
+    Constraint, Dim, Length, Op, Pipeline, Purpose, Question, Relation, ReplayError, Scope, Test,
+    fmt, search::Goal,
+};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +35,7 @@ fn conjunction(parts: Vec<String>) -> String {
 
 impl Engine {
     fn term(self, d: &Dim) -> String {
-        use Dim::*;
+        use Dim::{Add, Length, Literal, Product, Quotient, Remainder, Scale};
         match self {
             Self::Z3 => match d {
                 Length(k) => format!("d{k}"),
@@ -61,7 +64,7 @@ impl Engine {
         }
     }
     fn predicate(self, c: &Constraint) -> String {
-        use Constraint::*;
+        use Constraint::{Conditioned, Divisible, Equal, Within};
         match c {
             Equal(a, b) => format!("(= {} {})", self.term(a), self.term(b)),
             Divisible(a, n) => format!("(= (mod {} {n}) 0)", self.term(a)),

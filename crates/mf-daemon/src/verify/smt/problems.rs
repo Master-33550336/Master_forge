@@ -180,7 +180,7 @@ impl Test {
     fn holds(&self, v: &[i64]) -> Result<bool, Error> {
         // Evaluate signed terms without interpreting negative integers as AIR extents.
         fn value(d: &Dim, v: &[i64]) -> Result<i128, Error> {
-            use Dim::*;
+            use Dim::{Add, Length, Literal, Product, Quotient, Remainder, Scale};
             let result = match d {
                 Length(k) => Some(i128::from(v[*k as usize])),
                 Literal(n) => Some(i128::from(*n)),
@@ -229,7 +229,7 @@ impl Relation {
         // Track symbolic dependence and explicit finiteness, including
         // factors nested inside sums. Constant scaling needs no bounds.
         fn refs(d: &Dim, bounds: &[Option<(i64, i64)>]) -> Result<(bool, bool), Error> {
-            use Dim::*;
+            use Dim::{Add, Length, Literal, Product, Quotient, Remainder, Scale};
             match d {
                 Literal(_) => Ok((false, true)),
                 Length(k) => {
