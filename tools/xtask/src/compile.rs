@@ -1439,3 +1439,24 @@ fn client_cannot_make_a_second_os_call() {
     let error = only_parts(&[fixture].into(), &meta, &table).unwrap_err();
     assert!(error.contains("mf_os::send_directory"), "{error}");
 }
+
+#[test]
+fn client_sender_is_allowed_once_in_the_transport_file() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("client-sender-{}", std::process::id()));
+    let file = root.join("src/transport/directory.rs");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let table = Table::parse(include_str!("../edges.toml")).unwrap();
+    let meta = serde_json::json!({"packages": [{
+        "name":"mf-client", "manifest_path":root.join("Cargo.toml")
+    }]});
+    let call = "let _ = mf_os::send_directory::send(socket, dir, bytes);";
+    std::fs::write(&file, format!("fn send() {{ {call} }}")).unwrap();
+    let files = [file.canonicalize().unwrap()].into();
+    only_parts(&files, &meta, &table).unwrap();
+    std::fs::write(&file, format!("fn send() {{ {call} {call} }}")).unwrap();
+    let error = only_parts(&files, &meta, &table).unwrap_err();
+    assert!(error.contains("mf_os::send_directory"), "{error}");
+    std::fs::remove_dir_all(root).unwrap();
+}
