@@ -1942,6 +1942,65 @@ structure!(RunKey, Some(RunKey::NAME), 21,
     provenance: [u8; 32],
 );
 
+literal!(ParquetCrate, b"57.3.3");
+
+literal!(ParquetWriter, b"SerializedFileWriter");
+
+literal!(ParquetFormat, b"PARQUET_1_0");
+
+literal!(ParquetRoot, b"schema");
+
+literal!(ParquetColumn, b"REQUIRED BYTE_ARRAY fragment");
+
+literal!(ParquetCreator, b"ParquetProfile@1");
+
+literal!(ParquetGroupRows, b"65536");
+
+literal!(ParquetCalls, b"1");
+
+literal!(ParquetEncoding, b"PLAIN");
+
+literal!(ParquetCompression, b"UNCOMPRESSED");
+
+literal!(ParquetStatistics, b"NONE");
+
+literal!(ParquetPageBytes, b"1048576");
+
+literal!(ParquetBatchRows, b"1024");
+
+structure!(PopulationEntry, None, 3,
+    manifest: [u8; 32],
+    occurrence: Occurrence,
+    start: u64,
+);
+
+structure!(ComponentIds, None, 2,
+    population: [u8; 32],
+    index_table: [u8; 32],
+);
+
+structure!(ParquetProfile, Some(ParquetProfile::NAME), 20,
+    crate_version: ParquetCrate,
+    writer: ParquetWriter,
+    format: ParquetFormat,
+    root: ParquetRoot,
+    column: ParquetColumn,
+    created_by: ParquetCreator,
+    row_group_rows: ParquetGroupRows,
+    calls_per_group: ParquetCalls,
+    encoding: ParquetEncoding,
+    dictionary: False,
+    compression: ParquetCompression,
+    statistics: ParquetStatistics,
+    column_index: False,
+    offset_index: False,
+    bloom_filter: False,
+    key_value_metadata: False,
+    data_page_size_limit: ParquetPageBytes,
+    data_page_row_count_limit: ParquetGroupRows,
+    write_batch_size: ParquetBatchRows,
+);
+
 structure!(Codec, None, 2,
     name: String,
     schema: [u8; 32],
@@ -2032,6 +2091,7 @@ messages!(
     RunPlan => RUN_SCHEMA,
     RunInvocation => RUN_SCHEMA,
     RunKey => RUN_SCHEMA,
+    ParquetProfile => SHARDS_SCHEMA,
     WorkerOffer => WORKER_SCHEMA,
     WorkerAgreement => WORKER_SCHEMA,
 );

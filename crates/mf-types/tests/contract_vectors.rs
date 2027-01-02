@@ -76,7 +76,7 @@ fn every_record_round_trips_with_independent_identities() {
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (77, 317, 25, 27)
+        (78, 318, 25, 27)
     );
     check_changes(
         &requests["ComparisonRequest"],
@@ -262,7 +262,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1494);
+    assert_eq!(ids.len(), 1532);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
