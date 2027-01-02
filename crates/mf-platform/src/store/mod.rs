@@ -13,7 +13,7 @@ mod segment;
 pub(crate) use catalog::project_key;
 pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
-pub(crate) use commit::{check_license, next_event, register_artifact};
+pub(crate) use commit::{check_license, next_event, register_artifact, register_output};
 use files::Files;
 pub(crate) use files::{is_upload, upload_uuid};
 pub(crate) use growth::{CLOSING_ROW, Growth};
@@ -28,6 +28,8 @@ use std::io;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use tests::install::staged_output;
 
 pub type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -67,6 +69,16 @@ pub struct ObjectSpec {
 }
 
 impl ObjectSpec {
+    fn check_limit(self, limit: Bytes) -> Result<()> {
+        if self.length > limit {
+            return Err(error(
+                7,
+                "Object exceeds its byte limit. Submit a smaller object.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Ingest only names for which the object contract defines an identity.
     pub fn new(name: &str, length: Bytes, expected: ObjectId) -> Result<Self> {
         let kind = ObjectType::ALL
@@ -167,6 +179,46 @@ impl Store {
         let staged: Result<_> = parts.map(|part| self.stage(part)).collect();
         staged.map(Ok)
     }
+    /// The supervisor supplies a bounded stream. An earlier stop may have
+    /// published this file without registering it. Verify it before reuse.
+    pub(crate) fn stage_output(
+        &mut self,
+        project: Option<i64>,
+        spec: ObjectSpec,
+        input: impl io::Read,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
+    ) -> Result<std::result::Result<VerifiedObject, Purpose>> {
+        // Only a pinned output of this project needs no new rows for storage.
+        // The write transaction still checks the space used by its answer.
+        let installed: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifact a JOIN pin USING(domain,digest)
+                 WHERE a.project=? AND a.domain=? AND a.id=? AND a.digest=a.id)",
+                rusqlite::params![project, self.domain(), spec.expected.as_bytes()],
+                |r| r.get(0),
+            )
+            .map_err(catalog::sql)?;
+        if !installed && let Some(full) = self.admit(1, rest)? {
+            self.drop_object(spec.expected)?;
+            return Ok(Err(full));
+        }
+        if !installed && !self.registered(spec.expected)? {
+            let path = self.files.path(spec.expected);
+            if !path.try_exists().map_err(io_error)? {
+                return self
+                    .put_bytes(spec, input, self.config.segment_limit)
+                    .map(Ok);
+            }
+            spec.check_limit(self.config.segment_limit)?;
+        }
+        let object = VerifiedObject {
+            domain: self.files.domain,
+            spec,
+        };
+        self.files.durable(object)?;
+        Ok(Ok(object))
+    }
     pub(super) fn admit(
         &self,
         objects: u64,
@@ -220,8 +272,7 @@ impl Store {
             },
         })
     }
-    pub(crate) fn excerpt(&self, id: ObjectId, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
-        use std::io::Read;
+    pub(crate) fn blob(&self, id: ObjectId) -> Result<VerifiedObject> {
         let length = self
             .db
             .query_row(
@@ -230,18 +281,24 @@ impl Store {
                 |r| r.get::<_, i64>(0),
             )
             .map_err(catalog::sql)?;
-        let domain = self.files.domain;
-        let object = VerifiedObject {
-            domain,
+        Ok(VerifiedObject {
+            domain: self.files.domain,
             spec: ObjectSpec {
                 expected: id,
                 length: Bytes::new(length as u64),
                 kind: ObjectType::BLOB,
             },
-        };
+        })
+    }
+    pub(crate) fn excerpt(
+        &self,
+        object: VerifiedObject,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>> {
+        use std::io::Read;
         let grant = Grant {
-            domain,
-            scope: Some((id, range.start, range.end)),
+            domain: self.files.domain,
+            scope: Some((object.id(), range.start, range.end)),
         };
         let mut bytes = Vec::new();
         self.read(object, range, grant)?

@@ -1,6 +1,7 @@
 //! The only way to the catalog and the store for a caller.
 mod access;
 pub(crate) mod control;
+mod install;
 mod intent;
 mod operation;
 mod views;
@@ -35,6 +36,8 @@ pub enum Error {
     MissingProject,
     InvalidLicense,
     Unstaged,
+    OutputMismatch,
+    UnrestrictedQuarantine,
     ProjectMismatch,
 }
 impl std::fmt::Display for Error {
@@ -52,6 +55,12 @@ impl std::fmt::Display for Error {
             Self::InvalidLicense => "Invalid license ID. Supply the artifact license ID.",
             Self::ProjectMismatch => {
                 "A different project is already here. Use the original domain and project."
+            }
+            Self::OutputMismatch => {
+                "Wrong output ID or length. Check the verified output declaration."
+            }
+            Self::UnrestrictedQuarantine => {
+                "Quarantine@1 requires restricted access. Mark the output restricted."
             }
             Self::Unstaged => "Object missing or unverified. Stage the verified object first.",
             Self::CatalogFull(purpose) => return f.write_str(&catalog_full(*purpose).message),
@@ -213,14 +222,22 @@ fn validate(db: &Connection, p: &Review, c: Call) -> Result<()> {
     }
     Ok(())
 }
-/// Give back the receipt of an identical request. It issues nothing again, and
-/// only a caller who may read today gets it.
-fn repeated<T: Outcome>(db: &Connection, c: Call, entry: &Entry, given: &str) -> Result<Option<T>> {
-    let kept = entry.receipt(db, given)?;
-    if kept.is_some() {
-        check(db, c, Right::Read)?;
+impl Broker {
+    /// Give back the receipt of an identical request. It issues nothing again, and
+    /// only a caller who may read today gets it.
+    fn repeated<T: Outcome>(
+        &self,
+        db: &Connection,
+        c: Call,
+        entry: &Entry,
+        given: &str,
+    ) -> Result<Option<T>> {
+        let kept = self.control()?.receipt(db, entry, given)?;
+        if kept.is_some() {
+            check(db, c, Right::Read)?;
+        }
+        Ok(kept)
     }
-    Ok(kept)
 }
 /// Whether this caller already registered exactly this proposal.
 fn reviewed(db: &Connection, p: &Review, c: Call) -> Result<bool> {
@@ -268,6 +285,9 @@ impl Broker {
         let room = config.room;
         let control = control::Control::new(root, scope, local, room)?;
         let mut store = Store::managed(root, scope.domain, config)?;
+        if !create {
+            control::track(&store.db)?;
+        }
         let ids = params![
             scope.domain.raw() as i64,
             scope.project.raw() as i64,
@@ -324,7 +344,7 @@ impl Broker {
             let verified = if store.stop_only {
                 control
                     .verify(&store.db)
-                    .map_err(|_| RecoveryCause::Authority)
+                    .map_err(|_| control.cause.get().unwrap_or(RecoveryCause::Authority))
             } else {
                 control.recover(&store.db)
             };
@@ -343,9 +363,10 @@ impl Broker {
             cache: None,
         })
     }
-    /// Why verification on open kept this scope in recovery-only mode.
+    /// Why verification on open or during use held this scope.
     pub fn recovery_cause(&self) -> Option<RecoveryCause> {
         self.recovery_cause
+            .or_else(|| self.store.control.as_ref()?.cause.get())
     }
     fn local_stops(&self) -> std::sync::MutexGuard<'_, control::Fences> {
         self.stops.lock().unwrap_or_else(|e| e.into_inner())
@@ -371,8 +392,11 @@ impl Broker {
         self.store.control.as_ref().ok_or(Error::RecoveryOnly)
     }
     fn ready(&self) -> Result<()> {
+        self.preflight(|_| Ok(()))
+    }
+    fn preflight<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.available()?;
-        self.control()?.verify(&self.store.db)
+        self.control()?.verified(&self.store.db, read)
     }
     // Everything but the chain, for a use which verifies the chain itself.
     fn available(&self) -> Result<()> {
@@ -410,7 +434,7 @@ impl Broker {
             self.ready()?;
         }
         self.control()?.update(&self.store.db, &entry, |db| {
-            if entry.receipt::<()>(db, "Done")?.is_some() {
+            if self.control()?.receipt::<()>(db, &entry, "Done")?.is_some() {
                 return standing(db, c);
             }
             permit.issue(db, c)
@@ -423,7 +447,7 @@ impl Broker {
         self.ready()?;
         let entry = Entry::new(Operation::Revoke, None, &id.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
-            if entry.receipt::<()>(db, "Done")?.is_some() {
+            if self.control()?.receipt::<()>(db, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             if !db.query_row(
@@ -448,15 +472,14 @@ impl Broker {
         })
     }
     pub fn review(&mut self, c: Call, p: &Proposal) -> Result<Review> {
-        self.ready()?;
-        let db = &self.store.db;
-        check(db, c, Right::WriteNew)?;
-        check(db, c, Right::Read)?;
         let review = Review::of(self.scope, c, p);
         // Stage outside the transaction, and only for a proposal that is new
         // and current. The transaction below decides and records the answer.
-        let fresh =
-            matches!(reviewed(db, &review, c), Ok(false)) && validate(db, &review, c).is_ok();
+        let fresh = self.preflight(|db| {
+            check(db, c, Right::WriteNew)?;
+            check(db, c, Right::Read)?;
+            Ok(matches!(reviewed(db, &review, c), Ok(false)) && validate(db, &review, c).is_ok())
+        })?;
         let entry =
             Entry::new(Operation::Review, Some(c), &p.id.to_le_bytes()).with(review.binding);
         let mut objects = Vec::new();
@@ -519,13 +542,12 @@ impl Broker {
         review: &Review,
         action: Action,
     ) -> Result<DecisionReceipt> {
-        self.ready()?;
         let right = if action == Action::Cancel {
             Right::Cancel
         } else {
             Right::Promote
         };
-        check(&self.store.db, c, right)?;
+        self.preflight(|db| check(db, c, right))?;
         let req = request.raw().to_le_bytes();
         // The supplied binding names the proposal. The other one is made from
         // the content, so two refused contents are two bodies.
@@ -646,13 +668,13 @@ impl Broker {
 mod campaign;
 impl Broker {
     fn write<T: Outcome>(
-        &mut self,
+        &self,
         c: Call,
         right: Right,
         entry: &Entry,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        self.ready()?;
+        self.available()?;
         // Serialize issue with a cancellation even when authority is missing.
         let local = self.local_stops();
         if !local.is_empty() {
@@ -667,8 +689,9 @@ impl Broker {
         entry: &Entry,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        check(&self.store.db, c, right)?;
-        self.control()?.update(&self.store.db, entry, |db| {
+        let control = self.control()?;
+        control.verified(&self.store.db, |db| check(db, c, right))?;
+        control.update(&self.store.db, entry, |db| {
             check(db, c, right)?;
             effect(db)
         })
@@ -691,7 +714,7 @@ impl Broker {
         self.ready()?;
         let entry = Entry::new(Operation::ExpireReviews, None, &now.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
-            if entry.receipt::<()>(db, "Done")?.is_some() {
+            if self.control()?.receipt::<()>(db, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             db.execute(
@@ -704,7 +727,7 @@ impl Broker {
     pub fn advance_evidence(&mut self, c: Call, next: u64) -> Result<()> {
         let entry = Entry::new(Operation::AdvanceEvidence, Some(c), &next.to_le_bytes());
         self.write(c, Right::Promote, &entry, |db| {
-            if repeated::<()>(db, c, &entry, "Done")?.is_some() {
+            if self.repeated::<()>(db, c, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             if db.execute(
