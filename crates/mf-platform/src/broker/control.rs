@@ -240,13 +240,25 @@ fn link(
     h.update(&state);
     *h.finalize().as_bytes()
 }
-// The settled position beside a reservation is its predecessor. Each local
-// transaction carries one request. More would follow in order. The answer is
-// not known yet, so the reservation cannot hold a link.
+const CANCEL_ONLY: u8 = 0x01;
+
+/// Local reservation format (§56.17, line 11401). The settled position
+/// beside the reservation is its predecessor. The authenticated record
+/// holds the next sequence (i64 LE), body digest (32 bytes), request length
+/// (u64 LE) and request. The answer is not yet known.
+///
+/// Only a new cancel-only grant appends 0x01 after the request, inside the
+/// same authentication. Both grants use "grant" on the chain. No trailer
+/// means an ordinary grant, including on older records. Reject every other
+/// trailer. This keeps the catalog exception (§52.19 C11, line 3614) on
+/// restart without changing the request or the grant's chain link.
 fn reservation(sequence: i64, entry: &Entry) -> Vec<u8> {
     let mut out = sequence.to_le_bytes().to_vec();
     out.extend(body_digest(&entry.body));
     field(&mut out, &entry.request);
+    if entry.operation == Operation::GrantCancel {
+        out.push(CANCEL_ONLY);
+    }
     out
 }
 fn body_digest(body: &[u8]) -> Digest {

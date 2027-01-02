@@ -156,6 +156,10 @@ fn killed_file() {
             recovery::retry_child(&root);
             panic!("retry missed cut");
         }
+        if let Some(name) = action.strip_prefix("full ") {
+            recovery::full_child(&root, name);
+            panic!("full catalog missed cut");
+        }
         if action == "grant" {
             room::child(&root);
             panic!("broker missed cut");

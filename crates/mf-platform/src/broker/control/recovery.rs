@@ -24,6 +24,7 @@ impl From<rusqlite::Error> for RecoveryCause {
 type Check<T> = std::result::Result<T, RecoveryCause>;
 
 struct Pending<'a> {
+    operation: Operation,
     sequence: i64,
     body: Digest,
     request: &'a [u8],
@@ -37,16 +38,19 @@ impl<'a> Pending<'a> {
         if previous.sequence.checked_add(1) != Some(sequence) {
             return Err(RecoveryCause::Position);
         }
-        if head[40..] != (request.len() as u64).to_le_bytes() {
-            return Err(RecoveryCause::Reservation);
-        }
+        let length = u64::from_le_bytes(head[40..].try_into().unwrap());
+        let (request, trailer) = request
+            .split_at_checked(usize::try_from(length).map_err(|_| RecoveryCause::Reservation)?)
+            .ok_or(RecoveryCause::Reservation)?;
         let name = operation(request).ok_or(RecoveryCause::Request)?;
-        if matches!(
-            Operation::named(name),
-            None | Some(Operation::Create | Operation::Reconcile)
-        ) {
-            return Err(RecoveryCause::Request);
-        }
+        let operation = match (Operation::named(name), trailer) {
+            (None | Some(Operation::Create | Operation::Reconcile), _) => {
+                return Err(RecoveryCause::Request);
+            }
+            (Some(op), []) => op,
+            (Some(Operation::Grant), [CANCEL_ONLY]) => Operation::GrantCancel,
+            _ => return Err(RecoveryCause::Reservation),
+        };
         // Entry::new always includes a caller flag and a nonempty ID.
         let tail = &request[8 + name.len()..];
         match tail {
@@ -55,6 +59,7 @@ impl<'a> Pending<'a> {
             _ => return Err(RecoveryCause::Request),
         }
         Ok(Self {
+            operation,
             sequence,
             body: head[8..40].try_into().unwrap(),
             request,
@@ -175,7 +180,8 @@ impl Control {
             let before = Pages::of(tx)?;
             insert(tx, sequence, &entry, &done, current, digest)
                 .map_err(|_| RecoveryCause::Unavailable)?;
-            if !self.room.holds(before, Pages::of(tx)?) {
+            // A stop or revocation must still be able to finish after a crash.
+            if pending.operation.is_bound() && !self.room.holds(before, Pages::of(tx)?) {
                 return Err(RecoveryCause::CatalogFull);
             }
         }
