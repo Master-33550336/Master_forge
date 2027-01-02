@@ -2,7 +2,7 @@
 //! rows leave the worker as a separate object, never in the report.
 use crate::{
     counts::{Counts, Row},
-    records::{Decoder, Error, FieldSchema, Number, NumericSchema, scan_with_budget},
+    records::{Decoder, Error, FieldSchema, Number, NumericSchema, count, field, scan_with_budget},
 };
 use mf_types::{ObjectId, ObjectType, records::*};
 use mf_worker::{Answer, BudgetRead, Call, Worker};
@@ -39,6 +39,47 @@ fn spec_bytes(spec: &ManifestSpec) -> usize {
             .iter()
             .map(|t| t.version.capacity())
             .sum::<usize>()
+}
+
+// Walk borrowed lengths only. The contract decoder still validates the
+// entire record, including the version and occurrence identities.
+fn order_budget(
+    mut bytes: &[u8],
+    encoded: usize,
+    sources: usize,
+    mut free: usize,
+) -> Result<(), Error> {
+    count(&mut bytes)?;
+    field(&mut bytes)?; // version
+    let mut rows = field(&mut bytes)?;
+    let n = count(&mut rows)?;
+    // The shared list decoder pushes one occurrence at a time. Account
+    // for the spare slots at each doubling, including the first four.
+    let slots = if n == 0 {
+        0
+    } else {
+        n.max(4).checked_next_power_of_two().ok_or(Error::Limit)?
+    };
+    let storage = |count: usize, size: usize| count.checked_mul(size).ok_or(Error::Limit);
+    let slots = storage(slots, size_of::<Occurrence>())?;
+    free = free.checked_sub(slots).ok_or(Error::Limit)?;
+    // Uniqueness runs in both phases. The encoded input is dropped before
+    // coverage creates its sorted source counts. The two never overlap.
+    let keys = storage(n, size_of::<(&[u8; 32], &String, u64)>())?;
+    let counts = storage(sources, size_of::<((&[u8; 32], &String), (u64, u64))>())?;
+    free = free
+        .checked_sub(keys)
+        .and_then(|v| v.checked_sub(encoded.max(counts)))
+        .ok_or(Error::Limit)?;
+    for _ in 0..n {
+        let mut occurrence = field(&mut rows)?;
+        count(&mut occurrence)?;
+        field(&mut occurrence)?; // revision
+        free = free
+            .checked_sub(field(&mut occurrence)?.len())
+            .ok_or(Error::Limit)?;
+    }
+    Ok(())
 }
 
 pub struct DataWorker {
@@ -223,18 +264,15 @@ impl DataWorker {
         }
         {
             let bytes = input("supplied_order", spec.supplied_order, remaining)?;
+            order_budget(&bytes, bytes.capacity(), inventory.len(), remaining).map_err(
+                |_| "Invalid supplied order or memory limit. Check the order and quota.",
+            )?;
             let order = SuppliedOrder::decode(&bytes, remaining - bytes.capacity(), self.depth)
                 .map_err(|_| "Invalid supplied order or memory limit. Include each framed occurrence once.")?;
-            let mut free = remaining - bytes.capacity();
-            charge(
-                &mut free,
-                order.occurrences.capacity() * size_of::<Occurrence>(),
-            )?;
-            for row in &order.occurrences {
-                charge(&mut free, row.split.capacity())?;
-            }
             drop(bytes);
-            order.check_coverage(inventory).map_err(|e| e.to_string())?;
+            order
+                .check_coverage(inventory.iter().copied())
+                .map_err(|e| e.to_string())?;
         }
         let counts = totals.finish();
         let report = ValidationReport {
@@ -340,5 +378,38 @@ impl Worker for DataWorker {
     }
     fn unload(&mut self) {
         self.spec = None;
+    }
+}
+
+#[test]
+fn order_budget_covers_decoder_capacity_and_each_check_phase() {
+    for n in [0, 1, 4, 5, 257, 330] {
+        let order = SuppliedOrder {
+            occurrences: (0..n)
+                .map(|ordinal| Occurrence {
+                    revision: [0; 32],
+                    split: "train".into(),
+                    ordinal,
+                })
+                .collect(),
+        };
+        let bytes = order.encode(65536, 32).unwrap();
+        let decoded = SuppliedOrder::decode(&bytes, 65536, 32).unwrap();
+        let rows = &decoded.occurrences;
+        let owned = rows.capacity() * size_of::<Occurrence>()
+            + rows.iter().map(|row| row.split.capacity()).sum::<usize>();
+        let keys = rows.len() * size_of::<(&[u8; 32], &String, u64)>();
+        for sources in [1, 1024] {
+            let counts = sources * size_of::<((&[u8; 32], &String), (u64, u64))>();
+            let bound = owned + keys + bytes.capacity().max(counts);
+            assert_eq!(
+                order_budget(&bytes, bytes.capacity(), sources, bound),
+                Ok(())
+            );
+            assert_eq!(
+                order_budget(&bytes, bytes.capacity(), sources, bound - 1),
+                Err(Error::Limit)
+            );
+        }
     }
 }

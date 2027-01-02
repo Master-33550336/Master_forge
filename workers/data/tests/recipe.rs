@@ -226,6 +226,11 @@ fn assignment_counts_the_serialized_output_while_rows_are_live() {
     assignment("output");
 }
 
+#[test]
+fn order_budget_includes_decode_and_uniqueness_before_reporting() {
+    assignment("order");
+}
+
 fn assignment(mode: &str) {
     use mf_types::RequestId;
     use mf_wire::{
@@ -244,8 +249,12 @@ fn assignment(mode: &str) {
         spec.sources.0[0].content = id(&source);
         files.insert("source.0".into(), source);
     }
-    if matches!(mode, "overlap" | "frame" | "output") {
+    if matches!(mode, "overlap" | "frame" | "output" | "order") {
         let (data, rows) = match mode {
+            "order" => {
+                spec.sources.0[0].split = "train".into();
+                (b"x\n".repeat(330), 330)
+            }
             "overlap" => {
                 let mut source = b"valid\n".to_vec();
                 source.extend(std::iter::repeat_n(b'x', 24 * 1024));
@@ -359,10 +368,10 @@ fn assignment(mode: &str) {
     )
     .unwrap();
     let mut stream = output.as_slice();
-    if matches!(mode, "rows" | "overlap" | "frame" | "output") {
+    if matches!(mode, "rows" | "overlap" | "frame" | "output" | "order") {
         std::fs::remove_dir_all(dir).unwrap();
         let Message::Capture(c) = codec.receive(&mut stream).unwrap().unwrap().body else {
-            panic!("expected refusal of quarantine allocation");
+            panic!("expected refusal before allocation");
         };
         assert!(c.refusal().contains("limit"), "{}", c.refusal());
         let Message::Final(result) = codec.receive(&mut stream).unwrap().unwrap().body else {
