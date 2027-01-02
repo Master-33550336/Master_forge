@@ -136,6 +136,13 @@ fn malformed(i: &Json, e: &Json) {
     );
 }
 
+fn group_rows() -> u64 {
+    std::str::from_utf8(ParquetGroupRows::BYTES)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 // Advance only by actual decoded bytes. Reconstruct each row exactly once,
 // including its empty value, even across shard boundaries.
 fn fragments(i: &Json, shards: &Json) -> bool {
@@ -157,14 +164,20 @@ fn fragments(i: &Json, shards: &Json) -> bool {
         assert_eq!(start, source.len());
         assert_eq!(list(shards).len(), list(&i["lengths_by_shard"]).len());
     }
+    let limit = group_rows();
     let mut row = 0;
     let mut offset = 0;
     for (k, shard) in list(shards).iter().enumerate() {
         let mut total = 0;
         let mut lengths = Vec::new();
-        for group in list(&shard["groups"]) {
+        let groups = list(&shard["groups"]);
+        for (index, group) in groups.iter().enumerate() {
             let values = list(&group["fragment_hex"]);
             let spans = list(&group["spans"]);
+            let count = spans.len() as u64;
+            if count == 0 || count > limit || (index + 1 < groups.len() && count != limit) {
+                return false;
+            }
             if spans.len() != values.len() {
                 return false;
             }
@@ -213,10 +226,7 @@ fn groups(i: &Json, e: &Json) {
     let last = bytes(&i["last_hex"]).len() as u64;
     let elements = (count - 1) * size + last;
     assert_eq!(elements, n(&e["elements"]));
-    let rows = std::str::from_utf8(ParquetGroupRows::BYTES)
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
+    let rows = group_rows();
     let groups = list(&e["groups"]);
     assert_eq!(groups.len() as u64, count.div_ceil(rows));
     let mut position = 0;
