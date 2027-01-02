@@ -108,3 +108,27 @@ fn complete_span_coverage_and_exact_file_contents() {
     }
     assert_eq!(counts, (2, 12));
 }
+
+#[test]
+fn short_fragments_share_one_exact_group_payload() {
+    let mut separate = Vec::new();
+    for n in 1..=7 {
+        let row = &b"abcdefg"[..n];
+        let rows = vec![row; super::GROUP];
+        let values = super::group_values(&rows).unwrap();
+        assert_eq!(values.len(), super::GROUP);
+        assert!(values.iter().all(|v| v.data() == row));
+        let base = values[0].data().as_ptr();
+        if !values
+            .iter()
+            .enumerate()
+            .all(|(i, v)| v.data().as_ptr() == base.wrapping_add(i * n))
+        {
+            separate.push(n);
+        }
+    }
+    assert!(
+        separate.is_empty(),
+        "separate copies at widths {separate:?}"
+    );
+}

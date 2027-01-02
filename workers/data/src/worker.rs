@@ -309,17 +309,14 @@ impl DataWorker {
         let bytes = report
             .encode(remaining / 2, self.depth)
             .map_err(|_| "Invalid validation report or memory limit. Check counts and quota.")?;
-        charge(&mut remaining, bytes.capacity())?;
-        answer.blobs.push((ValidationReport::NAME.into(), bytes));
+        candidate::stage_named(&mut answer, &mut remaining, ValidationReport::NAME, bytes)?;
         // The handler requests restricted installation by this exact name.
         // Only its object ID belongs in the manifest.
         if !quarantine.rows.is_empty() {
-            answer.blobs.push((
-                QuarantineShard::NAME.into(),
-                quarantine.encode(remaining / 2, self.depth).map_err(
-                    |_| "Cannot stage quarantine within the memory limit. Check spans and quota.",
-                )?,
-            ));
+            let bytes = quarantine.encode(remaining / 2, self.depth).map_err(
+                |_| "Cannot stage quarantine within the memory limit. Check spans and quota.",
+            )?;
+            candidate::stage_named(&mut answer, &mut remaining, QuarantineShard::NAME, bytes)?;
         }
         if self.materialise {
             accepted.finish(

@@ -1,5 +1,6 @@
 //! Read the admitted file in memory. Only the overlap with the requested
 //! window leaves the reader. Offsets exclude page headers and length words.
+mod layout;
 use super::{Error, Range, Result, charge, require, reserve};
 use crate::shards::{GROUP, SCHEMA, metadata_bytes};
 use mf_types::records::Shard;
@@ -23,24 +24,32 @@ pub(super) fn copy(
     mut free: usize,
 ) -> Result<()> {
     let invalid = |_| Error::Invalid("a readable Parquet fragment column");
-    let mut value = reserve::<ByteArray>(&mut free, 1)?;
     // Read the fixed-size tail before asking Parquet to allocate its
     // schema and row groups. Keep space for the serialized footer and
     // its decoded form while the column reader is live.
     let tail = file
         .last_chunk::<FOOTER_SIZE>()
         .ok_or(Error::Invalid("a Parquet footer"))?;
-    let footer = FooterTail::try_new(tail)
-        .map_err(invalid)?
-        .metadata_length();
+    let tail = FooterTail::try_new(tail).map_err(invalid)?;
+    require(!tail.is_encrypted_footer(), "a plain Parquet footer")?;
+    let footer = tail.metadata_length();
     require(
         footer <= file.len() - FOOTER_SIZE,
         "the Parquet footer length",
     )?;
+    let (data, meta) = file.split_at(file.len() - FOOTER_SIZE - footer);
+    layout::check(data, &meta[..footer], shard.spans.len())?;
+    let length = range.end.checked_sub(range.start).ok_or(Error::Limit)?;
+    if length > (out.capacity() - out.len()) as u64 {
+        return Err(Error::Limit);
+    }
+    let destination = out.len() + length as usize;
     charge(&mut free, footer)?;
+    charge(&mut free, crate::shards::SHARED_OWNER)?;
     let metadata = metadata_bytes(shard.spans.len()).ok_or(Error::Limit)?;
     charge(&mut free, metadata)?;
     charge(&mut free, size_of::<ColumnReader>())?;
+    let mut value = reserve::<ByteArray>(&mut free, 1)?;
     let reader = SerializedFileReader::new(bytes::Bytes::from(file)).map_err(invalid)?;
     if reader.metadata().memory_size() > metadata {
         return Err(Error::Limit);
@@ -93,6 +102,9 @@ pub(super) fn copy(
             let start = range.start.max(span.shard_offset);
             let end = range.end.min(span.shard_offset + span.length);
             if start < end {
+                if end - start > (destination - out.len()) as u64 {
+                    return Err(Error::Limit);
+                }
                 out.extend_from_slice(
                     &value[0].data()
                         [(start - span.shard_offset) as usize..(end - span.shard_offset) as usize],
@@ -107,5 +119,8 @@ pub(super) fn copy(
             "the end of the Parquet row group",
         )?;
     }
-    Ok(())
+    require(out.len() == destination, "the complete Parquet range")
 }
+
+#[cfg(test)]
+mod tests;

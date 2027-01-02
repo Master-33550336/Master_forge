@@ -83,23 +83,16 @@ impl<'a> Rows<'a> {
         schema: &SchemaKind,
         report: ValidationReport,
         answer: &mut Answer,
-        mut free: usize,
+        free: usize,
         depth: usize,
     ) -> Result<(), String> {
-        let mut quarantine = None;
-        for (name, bytes) in &answer.blobs {
-            if name == QuarantineShard::NAME {
-                charge(&mut free, bytes.capacity())?;
-                quarantine = Some(Quarantine {
-                    shard: *ObjectType::BLOB.id_of(bytes).as_bytes(),
-                });
-            }
-            charge(&mut free, name.capacity())?;
-        }
-        charge(
-            &mut free,
-            answer.blobs.capacity() * size_of::<(String, Vec<u8>)>(),
-        )?;
+        let quarantine = answer
+            .blobs
+            .iter()
+            .find(|(name, _)| name == QuarantineShard::NAME)
+            .map(|(_, bytes)| Quarantine {
+                shard: *ObjectType::BLOB.id_of(bytes).as_bytes(),
+            });
         let validation = Validation {
             framed: report.framed,
             accepted: report.accepted,
@@ -210,19 +203,7 @@ impl<'a> Rows<'a> {
         charge(&mut out.free, buffers)?;
         let mut shards = Vec::new();
         write_with_budget(&spec.shard_plan, schema, &rows, out.free, |shard, bytes| {
-            slot(&mut shards, &mut out.free).map_err(|_| ShardError::Limit)?;
-            let spans = shard.spans.capacity() * size_of::<RecordSpan>()
-                + shard
-                    .spans
-                    .iter()
-                    .map(|s| s.occurrence.split.capacity())
-                    .sum::<usize>();
-            out.free = out.free.checked_sub(spans).ok_or(ShardError::Limit)?;
-            let name = ObjectId::from_bytes(shard.content).to_hex();
-            if !out.answer.blobs.iter().any(|(n, _)| n == &name) {
-                out.add(name, bytes)?;
-            }
-            shards.push(shard);
+            out.retain_shard(&mut shards, shard, bytes)?;
             Ok(out.free)
         })
         .map_err(|e| e.to_string())?;
@@ -242,25 +223,96 @@ struct Outputs<'a> {
     depth: usize,
 }
 impl Outputs<'_> {
+    fn retain_shard(
+        &mut self,
+        shards: &mut Vec<Shard>,
+        shard: Shard,
+        bytes: Vec<u8>,
+    ) -> Result<(), ShardError> {
+        let mut remaining = self.free;
+        for span in &shard.spans {
+            remaining = remaining
+                .checked_sub(span.occurrence.split.capacity())
+                .ok_or(ShardError::Limit)?;
+        }
+        self.free = remaining
+            .checked_sub(shard.spans.capacity() * size_of::<RecordSpan>())
+            .ok_or(ShardError::Limit)?;
+        // Even a repeated file and its hex name are live during lookup.
+        let retained = self.free;
+        self.free = self
+            .free
+            .checked_sub(bytes.capacity())
+            .and_then(|n| n.checked_sub(2 * shard.content.len()))
+            .ok_or(ShardError::Limit)?;
+        let name = ObjectId::from_bytes(shard.content).to_hex();
+        if self.answer.blobs.iter().any(|(n, _)| n == &name) {
+            drop((bytes, name));
+            self.free = retained;
+        } else {
+            append(self.answer, &mut self.free, name, bytes)?;
+        }
+        slot(shards, &mut self.free).map_err(|_| ShardError::Limit)?;
+        shards.push(shard);
+        Ok(())
+    }
+
     fn record(&mut self, record: Record) -> Result<[u8; 32], String> {
         let bytes = record
             .encode(self.free / 2, self.depth)
             .map_err(|e| e.to_string())?;
         let id = *ObjectType::BLOB.id_of(&bytes).as_bytes();
-        self.add(record.name().into(), bytes)
-            .map_err(|e| e.to_string())?;
+        stage_named(self.answer, &mut self.free, record.name(), bytes)?;
         Ok(id)
     }
-    fn add(&mut self, name: String, bytes: Vec<u8>) -> Result<(), ShardError> {
-        if self.answer.blobs.len() >= mf_wire::MAX_OBJECTS {
-            return Err(ShardError::Limit);
-        }
-        self.free = self
-            .free
-            .checked_sub(bytes.capacity() + name.capacity())
-            .ok_or(ShardError::Limit)?;
-        slot(&mut self.answer.blobs, &mut self.free).map_err(|_| ShardError::Limit)?;
-        self.answer.blobs.push((name, bytes));
-        Ok(())
+}
+
+pub(super) fn stage_named(
+    answer: &mut Answer,
+    free: &mut usize,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    charge(free, bytes.capacity())?;
+    charge(free, name.len())?;
+    append(answer, free, name.into(), bytes).map_err(|e| e.to_string())
+}
+
+// The caller has already charged the live bytes and the name.
+fn append(
+    answer: &mut Answer,
+    free: &mut usize,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<(), ShardError> {
+    if answer.blobs.len() >= mf_wire::MAX_OBJECTS {
+        return Err(ShardError::Limit);
     }
+    slot(&mut answer.blobs, free).map_err(|_| ShardError::Limit)?;
+    answer.blobs.push((name, bytes));
+    Ok(())
+}
+
+#[test]
+fn a_shard_that_does_not_fit_cannot_grow_the_pending_list() {
+    let mut answer = Answer::default();
+    let bytes = vec![1; 256];
+    let shard = Shard {
+        content: *ObjectType::BLOB.id_of(&bytes).as_bytes(),
+        representation: Representation::Parquet,
+        elements: 1,
+        spans: vec![],
+    };
+    let mut out = Outputs {
+        answer: &mut answer,
+        free: bytes.len(),
+        depth: 32,
+    };
+    let mut shards = vec![];
+    assert_eq!(
+        out.retain_shard(&mut shards, shard, bytes),
+        Err(ShardError::Limit)
+    );
+    assert_eq!(shards.capacity(), 0);
+    assert_eq!(answer.blobs.capacity(), 0);
 }

@@ -98,13 +98,16 @@ pub(crate) fn metadata_bytes(n: usize) -> Option<usize> {
         .checked_mul(2)
 }
 
-// Only one group is written at a time. ByteArray owns a copy of each
-// fragment. A plain page can span the whole group, with spare Vec
+// Bytes shares one buffer, capacity and reference count across the slices.
+pub(crate) const SHARED_OWNER: usize = 3 * size_of::<usize>();
+
+// Only one group is written at a time. The slices point into a single
+// payload. A plain page can span the whole group, with spare Vec
 // capacity, and the V1 writer copies it before dropping the encoder bytes.
 fn budgeted_file(rows: &[&[u8]], limit: usize) -> Result<Vec<u8>, ShardError> {
     let mut peak = 0;
     for group in rows.chunks(GROUP) {
-        let mut work = group.len() * size_of::<ByteArray>();
+        let mut work = group.len() * size_of::<ByteArray>() + SHARED_OWNER;
         for row in group {
             let plain = row.len().checked_add(4).ok_or(ShardError::Limit)?;
             work = plain
@@ -147,6 +150,34 @@ pub fn write_parquet(rows: &[&[u8]], limit: usize) -> Result<Vec<u8>, ShardError
     write_groups(rows.chunks(GROUP), limit)
 }
 
+fn group_values(group: &[&[u8]]) -> Result<Vec<ByteArray>, ShardError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(group.len())
+        .map_err(|_| ShardError::Limit)?;
+    // Copying each short row into a fresh Vec leaves spare capacity
+    // and allocates a separate owner for every value.
+    let len = group
+        .iter()
+        .try_fold(0usize, |n, row| n.checked_add(row.len()))
+        .ok_or(ShardError::Limit)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| ShardError::Limit)?;
+    for row in group {
+        data.extend_from_slice(row);
+    }
+    let mut data = bytes::Bytes::from(data);
+    for row in group {
+        values.push(ByteArray::from(data.split_to(row.len())));
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+pub(crate) fn single_row_groups(rows: &[&[u8]]) -> Vec<u8> {
+    write_groups(rows.chunks(1), 1 << 20).unwrap()
+}
+
 fn write_groups<'a>(
     groups: impl Iterator<Item = &'a [&'a [u8]]>,
     limit: usize,
@@ -174,11 +205,7 @@ fn write_groups<'a>(
     };
     let mut writer = SerializedFileWriter::new(output, schema.into(), properties.into())?;
     for group in groups {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(group.len())
-            .map_err(|_| ShardError::Limit)?;
-        values.extend(group.iter().copied().map(ByteArray::from));
+        let values = group_values(group)?;
         let mut rg = writer.next_row_group()?;
         let mut col = rg.next_column()?.ok_or(ShardError::Write)?;
         if col
@@ -304,7 +331,9 @@ pub(crate) fn write_with_budget(
             }
         }
         let file = if plan.representation == Representation::Parquet {
-            budgeted_file(&fragments, remaining)?
+            let file = budgeted_file(&fragments, remaining)?;
+            drop(fragments);
+            file
         } else {
             let mut file = Vec::new();
             file.try_reserve_exact(elements as usize * width)
