@@ -27,6 +27,9 @@ for filename, data in FILES.items():
                 FIELDS[name] = [part.partition(':')[::2] for part in spec.split()]
 
 
+PIN_REQUESTS = ('MakePinRequest', 'ShowPinRequest', 'InvalidatePinRequest')
+
+
 def version(t):
     aliases = {'PreviewRecord': 'Preview', 'ConsentRecord': 'Consent',
                'QuarantineShard': 'Quarantine'}
@@ -88,6 +91,14 @@ def blob_id(raw):
     domain = b'mf-object/1 blob'
     return blake3(len(domain).to_bytes(8, 'little') + domain +
                   len(raw).to_bytes(8, 'little') + raw).hex()
+
+
+@cache
+def parquet_id():
+    # Hash the required literal bytes in field order, with every flag off.
+    settings = [bytes(1) if t == 'false' else LITERALS[t].encode()
+                for _, t in FIELDS['ParquetProfile']]
+    return '0x' + blob_id(frame([version('ParquetProfile'), *settings]))
 
 
 def fingerprints():

@@ -1,9 +1,9 @@
 use super::*;
-use crate::broker::{Broker, Error};
+use crate::broker::Broker;
 use mf_types::{Amount, Intent};
 use room::{broker, caller, granted};
 
-fn intent() -> Intent {
+pub(super) fn intent() -> Intent {
     Intent {
         project: PROJECT,
         request: RequestId::from_raw(51),
@@ -12,7 +12,7 @@ fn intent() -> Intent {
         amount: Amount::Bytes(Bytes::new(3)),
     }
 }
-fn stage(b: &mut Broker) {
+pub(super) fn stage(b: &mut Broker) {
     b.stage_intent(caller(), b"abc", RevisionType::Report, "fixture")
         .unwrap();
 }
@@ -32,7 +32,7 @@ fn count(root: &Path, table: &str) -> i64 {
 #[test]
 fn killed_commit_has_one_durable_boundary() {
     require_local_store!();
-    for (point, committed, held) in [
+    for (point, committed, pending) in [
         ("row probe", false, false),
         ("before settlement", false, true),
         ("before position", true, true),
@@ -49,11 +49,14 @@ fn killed_commit_has_one_durable_boundary() {
                 "{point}: {table}"
             );
         }
+        let before = count(&root.0, "chain");
         let b = broker(&root.0, 1 << 30);
+        if pending {
+            assert_eq!(b.recorded::<()>(before), Ok(Ok(())), "{point}");
+        }
+        assert_eq!(count(&root.0, "chain"), before + i64::from(pending));
         let answer = b.receipt_of(caller(), PROJECT, intent().request);
-        if held {
-            assert_eq!(answer, Err(Error::RecoveryOnly));
-        } else if committed {
+        if committed {
             let raw = answer.unwrap().unwrap();
             let receipt = mf_types::Receipt::read(&raw).unwrap();
             assert_eq!(receipt.object(), blob().expected);

@@ -12,6 +12,16 @@ pub use recipe::RecipeError;
 mod recipe_tests;
 #[cfg(test)]
 mod recipe_vectors;
+mod shard_plan;
+pub use shard_plan::AcceptedRow;
+#[cfg(test)]
+mod shard_plan_tests;
+mod shards;
+pub use shards::{ComponentPopulation, EncodedComponent, ShardError};
+#[cfg(test)]
+mod shard_vectors;
+#[cfg(test)]
+mod shards_tests;
 use crate::Reason;
 use codec::{Fields, Value, Writer, descend, encode, tag};
 pub use codec::{NonEmpty, Set};
@@ -67,6 +77,12 @@ macro_rules! structure {
 }
 
 macro_rules! local_check {
+    (ShardPlan,$v:expr) => {
+        $v.check()?
+    };
+    (DataManifest,$v:expr) => {
+        $v.check_cuts()?
+    };
     (Purpose,$v:expr) => {
         $v.check().map_err(|e| match e {
             RecipeError::UnknownPurposeText => Reason::UnknownPurposeText,

@@ -4,7 +4,7 @@ from fractions import Fraction
 import struct
 
 from audit import read, require
-from examples import encode
+from examples import encode, plan
 from schema import blake3, frame
 
 
@@ -115,7 +115,7 @@ def evidence(note):
     common = dict(sources=[source], transforms=[], framing=blob(framing), ordered_schema=schema,
                   normalization=blob(IDENTITY), supplied_order=blob(order))
     default = dict(numerator=0, denominator=1)
-    spec = dict(common, tolerance=default)
+    spec = dict(common, tolerance=default, shard_plan=plan('Parquet', 256))
     params = wire('DedupParams', dict(normalization=blob(IDENTITY), ordered_schema=schema))
     key = blake3(raw).hex()
     keys = wire('DuplicateKeys', dict(keys=['0x' + key]))
@@ -124,7 +124,11 @@ def evidence(note):
     report = wire('ValidationReport', dict(counts, ordered_schema=schema, input_complete=True))
     validation = dict(counts, quarantine=None, completeness=['Complete'], tolerance=default, report=blob(report))
     dedup = dict(parameters=blob(params), normalized_keys=blob(keys), statistics=blob(stats))
-    manifest = dict(common, shards=[], licence_set=[licence], dedup=dedup, validation=validation,
+    span = dict(occurrence=occurrence(0), raw_start=0, raw_end=len(raw), record_offset=0,
+                shard_offset=0, length=len(raw))
+    shard = dict(content=blob(b'opaque shard ' + raw), representation=['Parquet'], elements=len(raw), spans=[span])
+    manifest = dict(common, shards=[shard], licence_set=[licence], dedup=dedup, validation=validation,
+                    shard_plan=spec['shard_plan'],
                     bytes_per_unit=None, scored_bytes=None)
     encoded = wire('DataManifest', manifest)
     return spec, manifest, dict(normalized_hex=raw.hex(), duplicate_key=key, duplicate_keys_hex=keys.hex(),
@@ -144,7 +148,8 @@ def manifests():
                    before=original, after=result)
     duplicate = dict(spec, sources=spec['sources'] * 2)
     yield case('duplicate_source', 'sources', dict(spec_hex=wire('ManifestSpec', duplicate).hex()), 'Refused')
-    for field in [None, *spec]:
+    # Plan differences have their own cases with named errors.
+    for field in [None, *(k for k in spec if k != 'shard_plan')]:
         manifest = deepcopy(baseline)
         if field == 'tolerance':
             manifest['validation']['tolerance'] = dict(numerator=0, denominator=2)

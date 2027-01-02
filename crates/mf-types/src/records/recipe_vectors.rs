@@ -70,6 +70,7 @@ fn manifest(i: &Json, e: &Json) -> bool {
         ("normalization", s.normalization == m.normalization),
         ("supplied_order", s.supplied_order == m.supplied_order),
         ("tolerance", s.tolerance == m.validation.tolerance),
+        ("shard_plan", s.shard_plan == m.shard_plan),
     ];
     let different: Vec<_> = fields
         .into_iter()

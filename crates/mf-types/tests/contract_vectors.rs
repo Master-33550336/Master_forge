@@ -3,7 +3,7 @@ mod named;
 
 use mf_types::{ObjectType, Reason, records::Record};
 use serde_json::Value as Json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.is_ascii() && s.len().is_multiple_of(2));
@@ -20,7 +20,7 @@ fn every_record_round_trips_with_independent_identities() {
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut objects = BTreeSet::new();
-    let mut comparisons = Vec::new();
+    let mut requests = BTreeMap::<String, Vec<Json>>::new();
     let (mut schedules, mut programs) = (0, 0);
     let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
     for row in rows.lines() {
@@ -60,35 +60,100 @@ fn every_record_round_trips_with_independent_identities() {
                     "{id}"
                 );
             }
-            Record::ComparisonRequest(_) => {
+            Record::ComparisonRequest(_)
+            | Record::MakePinRequest(_)
+            | Record::ShowPinRequest(_)
+            | Record::InvalidatePinRequest(_) => {
                 let object = ObjectType::BLOB.id_of(&bytes);
                 assert_eq!(row["object_id"], object.to_hex(), "{id}");
                 assert!(objects.insert(object), "duplicate object for {id}");
-                assert_eq!(id, format!("ComparisonRequest.{}", comparisons.len()));
-                comparisons.push(row["value"].clone());
+                let examples = requests.entry(name.to_owned()).or_default();
+                assert_eq!(id, format!("{name}.{}", examples.len()));
+                examples.push(row["value"].clone());
             }
             _ => assert_eq!(row.as_object().unwrap().len(), 4, "{id}"),
         }
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (74, 305, 25, 27)
+        (79, 321, 25, 27)
     );
-    let fields = [
-        "candidate",
-        "reference",
-        "policy",
-        "generator_version",
-        "seed",
-        "cases",
-    ];
-    assert_eq!(comparisons.len(), fields.len() + 1);
-    for (field, changed) in fields.into_iter().zip(&comparisons[1..]) {
-        let mut expected = comparisons[0].clone();
+    check_changes(
+        &requests["ComparisonRequest"],
+        &[
+            "candidate",
+            "reference",
+            "policy",
+            "generator_version",
+            "seed",
+            "cases",
+        ],
+    );
+    check_changes(
+        &requests["MakePinRequest"],
+        &[
+            "project",
+            "campaign",
+            "cell",
+            "expected_object",
+            "expected_generation",
+        ],
+    );
+    for name in ["ShowPinRequest", "InvalidatePinRequest"] {
+        check_changes(&requests[name], &["project", "campaign"]);
+    }
+}
+
+fn check_changes(examples: &[Json], fields: &[&str]) {
+    assert_eq!(examples.len(), fields.len() + 1);
+    for (&field, changed) in fields.iter().zip(&examples[1..]) {
+        let mut expected = examples[0].clone();
         assert_ne!(expected[field], changed[field], "{field}");
         expected[field] = changed[field].clone();
         assert_eq!(&expected, changed, "only {field} may change");
     }
+}
+
+fn vector_bytes(rows: &str, id: &str) -> Vec<u8> {
+    let row = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .find(|row| row["id"] == id)
+        .unwrap_or_else(|| panic!("missing vector {id}"));
+    unhex(row["hex"].as_str().unwrap())
+}
+
+// Record::decode rejects unknown names before it calls the typed decoders.
+#[test]
+fn typed_pin_requests_reject_unknown_versions() {
+    use mf_types::records::{InvalidatePinRequest, MakePinRequest, ShowPinRequest};
+    let rows = include_str!("../../../schemas/contracts/vectors/negative.jsonl");
+    let make = vector_bytes(rows, "MakePinRequest.MakePinRequest.version");
+    let show = vector_bytes(rows, "ShowPinRequest.ShowPinRequest.version");
+    let invalidate = vector_bytes(rows, "InvalidatePinRequest.InvalidatePinRequest.version");
+    assert_eq!(
+        [
+            MakePinRequest::decode(&make, make.len(), DEPTH).err(),
+            ShowPinRequest::decode(&show, show.len(), DEPTH).err(),
+            InvalidatePinRequest::decode(&invalidate, invalidate.len(), DEPTH).err(),
+        ],
+        [Some(Reason::Version); 3]
+    );
+}
+
+#[test]
+fn typed_pin_requests_reject_swapped_actions() {
+    use mf_types::records::{InvalidatePinRequest, ShowPinRequest};
+    let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
+    let show = vector_bytes(rows, "ShowPinRequest.0");
+    let invalidate = vector_bytes(rows, "InvalidatePinRequest.0");
+    assert_eq!(
+        [
+            ShowPinRequest::decode(&invalidate, invalidate.len(), DEPTH).err(),
+            InvalidatePinRequest::decode(&show, show.len(), DEPTH).err(),
+        ],
+        [Some(Reason::Version); 2]
+    );
 }
 
 #[test]
@@ -126,6 +191,11 @@ fn comparison_writer_rejects_invalid_metadata_and_order() {
 fn matches_reason(reason: &str, path: &str, actual: Reason) -> bool {
     match reason {
         "version" => actual == Reason::Version,
+        "ZeroShardLimit"
+        | "MissingParquetProfile"
+        | "UnexpectedParquetProfile"
+        | "WrongParquetProfile"
+        | "ShardWithoutSpans" => format!("{actual:?}") == reason,
         "unknown purpose text" => {
             actual == Reason::UnknownPurposeText
                 && actual.to_string().contains("Unknown purpose text")
@@ -197,7 +267,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1455);
+    assert_eq!(ids.len(), 1564);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

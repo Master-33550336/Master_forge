@@ -3,7 +3,7 @@ from copy import deepcopy
 import struct
 
 from examples import encode
-from schema import FIELDS, KINDS, LITERALS, version, cases, frame
+from schema import FIELDS, KINDS, LITERALS, PIN_REQUESTS, version, cases, frame, parquet_id
 
 
 def walk(t, v, path='', site=None):
@@ -80,7 +80,14 @@ def defects(t, v, path):
     elif t == 'text':
         yield 'utf8', 'utf8', b'\xc0\x80'
     elif t in LITERALS:
-        yield 'literal', 'literal', v.upper().encode()
+        changed = v.upper() if v.upper() != v else v.lower()
+        if changed != v:
+            yield 'literal', 'literal', changed.encode()
+        # Mutate a numeric setting or version suffix without changing its width.
+        if v[-1:].isdecimal():
+            digit = int(v[-1])
+            other = digit - 1 if digit > 4 else digit + 1
+            yield 'digit', 'literal', (v[:-1] + str(other)).encode()
 
 
 def local(t, obj):
@@ -118,12 +125,31 @@ def local(t, obj):
 
 
 def refusals(t, positives):
+    if t == 'DataManifest':
+        row = positives[1]
+        obj = deepcopy(row['value'])
+        obj['shards'].append(dict(obj['shards'][0], elements=0, spans=[]))
+        yield dict(id=t + '.local.no_spans', record=t, source=row['id'], path=t + '.shards.1',
+                   reason='ShardWithoutSpans', hex=encode(t, obj).hex())
+    if t == 'ShardPlan':
+        for index, name, reason, change in [
+            (0, 'zero', 'ZeroShardLimit', dict(max_elements=0)),
+            (0, 'u16_profile', 'UnexpectedParquetProfile', dict(parquet_profile=parquet_id())),
+            (1, 'u32_profile', 'UnexpectedParquetProfile', dict(parquet_profile=parquet_id())),
+            (2, 'missing_profile', 'MissingParquetProfile', dict(parquet_profile=None)),
+            (2, 'wrong_profile', 'WrongParquetProfile', dict(parquet_profile='0x' + '00' * 32)),
+        ]:
+            row = positives[index]
+            yield dict(id=t + '.local.' + name, record=t, source=row['id'], path=t + '.' + next(iter(change)),
+                       reason=reason, hex=encode(t, dict(row['value'], **change)).hex())
     seen = set()
     for row in sorted(positives, key=lambda r: len(r['hex'])):
         value = row['value']
         for kind, item, path, site in walk(t, value):
-            by_field = kind[0] in '?%+' or site in (('DataSource', 'split'),
-                                                   ('ComparisonWorkload', 'population'))
+            by_field = (kind[0] in '?%+'
+                        or (t in PIN_REQUESTS and site is not None)
+                        or site in (('DataSource', 'split'), ('ComparisonWorkload', 'population'))
+                        or (site and site[0] == 'ParquetProfile'))
             target = '.'.join(site) if by_field else kind
             for case, reason, bad in defects(kind, item, path):
                 label = target + '.' + case

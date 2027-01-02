@@ -149,6 +149,24 @@ structure!(Arithmetic, Some(Arithmetic::NAME), 12,
     options: [u8; 32],
 );
 
+structure!(MakePinRequest, Some(MakePinRequest::NAME), 6,
+    project: u64,
+    campaign: [u8; 16],
+    cell: u64,
+    expected_object: [u8; 32],
+    expected_generation: u64,
+);
+
+structure!(ShowPinRequest, Some(ShowPinRequest::NAME), 3,
+    project: u64,
+    campaign: [u8; 16],
+);
+
+structure!(InvalidatePinRequest, Some(InvalidatePinRequest::NAME), 3,
+    project: u64,
+    campaign: [u8; 16],
+);
+
 structure!(SitePosition, None, 3,
     region: [u8; 32],
     path: Vec<u64>,
@@ -559,7 +577,13 @@ alternatives!(Completeness,
     1 => Incomplete,
 );
 
-structure!(DataManifest, Some(DataManifest::NAME), 13,
+structure!(ShardPlan, Some(ShardPlan::NAME), 4,
+    representation: Representation,
+    max_elements: u64,
+    parquet_profile: Option<[u8; 32]>,
+);
+
+structure!(DataManifest, Some(DataManifest::NAME), 14,
     sources: NonEmpty<DataSource>,
     transforms: Vec<Transform>,
     shards: Vec<Shard>,
@@ -572,6 +596,7 @@ structure!(DataManifest, Some(DataManifest::NAME), 13,
     ordered_schema: [u8; 32],
     normalization: [u8; 32],
     supplied_order: [u8; 32],
+    shard_plan: ShardPlan,
 );
 
 structure!(ManifestGrant, Some(ManifestGrant::NAME), 5,
@@ -1457,7 +1482,7 @@ structure!(Purpose, Some(Purpose::NAME), 3,
     id: u64,
 );
 
-structure!(ManifestSpec, Some(ManifestSpec::NAME), 8,
+structure!(ManifestSpec, Some(ManifestSpec::NAME), 9,
     sources: NonEmpty<DataSource>,
     transforms: Vec<Transform>,
     framing: [u8; 32],
@@ -1465,6 +1490,7 @@ structure!(ManifestSpec, Some(ManifestSpec::NAME), 8,
     normalization: [u8; 32],
     supplied_order: [u8; 32],
     tolerance: Fraction,
+    shard_plan: ShardPlan,
 );
 
 structure!(Framing, Some(Framing::NAME), 2,
@@ -1924,6 +1950,65 @@ structure!(RunKey, Some(RunKey::NAME), 21,
     provenance: [u8; 32],
 );
 
+literal!(ParquetCrate, b"57.3.3");
+
+literal!(ParquetWriter, b"SerializedFileWriter");
+
+literal!(ParquetFormat, b"PARQUET_1_0");
+
+literal!(ParquetRoot, b"schema");
+
+literal!(ParquetColumn, b"REQUIRED BYTE_ARRAY fragment");
+
+literal!(ParquetCreator, b"ParquetProfile@1");
+
+literal!(ParquetGroupRows, b"65536");
+
+literal!(ParquetCalls, b"1");
+
+literal!(ParquetEncoding, b"PLAIN");
+
+literal!(ParquetCompression, b"UNCOMPRESSED");
+
+literal!(ParquetStatistics, b"NONE");
+
+literal!(ParquetPageBytes, b"1048576");
+
+literal!(ParquetBatchRows, b"1024");
+
+structure!(PopulationEntry, None, 3,
+    manifest: [u8; 32],
+    occurrence: Occurrence,
+    start: u64,
+);
+
+structure!(ComponentIds, None, 2,
+    population: [u8; 32],
+    index_table: [u8; 32],
+);
+
+structure!(ParquetProfile, Some(ParquetProfile::NAME), 20,
+    crate_version: ParquetCrate,
+    writer: ParquetWriter,
+    format: ParquetFormat,
+    root: ParquetRoot,
+    column: ParquetColumn,
+    created_by: ParquetCreator,
+    row_group_rows: ParquetGroupRows,
+    calls_per_group: ParquetCalls,
+    encoding: ParquetEncoding,
+    dictionary: False,
+    compression: ParquetCompression,
+    statistics: ParquetStatistics,
+    column_index: False,
+    offset_index: False,
+    bloom_filter: False,
+    key_value_metadata: False,
+    data_page_size_limit: ParquetPageBytes,
+    data_page_row_count_limit: ParquetGroupRows,
+    write_batch_size: ParquetBatchRows,
+);
+
 structure!(Codec, None, 2,
     name: String,
     schema: [u8; 32],
@@ -1943,6 +2028,9 @@ messages!(
     PreviewRecord => ADOPTION_SCHEMA,
     ConsentRecord => ADOPTION_SCHEMA,
     Arithmetic => ARITHMETIC_SCHEMA,
+    MakePinRequest => CAMPAIGN_SCHEMA,
+    ShowPinRequest => CAMPAIGN_SCHEMA,
+    InvalidatePinRequest => CAMPAIGN_SCHEMA,
     Subject => CLAIMS_SCHEMA,
     Claim => CLAIMS_SCHEMA,
     Use => CLAIMS_SCHEMA,
@@ -1955,6 +2043,7 @@ messages!(
     CompilePlan => COMPILE_SCHEMA,
     CompileResult => COMPILE_SCHEMA,
     CutManifest => CUTS_SCHEMA,
+    ShardPlan => DATA_SCHEMA,
     DataManifest => DATA_SCHEMA,
     ManifestGrant => DATA_SCHEMA,
     OpenStream => DATA_SCHEMA,
@@ -2011,6 +2100,7 @@ messages!(
     RunPlan => RUN_SCHEMA,
     RunInvocation => RUN_SCHEMA,
     RunKey => RUN_SCHEMA,
+    ParquetProfile => SHARDS_SCHEMA,
     WorkerOffer => WORKER_SCHEMA,
     WorkerAgreement => WORKER_SCHEMA,
 );

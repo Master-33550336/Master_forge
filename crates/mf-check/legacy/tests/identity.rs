@@ -1,10 +1,28 @@
 use sha2::{Digest, Sha256};
 
+const LOCK: &str = include_str!("../../../../Cargo.lock");
+const PIN: &str = "17641dd95dbe8ce988716b2d260055b629d4e45e228747461c88a9702be18421";
+
+const NUM_TRAITS: &str = r#"name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+dependencies = [
+ "autocfg",
+]"#;
+
+const NUM_TRAITS_WITH_LIBM: &str = r#"name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+dependencies = [
+ "autocfg",
+ "libm",
+]"#;
+
 // Pin only the packages used by this evaluator. The workspace lock also
 // contains another cpufeatures version, so sha2 names its version explicitly.
-#[test]
-fn locked_packages() {
-    let lock = include_str!("../../../../Cargo.lock");
+fn package_digest(lock: &str) -> Result<String, String> {
     let packages = [
         ("autocfg", "1.5.1"),
         ("block-buffer", "0.10.4"),
@@ -42,17 +60,44 @@ fn locked_packages() {
             .split("[[package]]")
             .map(str::trim)
             .find(|entry| entry.starts_with(&prefix))
-            .unwrap_or_else(|| panic!("missing {name} {version}"));
+            .ok_or_else(|| format!("missing {name} {version}"))?;
+        // The workspace can lock libm for num-traits. Only this exact entry
+        // has the same evaluator dependencies, checked by the feature tests.
+        let entry = match entry {
+            NUM_TRAITS_WITH_LIBM => NUM_TRAITS,
+            other => other,
+        };
         // Since the workspace also locks another syn, the lock file writes this
         // same dependency with its version. Any other version still fails here.
         let entry = entry.replace("\"syn 3.0.10\"", "\"syn\"");
         hash.update(entry.as_bytes());
         hash.update(b"\n");
     }
-    assert_eq!(
-        hex::encode(hash.finalize()),
-        "17641dd95dbe8ce988716b2d260055b629d4e45e228747461c88a9702be18421"
-    );
+    Ok(hex::encode(hash.finalize()))
+}
+
+#[test]
+fn locked_packages() {
+    assert_eq!(package_digest(LOCK).unwrap(), PIN);
+}
+
+#[test]
+fn only_the_exact_libm_entry_preserves_the_pin() {
+    let original = LOCK.replace(NUM_TRAITS_WITH_LIBM, NUM_TRAITS);
+    assert!(original.contains(NUM_TRAITS));
+    assert_eq!(package_digest(&original).unwrap(), PIN);
+    let variant = original.replace(NUM_TRAITS, NUM_TRAITS_WITH_LIBM);
+    assert_eq!(package_digest(&variant).unwrap(), PIN);
+
+    let reject = |lock: String| assert_ne!(package_digest(&lock).as_deref(), Ok(PIN));
+    reject(variant.replace(" \"libm\",\n]", " \"libm\",\n \"extra\",\n]"));
+    reject(original.replace(
+        " \"generic-array\",\n]",
+        " \"generic-array\",\n \"libm\",\n]",
+    ));
+    reject(variant.replace("071dfc06", "071dfc07"));
+    reject(variant.replace("version = \"0.2.19\"", "version = \"0.2.20\""));
+    reject(variant.replace("f2032f91", "f2032f92"));
 }
 
 #[test]
