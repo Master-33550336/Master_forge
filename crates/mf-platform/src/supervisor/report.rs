@@ -133,7 +133,14 @@ impl Stage {
     fn new(dir: Option<&Path>) -> io::Result<Self> {
         // Never use an output name as a path. Remove the directory entry
         // before writing even one byte. Only this process holds the file.
+        #[cfg(unix)]
         let name = crate::store::upload_uuid().map_err(io::Error::other)?;
+        #[cfg(not(unix))]
+        let name = {
+            use std::hash::{BuildHasher, RandomState};
+            let id = RandomState::new().hash_one(std::process::id());
+            format!("mf-output-{id:016x}")
+        };
         let path = dir
             .map_or_else(std::env::temp_dir, Path::to_owned)
             .join(name);
@@ -142,6 +149,11 @@ impl Stage {
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o000);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(4); // FILE_SHARE_DELETE only, for remove_file below.
         }
         let file = options
             .read(true)
@@ -486,6 +498,26 @@ mod tests {
             outputs,
             reason: None,
         })
+    }
+
+    #[test]
+    fn staged_file_stays_private_until_close() {
+        let dir = std::env::temp_dir().join(format!("mf-stage-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut stage = Stage::new(Some(&dir)).unwrap();
+        stage.file.write_all(b"result").unwrap();
+        // Windows can keep a directory entry until the last handle closes.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(File::open(&path).is_err());
+            assert!(File::options().write(true).open(&path).is_err());
+        }
+        assert_eq!(
+            blob_id(&mut stage.file).unwrap(),
+            ObjectType::BLOB.id_of(b"result")
+        );
+        drop(stage);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn refusal(fault: &str) {
