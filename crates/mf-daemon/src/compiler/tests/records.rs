@@ -525,3 +525,67 @@ fn r2_program_reaches_readback_with_real_sites_and_cuts() {
     assert_eq!(mul.inputs[1].slot, 1);
     assert_eq!(mul.results[0].slot, 2);
 }
+
+#[test]
+fn r3_complete_search_accepts_exact_plan_size() {
+    let d = chain(DType::F32, Dim::Literal(2));
+    let (req, mut trial) = fixture(&d);
+    trial.plan.capacity = (0..20)
+        .map(|i| r::Capacity {
+            device: D,
+            pool: format!("pool{i}"),
+            required_bytes: 1,
+            available_bytes: 2,
+        })
+        .collect();
+    trial
+        .plan
+        .whole_plan
+        .memory
+        .clone_from(&trial.plan.capacity);
+    trial.support[1].query = blob(
+        &trial
+            .plan
+            .whole_plan
+            .encode(LIMIT.bytes, LIMIT.depth)
+            .unwrap(),
+    );
+    trial.plan.support = blob(&trial.support[1].encode(LIMIT.bytes, LIMIT.depth).unwrap());
+    let size = trial.plan.encode(LIMIT.bytes, LIMIT.depth).unwrap().len();
+    let run = |trial: &mut Trial, bytes, count| {
+        compile(
+            &d,
+            &req,
+            &candidates(count),
+            Limits {
+                steps: 100,
+                kernels: 1,
+                record_slots: 10,
+            },
+            RecordLimits { bytes, ..LIMIT },
+            trial,
+        )
+        .unwrap()
+    };
+    let (answer, plan) = run(&mut trial, size, 1);
+    assert!(matches!(answer.result, r::Compilation::Compiled(_)));
+    assert_eq!(plan.unwrap(), trial.plan);
+    assert!(
+        trial
+            .observed
+            .as_ref()
+            .unwrap()
+            .encode(size - 1, LIMIT.depth)
+            .is_ok()
+    );
+    for (bytes, count) in [(size - 1, 1), (size, 2)] {
+        let (answer, plan) = run(&mut trial, bytes, count);
+        assert!(matches!(answer.result, r::Compilation::Inconclusive(_)));
+        assert!(plan.is_none());
+    }
+    let (_, plan) = run(&mut trial, LIMIT.bytes, 2);
+    let plan = plan.unwrap();
+    assert!(plan.refused.last().unwrap().reason.contains("unfinished"));
+    let marked = plan.encode(LIMIT.bytes, LIMIT.depth).unwrap().len();
+    assert_eq!(run(&mut trial, marked, 2).1, Some(plan));
+}

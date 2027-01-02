@@ -224,10 +224,8 @@ impl RefusalSpace {
     fn remaining(&self) -> usize {
         self.ceiling.saturating_sub(self.used)
     }
-    fn plan_room(&self, plan: &mut CompilePlan) -> Result<usize, Block> {
-        plan.refused.push(unfinished());
+    fn plan_room(&self, plan: &CompilePlan) -> Result<usize, Block> {
         let encoded = plan.encode(self.limits.bytes, self.limits.depth);
-        plan.refused.pop();
         let room = self.limits.bytes - encoded.map_err(encoding)?.len();
         if room < self.used {
             return Err(Block::Budget);
@@ -315,7 +313,7 @@ pub fn compile(
                 Ok(())
             }
             Gate::Fallbacks => {
-                let (indices, mut plan, artifact) = checked
+                let (indices, plan, artifact) = checked
                     .take()
                     .ok_or(Block::Excluded("Check the program first."))?;
                 for f in &plan.fallbacks.0 {
@@ -330,7 +328,7 @@ pub fn compile(
                     }
                     .encode(bytes, depth)
                     .map_err(encoding)?;
-                    room.ceiling = room.plan_room(&mut plan)?;
+                    room.ceiling = room.plan_room(&plan)?;
                     best = Some((indices, plan, artifact));
                 }
                 Ok(())
@@ -360,6 +358,15 @@ pub fn compile(
     if let Some((indices, mut plan, artifact)) = best {
         if report.chosen != Some(indices) {
             return Err(Reason::Malformed);
+        }
+        // A completed search needs only its actual refusals. If a stopped
+        // search cannot also carry the notice, never publish an unmarked plan.
+        if report.unfinished
+            && room
+                .entry(unfinished())
+                .is_none_or(|size| size > room.remaining())
+        {
+            return Ok((stopped(failures), None));
         }
         plan.refused.extend(failures);
         if report.unfinished {
