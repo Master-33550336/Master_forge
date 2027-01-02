@@ -78,6 +78,24 @@ fn wrapper_survives_workspace_relink() {
     assert_eq!(after.unwrap(), b"running");
 }
 
+fn import_path(item: &str) -> &str {
+    // otool -L indents the install name with one tab. Spaces (even
+    // trailing ones) belong to the name, except for the version suffix.
+    let line = item.strip_prefix('\t').unwrap_or(item);
+    if let Some((path, versions)) = line.rsplit_once(" (compatibility version ")
+        && let Some((compatibility, current)) = versions
+            .strip_suffix(')')
+            .and_then(|v| v.split_once(", current version "))
+        && [compatibility, current].iter().all(|v| {
+            v.split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return path;
+    }
+    line
+}
+
 fn permits_import(table: &Table, package: &str, library: &str) -> bool {
     table.permits("imports", library)
         || table
@@ -115,6 +133,34 @@ fn package_imports_require_the_exact_target_package_and_library() {
             .build
             .insert("target".into(), toml::Value::String(other.into()));
         assert!(!permits_import(&table, "mf-data", library));
+    }
+}
+
+#[test]
+fn import_paths_keep_spaces_before_version_metadata() {
+    let table = Table::parse(include_str!("../edges.toml")).unwrap();
+    let library = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+    let versions = " (compatibility version 150.0.0, current version 3600.0.0)";
+    for suffix in [
+        "",
+        " Copy",
+        " ",
+        " (compatibility version 1.0.0, current version 1.0.0)",
+    ] {
+        let path = format!("{library}{suffix}");
+        let line = format!("\t{path}{versions}");
+        assert_eq!(import_path(&line), path);
+        assert_eq!(
+            permits_import(&table, "mf-data", import_path(&line)),
+            suffix.is_empty()
+        );
+    }
+    for line in [
+        format!("\t{library} Copy"),
+        format!("\t{library}{versions} Copy"),
+        format!("\t {library}{versions}"),
+    ] {
+        assert!(!permits_import(&table, "mf-data", import_path(&line)));
     }
 }
 
@@ -222,7 +268,7 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
                 return Err(format!("cannot inspect runtime imports of {name}"));
             }
             for item in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-                let library = item.split_whitespace().next().unwrap_or_default();
+                let library = import_path(item);
                 if !permits_import(table, name, library) {
                     return Err(format!(
                         "{name} imports unapproved native library {library}"
