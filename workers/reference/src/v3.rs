@@ -8,6 +8,9 @@ use mf_air::inspection::v3_types::{
     Stop, Type as Port, VisitLengths,
 };
 
+mod state;
+pub use state::{StatePart, StateValue};
+
 pub fn positions(n: i64) -> Result<Tensor> {
     let n = usize::try_from(n).map_err(|_| ShapeMismatch)?;
     count(&[n])?;
@@ -520,5 +523,35 @@ pub fn reduce_max(x: &Tensor, axes: &[u8]) -> Result<Tensor> {
     Ok(Tensor {
         ty: Type::Array(e, dims),
         data: data.into(),
+    })
+}
+
+/// Evaluate one admitted scalar cast. The source walk keeps intermediate
+/// floats in f64 until this row, even for a narrower declared operand.
+pub fn cast(name: &str, to: Element, x: &Tensor) -> Result<Tensor> {
+    let (from, []) = x.ty.array()? else {
+        return Err(ShapeMismatch);
+    };
+    let [value] = *x.data else {
+        return Err(ShapeMismatch);
+    };
+    x.check(name)?;
+    super::numbers::supported(to, name)?;
+    let value = match name {
+        "core.scalar/cast@1" => value,
+        "core.scalar/cast@2" if super::numbers::floating(from) && to == Element::U64 => {
+            let Number::Float(n) = value else {
+                return Err(ShapeMismatch);
+            };
+            Number::Float(n.round_ties_even())
+        }
+        "core.scalar/cast@2" => return Err(ShapeMismatch),
+        _ => return Err(Unsupported(name.into())),
+    };
+    // The exact conversion checks nonfinite values and the integer range
+    // after rounding, before any narrowing to u64.
+    Ok(Tensor {
+        ty: Type::Array(to, vec![]),
+        data: [value.convert(to)?].into(),
     })
 }

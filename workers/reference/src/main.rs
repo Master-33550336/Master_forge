@@ -18,6 +18,7 @@ use std::{
 fn reason(e: Error) -> String {
     match e {
         Error::Unsupported(name) => format!("Unsupported({name})"),
+        Error::StartNotLegal(port) => format!("StartNotLegal({port})"),
         other => other.kind().into(),
     }
 }
@@ -361,6 +362,7 @@ mod tests {
             "Unsupported(sample)"
         );
         assert_eq!(reason(Error::ShapeMismatch), "ShapeMismatch");
+        assert_eq!(reason(Error::StartNotLegal(2)), "StartNotLegal(2)");
     }
 
     #[test]
