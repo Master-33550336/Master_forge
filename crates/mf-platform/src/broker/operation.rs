@@ -76,6 +76,7 @@ operations! {
     ReceiptOf "receipt of",
     Events "events",
     View "view",
+    Reconcile "reconcile",
 }
 impl Operation {
     /// What it uses the catalog for. Only a closing write may use the space that
@@ -91,9 +92,12 @@ impl Operation {
             | Self::InvalidateCampaign
             | Self::Release => Purpose::Closing,
             // Stop work, learn how it ended and settle what it used.
-            Self::RecordStop | Self::Stop | Self::Fact | Self::Settle | Self::Close => {
-                Purpose::Closing
-            }
+            Self::RecordStop
+            | Self::Stop
+            | Self::Fact
+            | Self::Settle
+            | Self::Close
+            | Self::Reconcile => Purpose::Closing,
             // The right to stop, and no other one. Every old grant can have ended
             // when the catalog is full, and then somebody must still get it.
             Self::GrantCancel => Purpose::Closing,
@@ -188,6 +192,7 @@ fn stored_names_never_change() {
         "settle",
         "close",
         "release",
+        "reconcile",
     ];
     // A grant of more than the right to cancel, and a release that fails.
     let ordinary = [
