@@ -1,7 +1,7 @@
 //! Logical rounds before placement. Only adjacent independent literal
 //! materializations may share a round. Every other row joins the previous
 //! round before its guards, faults, child visits or writes.
-use super::{Facts, analyse};
+use super::{Analysis, Facts, analysis::with_checked, schedule::source::Source, search::Block};
 use mf_air::se3::{self, Input, Node, Region};
 use mf_air::v3_types::{Dim, Fault, Role, Type};
 use std::ops::Range;
@@ -89,6 +89,7 @@ impl<'a> OrderedRegion<'a> {
 }
 
 pub struct Order<'a> {
+    pub(super) source: Result<Source, Block>,
     pub(super) facts: Facts<'a>,
     mode: OrderMode,
     regions: Vec<OrderedRegion<'a>>,
@@ -157,7 +158,10 @@ fn independent(node: &Node) -> bool {
 /// Preserve submitted order including operations with no data consumers.
 /// A parallel group needs disjoint physical destinations at placement too.
 pub fn plan_order(design: &se3::Program, mode: OrderMode) -> Result<Order<'_>, OrderError> {
-    let facts = analyse::<Facts>(design).map_err(OrderError::Invalid)?;
+    let (facts, source) = with_checked(design, |input, bytes, exchange| {
+        (Facts::run(input), Source::project(design, bytes, exchange))
+    })
+    .map_err(OrderError::Invalid)?;
     let regions = design
         .regions
         .iter()
@@ -178,6 +182,7 @@ pub fn plan_order(design: &se3::Program, mode: OrderMode) -> Result<Order<'_>, O
         })
         .collect();
     Ok(Order {
+        source,
         facts,
         mode,
         regions,

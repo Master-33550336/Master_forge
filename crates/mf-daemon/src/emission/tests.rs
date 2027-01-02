@@ -413,6 +413,15 @@ fn scan_schedule_keeps_the_body_operand_order_and_yields() {
     let p = lower(&d);
     assert_eq!(p, lower(&d));
     assert_eq!(p.maps.sites.len(), 7);
+    let pins = [se3::Pin::new(se3::PROFILE, Some(*se3::schema()), se3::Codec::Se3).unwrap()];
+    let bytes = d.encode(&pins, &Default::default()).unwrap();
+    let regions = se3::read_regions(&bytes, &pins, &Default::default()).unwrap();
+    assert_eq!(regions.len(), 8);
+    assert!(
+        regions
+            .keys()
+            .all(|id| p.maps.source_closure.0.contains(id))
+    );
     assert_eq!(p.maps.cuts.len(), p.maps.live_maps.len());
     assert!(p.maps.cuts.iter().any(|c| c.kind == CutKind::LoopHead));
     let Instruction::Interpreted(scan) = p.arithmetic.instructions.last().unwrap() else {

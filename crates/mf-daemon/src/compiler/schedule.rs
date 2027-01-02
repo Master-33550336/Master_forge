@@ -1,7 +1,11 @@
 //! Lower serial, fixed-shape binary32 operations in source order.
 //! Resolve external references under the active request lock. Only this
 //! walk assigns logical slots, orders instructions and constructs cuts.
-use super::{Order, RecordLimits, bindings::assemble_program, compile::encoding, search::Block};
+pub(super) mod source;
+use super::{
+    Order, RecordLimits, RegionFacts, analysis::summarize, bindings::assemble_program,
+    compile::encoding, search::Block,
+};
 use mf_air::{
     se3::{self, Digest, Input, Node},
     v3_types::{DType, Dim, Element, Port, Setting, Type},
@@ -15,7 +19,7 @@ use mf_types::{
 };
 
 /// A lookup of an individual pinned dependency, never a serialized
-/// message. Positions are in the submitted regions and the ordered target.
+/// message. Positions are in the retained regions and the ordered target.
 #[derive(Debug)]
 pub enum Binding<'a> {
     Domain,
@@ -66,7 +70,7 @@ pub trait Bindings {
 }
 
 struct Builder<'a> {
-    order: &'a Order<'a>,
+    regions: &'a [RegionFacts<'a>],
     refs: &'a dyn Bindings,
     arithmetic: Arithmetic,
     maps: ProgramMaps,
@@ -79,8 +83,7 @@ type Ports = (Vec<LogicalSlot>, Vec<LogicalSlot>);
 
 impl Builder<'_> {
     fn get(&self, part: Binding<'_>) -> Built<Digest> {
-        self.refs
-            .resolve(self.order.root(), self.maps.variant, part)
+        self.refs.resolve(self.maps.entry, self.maps.variant, part)
     }
     fn slot(&mut self, p: &Port) -> Built<LogicalSlot> {
         let Type::Tensor(precision, axes) = &p.ty else {
@@ -131,7 +134,7 @@ impl Builder<'_> {
     }
 
     fn region(&mut self, r: usize, body: bool) -> Built<Ports> {
-        let region = &self.order.facts.regions()[r];
+        let region = &self.regions[r];
         let source = region.region;
         if !source.states.is_empty() || !source.interface.entry.is_empty() {
             return Err(Block::Excluded(
@@ -151,144 +154,141 @@ impl Builder<'_> {
         };
         self.cut(r, 0, CutKind::Entry, &live)?;
         let mut previous = None;
-        for round in self.order.regions()[r].rounds() {
-            for i in round.clone() {
-                let node = &source.rows[i];
-                let scan = match node.operation.as_str() {
-                    "core.tensor/const@1"
-                    | "core.tensor/add@1"
-                    | "core.tensor/sub@1"
-                    | "core.tensor/mul@1"
-                    | "core.tensor/div@1" => false,
-                    "core.ctrl/scan@1" if !body => true,
-                    _ => return Err(Block::Unsupported(node.operation.clone())),
-                };
-                let op = se3::meaning(&node.operation)
-                    .ok_or_else(|| Block::Unsupported(node.operation.clone()))?;
-                let inputs = node
-                    .inputs
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &input)| {
-                        let from = lookup(input, &rows);
-                        Ok(LogicalOperand {
-                            slot: from.slot,
-                            version: from.version,
-                            index_map: self.get(Binding::IndexMap(r, i, j))?,
-                            format: from.format,
-                        })
+        for (i, node) in source.rows.iter().enumerate() {
+            let scan = match node.operation.as_str() {
+                "core.tensor/const@1"
+                | "core.tensor/add@1"
+                | "core.tensor/sub@1"
+                | "core.tensor/mul@1"
+                | "core.tensor/div@1" => false,
+                "core.ctrl/scan@1" if !body => true,
+                _ => return Err(Block::Unsupported(node.operation.clone())),
+            };
+            let op = se3::meaning(&node.operation)
+                .ok_or_else(|| Block::Unsupported(node.operation.clone()))?;
+            let inputs = node
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(j, &input)| {
+                    let from = lookup(input, &rows);
+                    Ok(LogicalOperand {
+                        slot: from.slot,
+                        version: from.version,
+                        index_map: self.get(Binding::IndexMap(r, i, j))?,
+                        format: from.format,
                     })
-                    .collect::<Built<_>>()?;
-                let results = node
-                    .results
-                    .iter()
-                    .map(|p| self.slot(p))
-                    .collect::<Built<Vec<_>>>()?;
-                self.cut(r, i, CutKind::PossibleFault, &live)?;
-                let mut loop_order = vec![];
-                let mut arms = vec![];
-                if scan {
-                    let [
-                        Some(Setting::Number(_, n)),
-                        Some(Setting::Number(_, m)),
-                        Some(Setting::Number(_, axis)),
-                        Some(Setting::Number(_, direction)),
-                    ] = node.attributes.settings.as_slice()
-                    else {
-                        return Err(Block::Unsupported(node.operation.clone()));
-                    };
-                    if n.as_slice() != 1u64.to_le_bytes()
-                        || m.as_slice() != 1u64.to_le_bytes()
-                        || axis.as_slice() != [0]
-                        || !matches!(direction.as_slice(), [0] | [1])
-                    {
-                        return Err(Block::Unsupported(node.operation.clone()));
-                    }
-                    loop_order.push(u64::from(axis[0]));
-                    self.cut(r, i, CutKind::LoopHead, &live)?;
-                    self.maps
-                        .invariants
-                        .push(self.get(Binding::Invariant(r, i))?);
-                    self.maps.measures.push(self.get(Binding::Measure(r, i))?);
-                    let start = self.arithmetic.instructions.len();
-                    let child = node.children[0];
-                    let (args, yields) = self.region(child, true)?;
-                    arms.push(self.get(Binding::LoopBody(
-                        child,
-                        start..self.arithmetic.instructions.len(),
-                        &args,
-                        &yields,
-                    ))?);
+                })
+                .collect::<Built<_>>()?;
+            let results = node
+                .results
+                .iter()
+                .map(|p| self.slot(p))
+                .collect::<Built<Vec<_>>>()?;
+            self.cut(r, i, CutKind::PossibleFault, &live)?;
+            let mut loop_order = vec![];
+            let mut arms = vec![];
+            if scan {
+                let [
+                    Some(Setting::Number(_, n)),
+                    Some(Setting::Number(_, m)),
+                    Some(Setting::Number(_, axis)),
+                    Some(Setting::Number(_, direction)),
+                ] = node.attributes.settings.as_slice()
+                else {
+                    return Err(Block::Unsupported(node.operation.clone()));
+                };
+                if n.as_slice() != 1u64.to_le_bytes()
+                    || m.as_slice() != 1u64.to_le_bytes()
+                    || axis.as_slice() != [0]
+                    || !matches!(direction.as_slice(), [0] | [1])
+                {
+                    return Err(Block::Unsupported(node.operation.clone()));
                 }
-                let mode = self.get(Binding::Mode(r, i))?;
-                let options = match node.attributes.settings.as_slice() {
-                    [Some(Setting::Literal(bytes))] => *ObjectType::BLOB.id_of(bytes).as_bytes(),
-                    _ => self.get(Binding::Settings(r, i, node))?,
-                };
-                let step = Interpreted {
-                    form: if scan {
-                        OperationForm::Scan
-                    } else {
-                        OperationForm::Primitive
-                    },
-                    operation: *op.digest(),
-                    semantics: *op.digest(),
-                    version: node.operation.clone(),
-                    inputs,
-                    results: results.clone(),
-                    domain: self.get(Binding::StepDomain(r, i))?,
-                    loop_order,
-                    reduction_order: vec![],
-                    accumulators: vec![],
-                    conversions: vec![],
-                    fusion: None,
-                    rounding: self.get(Binding::Rounding)?,
-                    subnormals: self.get(Binding::Subnormals)?,
-                    nan: self.get(Binding::Nan)?,
-                    sign: self.get(Binding::Sign)?,
-                    payload: self.get(Binding::Payload)?,
-                    masks: vec![],
-                    seed_rule: self.get(Binding::SeedRule)?,
-                    key_rule: self.get(Binding::KeyRule)?,
-                    guards: vec![self.get(Binding::Guard(r, i))?],
-                    arms,
-                    predecessors: previous.into_iter().collect(),
-                    faults: self.get(Binding::Faults(r, i))?,
-                    effects: self.get(Binding::Effects(r, i))?,
-                    commits: self.get(Binding::Commits(r, i))?,
-                    stops: self.get(Binding::Stops(r, i))?,
-                    mode,
-                    options,
-                };
-                previous = Some(self.arithmetic.instructions.len() as u64);
-                self.arithmetic
-                    .instructions
-                    .push(Instruction::Interpreted(Box::new(step)));
-                self.arithmetic.implementation_modes.push(mode);
-                self.maps.sites.push(self.get(Binding::Site(r, i))?);
+                loop_order.push(u64::from(axis[0]));
+                self.cut(r, i, CutKind::LoopHead, &live)?;
                 self.maps
-                    .construction_rules
-                    .push(self.get(Binding::Rule(r, i))?);
-                self.arithmetic
-                    .encode(self.limits.bytes, self.limits.depth)
-                    .map_err(encoding)?;
-                live.clear();
-                for (param, fact) in params.iter().zip(&region.parameters) {
+                    .invariants
+                    .push(self.get(Binding::Invariant(r, i))?);
+                self.maps.measures.push(self.get(Binding::Measure(r, i))?);
+                let start = self.arithmetic.instructions.len();
+                let child = node.children[0];
+                let (args, yields) = self.region(child, true)?;
+                arms.push(self.get(Binding::LoopBody(
+                    child,
+                    start..self.arithmetic.instructions.len(),
+                    &args,
+                    &yields,
+                ))?);
+            }
+            let mode = self.get(Binding::Mode(r, i))?;
+            let options = match node.attributes.settings.as_slice() {
+                [Some(Setting::Literal(bytes))] => *ObjectType::BLOB.id_of(bytes).as_bytes(),
+                _ => self.get(Binding::Settings(r, i, node))?,
+            };
+            let step = Interpreted {
+                form: if scan {
+                    OperationForm::Scan
+                } else {
+                    OperationForm::Primitive
+                },
+                operation: *op.digest(),
+                semantics: *op.digest(),
+                version: node.operation.clone(),
+                inputs,
+                results: results.clone(),
+                domain: self.get(Binding::StepDomain(r, i))?,
+                loop_order,
+                reduction_order: vec![],
+                accumulators: vec![],
+                conversions: vec![],
+                fusion: None,
+                rounding: self.get(Binding::Rounding)?,
+                subnormals: self.get(Binding::Subnormals)?,
+                nan: self.get(Binding::Nan)?,
+                sign: self.get(Binding::Sign)?,
+                payload: self.get(Binding::Payload)?,
+                masks: vec![],
+                seed_rule: self.get(Binding::SeedRule)?,
+                key_rule: self.get(Binding::KeyRule)?,
+                guards: vec![self.get(Binding::Guard(r, i))?],
+                arms,
+                predecessors: previous.into_iter().collect(),
+                faults: self.get(Binding::Faults(r, i))?,
+                effects: self.get(Binding::Effects(r, i))?,
+                commits: self.get(Binding::Commits(r, i))?,
+                stops: self.get(Binding::Stops(r, i))?,
+                mode,
+                options,
+            };
+            previous = Some(self.arithmetic.instructions.len() as u64);
+            self.arithmetic
+                .instructions
+                .push(Instruction::Interpreted(Box::new(step)));
+            self.arithmetic.implementation_modes.push(mode);
+            self.maps.sites.push(self.get(Binding::Site(r, i))?);
+            self.maps
+                .construction_rules
+                .push(self.get(Binding::Rule(r, i))?);
+            self.arithmetic
+                .encode(self.limits.bytes, self.limits.depth)
+                .map_err(encoding)?;
+            live.clear();
+            for (param, fact) in params.iter().zip(&region.parameters) {
+                if fact.last_use > i + 1 {
+                    live.push(param.clone());
+                }
+            }
+            rows.push(results);
+            for (values, row) in rows.iter().zip(&region.rows) {
+                for (slot, fact) in values.iter().zip(&row.results) {
                     if fact.last_use > i + 1 {
-                        live.push(param.clone());
+                        live.push(slot.clone());
                     }
                 }
-                rows.push(results);
-                for (values, row) in rows.iter().zip(&region.rows) {
-                    for (slot, fact) in values.iter().zip(&row.results) {
-                        if fact.last_use > i + 1 {
-                            live.push(slot.clone());
-                        }
-                    }
-                }
-                if scan {
-                    self.cut(r, i, CutKind::Join, &live)?;
-                }
+            }
+            if scan {
+                self.cut(r, i, CutKind::Join, &live)?;
             }
         }
         let outputs = source
@@ -329,18 +329,13 @@ pub fn compile_schedule(
         implementation_modes: vec![],
         options: get(Binding::Options)?,
     };
-    let mut closure: Vec<_> = order
-        .facts
-        .regions()
-        .iter()
-        .flat_map(|r| &r.rows)
-        .filter_map(|row| se3::meaning(&row.node.operation).map(|m| *m.digest()))
-        .collect();
-    closure.sort_unstable();
-    closure.dedup();
-    closure.insert(0, root);
+    let source = order.source.as_ref().map_err(Clone::clone)?;
+    let mut regions = Vec::with_capacity(source.regions.len());
+    for region in &source.regions {
+        regions.push(summarize(region, &regions));
+    }
     let maps = ProgramMaps {
-        source_closure: NonEmpty(closure),
+        source_closure: NonEmpty(source.closure.clone()),
         entry: root,
         variant,
         observer: get(Binding::Observer)?,
@@ -358,14 +353,14 @@ pub fn compile_schedule(
         construction_rules: vec![],
     };
     let mut builder = Builder {
-        order,
+        regions: &regions,
         refs,
         arithmetic,
         maps,
         next: 0,
         limits,
     };
-    let (inputs, results) = builder.region(order.regions().len() - 1, false)?;
+    let (inputs, results) = builder.region(regions.len() - 1, false)?;
     builder.arithmetic.inputs = inputs;
     builder.arithmetic.results = results;
     assemble_program((builder.arithmetic, placement, builder.maps), limits).map_err(encoding)

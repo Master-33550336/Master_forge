@@ -23,6 +23,13 @@ pub trait Analysis<'a>: Sized {
 /// Encoding checks all submitted rows, including those outside the retained
 /// exchange. Take effects from the reader, including implicit strict edges.
 pub fn analyse<'a, A: Analysis<'a>>(design: &'a se3::Program) -> Result<A, se3::Error> {
+    with_checked(design, |input, _, _| A::run(input))
+}
+
+pub(super) fn with_checked<'a, T>(
+    design: &'a se3::Program,
+    run: impl FnOnce(&Checked<'a>, &[u8], &se3::Exchange<'_>) -> T,
+) -> Result<T, se3::Error> {
     let pins = [se3::Pin::new(
         se3::PROFILE,
         Some(*se3::schema()),
@@ -30,13 +37,18 @@ pub fn analyse<'a, A: Analysis<'a>>(design: &'a se3::Program) -> Result<A, se3::
     )?];
     let rights = se3::Approvals::default();
     let bytes = design.encode(&pins, &rights)?;
-    let root = *se3::inspect(&bytes)?.root();
+    let exchange = se3::inspect(&bytes)?;
+    let root = *exchange.root();
     let effects = se3::read_regions(&bytes, &pins, &rights)?[&root];
-    Ok(A::run(&Checked {
-        design,
-        root,
-        effects,
-    }))
+    Ok(run(
+        &Checked {
+            design,
+            root,
+            effects,
+        },
+        &bytes,
+        &exchange,
+    ))
 }
 
 pub struct Facts<'a> {
@@ -160,7 +172,7 @@ fn touch(
     }
 }
 
-fn summarize<'a>(region: &'a Region, children: &[RegionFacts<'a>]) -> RegionFacts<'a> {
+pub(super) fn summarize<'a>(region: &'a Region, children: &[RegionFacts<'a>]) -> RegionFacts<'a> {
     let mut parameters = values(&region.parameters, 0);
     let mut rows = Vec::with_capacity(region.rows.len());
     for (i, node) in region.rows.iter().enumerate() {

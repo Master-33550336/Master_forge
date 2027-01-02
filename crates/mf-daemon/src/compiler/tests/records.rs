@@ -527,13 +527,39 @@ fn r2_program_reaches_readback_with_real_sites_and_cuts() {
 }
 
 #[test]
+fn r3_schedule_uses_only_retained_rows_and_their_numbering() {
+    let mut d = chain(DType::F32, Dim::Literal(2));
+    let lower = |d: &se3::Program| {
+        let order = plan_order(d, OrderMode::Serial).unwrap();
+        compile_schedule(&order, D, D, placement(), &Pins { fault_order: D }, LIMIT).unwrap()
+    };
+    let expected = lower(&d);
+    let r = &mut d.regions[0];
+    let mut dead = r.rows[0].clone();
+    dead.operation = "core.tensor/sub@1".into();
+    r.rows.insert(0, dead);
+    r.rows[2].inputs = vec![se3::Input::Result(1, 0); 2];
+    r.yields[0].1 = se3::Input::Result(2, 0);
+    let p = lower(&d);
+    assert_eq!(p.maps.entry, expected.maps.entry);
+    assert_eq!(p.arithmetic.instructions.len(), 2);
+    assert_eq!(p.maps.sites, expected.maps.sites);
+    assert_eq!(p, expected);
+}
+
+#[test]
 fn r3_complete_search_accepts_exact_plan_size() {
+    check_exact_fit("pool");
+    assert_eq!(check_exact_fit("pool-"), 5592);
+}
+
+fn check_exact_fit(prefix: &str) -> usize {
     let d = chain(DType::F32, Dim::Literal(2));
     let (req, mut trial) = fixture(&d);
     trial.plan.capacity = (0..20)
         .map(|i| r::Capacity {
             device: D,
-            pool: format!("pool{i}"),
+            pool: format!("{prefix}{i}"),
             required_bytes: 1,
             available_bytes: 2,
         })
@@ -588,4 +614,41 @@ fn r3_complete_search_accepts_exact_plan_size() {
     assert!(plan.refused.last().unwrap().reason.contains("unfinished"));
     let marked = plan.encode(LIMIT.bytes, LIMIT.depth).unwrap().len();
     assert_eq!(run(&mut trial, marked, 2).1, Some(plan));
+    size
+}
+
+#[test]
+fn r3_checked_rows_share_one_producer_and_follow_operand_order() {
+    let mut d = chain(DType::F32, Dim::Literal(2));
+    let lower = |d: &se3::Program| {
+        let order = plan_order(d, OrderMode::Serial).unwrap();
+        compile_schedule(&order, D, D, placement(), &Pins { fault_order: D }, LIMIT).unwrap()
+    };
+    let expected = lower(&d);
+    let r = &mut d.regions[0];
+    r.rows.insert(1, r.rows[0].clone());
+    r.rows[2].inputs[0] = se3::Input::Result(1, 0);
+    r.yields[0].1 = se3::Input::Result(2, 0);
+    let shared = lower(&d);
+    assert_eq!(shared.maps.entry, expected.maps.entry);
+    assert_eq!(shared.arithmetic.instructions.len(), 2);
+    assert_eq!(shared, expected);
+    d.regions[0].rows[1].operation = "core.tensor/sub@1".into();
+    let ordered = lower(&d);
+    let r = &mut d.regions[0];
+    r.rows.swap(0, 1);
+    r.rows[2].inputs.reverse();
+    let swapped = lower(&d);
+    assert_eq!(ordered.maps.entry, swapped.maps.entry);
+    assert_eq!(ordered.schedule_id, swapped.schedule_id);
+    assert_eq!(ordered, swapped);
+}
+
+#[test]
+fn strict_only_dependency_cannot_disappear_from_a_scalar_schedule() {
+    let mut d = chain(DType::I32, Dim::Literal(2));
+    d.regions[0].yields[0].1 = se3::Input::Parameter(0);
+    let order = plan_order(&d, OrderMode::Serial).unwrap();
+    let result = compile_schedule(&order, D, D, placement(), &Pins { fault_order: D }, LIMIT);
+    assert!(matches!(result, Err(Block::Excluded(reason)) if reason.contains("strict token")));
 }
