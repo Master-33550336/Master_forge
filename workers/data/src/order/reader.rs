@@ -38,6 +38,7 @@ impl Visit {
 }
 
 pub struct Batch {
+    predecessor: Boundary,
     pub(super) visits: Vec<Visit>,
     tokens: u64,
     charge: usize,
@@ -68,7 +69,9 @@ impl Batch {
         receipt: &Receipt<'_>,
     ) -> Result<()> {
         require(
-            receipt.attempt == attempt && receipt.predecessor == predecessor,
+            receipt.attempt == attempt
+                && receipt.predecessor == predecessor
+                && predecessor == self.predecessor,
             "the receipt attempt and predecessor",
         )?;
         require(
@@ -101,7 +104,9 @@ impl Batch {
     }
     pub fn check_delivery(&self, actual: &Self) -> Result<()> {
         require(
-            self.visits == actual.visits && self.tokens == actual.tokens,
+            self.predecessor == actual.predecessor
+                && self.visits == actual.visits
+                && self.tokens == actual.tokens,
             "the planned batch and its payloads",
         )
     }
@@ -353,6 +358,7 @@ impl Stream<'_> {
         let charge = self.free - free;
         self.free = free;
         Ok(Some(Batch {
+            predecessor: self.issued.boundary,
             visits,
             tokens,
             charge,

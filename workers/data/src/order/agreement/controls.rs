@@ -37,6 +37,13 @@ fn checked_receipt_binds_attempt_predecessor_update_positions_masks_and_tokens()
     };
     b.check_receipt(7, Boundary::Zero, &receipt).unwrap();
     let cut = Boundary::CommittedCut(id(&x["program"]["manifests"][0]));
+    // A receipt and its caller can agree with each other but disagree
+    // with the cursor from which the batch was actually delivered.
+    let other = Receipt {
+        predecessor: cut,
+        ..receipt
+    };
+    assert!(b.check_receipt(7, cut, &other).is_err());
     for invalid in [
         Receipt {
             attempt: 6,
