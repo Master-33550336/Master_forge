@@ -13,6 +13,12 @@ fn unavailable(e: Diagnostic) -> SegmentError {
     SegmentError::Unavailable(e.to_string())
 }
 
+/// Catalog metadata needed to stage a seal outside the read transaction.
+pub(crate) enum SegmentPlan {
+    Known(SegmentHandle, VerifiedObject),
+    New(ObjectSpec, bool),
+}
+
 /// What a seal has ready before its transaction.
 pub(crate) enum Staged {
     /// The catalog may have no room for the request. No byte is staged.
@@ -26,6 +32,40 @@ pub(crate) enum Staged {
     },
 }
 impl Store {
+    pub(crate) fn segment_object(&self, handle: &SegmentHandle) -> SegmentResult<VerifiedObject> {
+        self.active(handle)?;
+        let id = handle.id();
+        let size = self
+            .db
+            .query_row(
+                "SELECT bytes FROM object WHERE domain=? AND digest=? AND kind='air-segment'",
+                params![self.domain(), id.as_bytes()],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(sql)
+            .map_err(unavailable)?;
+        let length = Bytes::new(size as u64);
+        Ok(VerifiedObject {
+            domain: self.files.domain,
+            spec: ObjectSpec {
+                kind: ObjectType::AIR_SEGMENT,
+                length,
+                expected: id,
+            },
+        })
+    }
+
+    pub(crate) fn segment_bytes(&self, object: VerifiedObject) -> SegmentResult<Vec<u8>> {
+        let id = object.id();
+        let mut bytes = Vec::new();
+        self.files
+            .verified(object)
+            .map_err(|_| SegmentError::Damaged { id })?
+            .read_to_end(&mut bytes)
+            .map_err(|e| unavailable(io_error(e)))?;
+        Ok(bytes)
+    }
+
     pub(crate) fn active(&self, handle: &SegmentHandle) -> SegmentResult<()> {
         let state = self.db.query_row("SELECT s.released, p.owner IS NOT NULL FROM segment_request s
             LEFT JOIN pin p USING(domain,digest,owner) WHERE s.domain=? AND s.digest=? AND s.owner=?",
@@ -56,13 +96,11 @@ impl Store {
             )
             .map_err(sql)
     }
-    /// Check a request and make its bytes durable. Nothing is pinned yet. `rest`
-    /// counts the rows beside those of the segment and of its request.
-    pub(crate) fn stage_segment(
-        &mut self,
+    pub(crate) fn segment_plan(
+        &self,
         request: &SealRequest<'_>,
-        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
-    ) -> SegmentResult<Staged> {
+        submitted: impl FnOnce() -> ObjectId,
+    ) -> SegmentResult<SegmentPlan> {
         let key = request.request.raw().to_le_bytes();
         let domain = self.domain();
         let prior = self
@@ -90,7 +128,7 @@ impl Store {
             return Err(SegmentError::TooLarge { limit, size });
         }
         let kind = ObjectType::AIR_SEGMENT;
-        let actual = kind.id_of(request.bytes);
+        let actual = submitted();
         if prior.is_some_and(|(id, _, _)| id != actual) {
             return Err(SegmentError::Conflict {
                 request: request.request,
@@ -104,18 +142,39 @@ impl Store {
         }
         if let Some((id, pin, _)) = prior {
             let handle = SegmentHandle::new(id, pin);
-            SegmentStore::read(self, &handle)?;
-            return Ok(Staged::Known(handle));
+            return Ok(SegmentPlan::Known(handle, self.segment_object(&handle)?));
         }
         let spec = ObjectSpec {
             kind,
             length: size,
             expected: actual,
         };
+        Ok(SegmentPlan::New(
+            spec,
+            self.registered(actual).map_err(unavailable)?,
+        ))
+    }
+    /// Make the bytes durable. Nothing is pinned yet. `rest` counts the
+    /// rows beside those of the segment and of its request.
+    pub(crate) fn stage_segment(
+        &mut self,
+        request: &SealRequest<'_>,
+        plan: SegmentPlan,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
+    ) -> SegmentResult<Staged> {
+        let (spec, registered) = match plan {
+            SegmentPlan::Known(handle, object) => {
+                self.segment_bytes(object)?;
+                return Ok(Staged::Known(handle));
+            }
+            SegmentPlan::New(spec, registered) => (spec, registered),
+        };
+        let actual = spec.expected;
+        let limit = self.config.segment_limit;
         // The root lock excludes any competing publication until cleanup ends.
         // A new request may add a pin, but it cannot repair previously
         // registered bytes. Check them before doing any staging or rename.
-        if self.registered(actual).map_err(unavailable)? {
+        if registered {
             self.files
                 .verified(VerifiedObject {
                     domain: self.files.domain,
@@ -258,7 +317,8 @@ fn sealed(id: ObjectId) -> impl Fn(Diagnostic) -> SegmentError {
 // which also records the request.
 impl SegmentStore for Store {
     fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
-        let staged = self.stage_segment(&request, |_| Ok(()))?;
+        let plan = self.segment_plan(&request, || ObjectType::AIR_SEGMENT.id_of(request.bytes))?;
+        let staged = self.stage_segment(&request, plan, |_| Ok(()))?;
         if let Staged::Known(handle) = staged {
             return Ok(handle);
         }
@@ -270,33 +330,7 @@ impl SegmentStore for Store {
     }
 
     fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
-        self.active(handle)?;
-        let id = handle.id();
-        let size = self
-            .db
-            .query_row(
-                "SELECT bytes FROM object WHERE domain=? AND digest=? AND kind='air-segment'",
-                params![self.domain(), id.as_bytes()],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(sql)
-            .map_err(unavailable)?;
-        let length = Bytes::new(size as u64);
-        let object = VerifiedObject {
-            domain: self.files.domain,
-            spec: ObjectSpec {
-                kind: ObjectType::AIR_SEGMENT,
-                length,
-                expected: id,
-            },
-        };
-        let mut bytes = Vec::new();
-        self.files
-            .verified(object)
-            .map_err(|_| SegmentError::Damaged { id })?
-            .read_to_end(&mut bytes)
-            .map_err(|e| unavailable(io_error(e)))?;
-        Ok(bytes)
+        self.segment_bytes(self.segment_object(handle)?)
     }
 
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {

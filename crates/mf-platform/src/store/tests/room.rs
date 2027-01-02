@@ -11,7 +11,7 @@ thread_local! {
 }
 type Meanwhile = (&'static str, Box<dyn FnOnce()>);
 /// Let another handle work once while this thread is at one point.
-fn meanwhile(point: &'static str, work: impl FnOnce() + 'static) {
+pub(super) fn meanwhile(point: &'static str, work: impl FnOnce() + 'static) {
     MEANWHILE.set(Some((point, Box::new(work))));
 }
 pub(in crate::store) fn pass(name: &str) {
