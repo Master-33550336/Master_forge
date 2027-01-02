@@ -8,7 +8,7 @@ from pathlib import Path
 if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from schema import BASE, FIELDS, KINDS, LITERALS, version, cases
+from schema import BASE, FIELDS, KINDS, LITERALS, PIN_REQUESTS, version, cases, parquet_id
 
 
 def require(ok, reason):
@@ -39,7 +39,50 @@ REASONS = {
 }
 
 
+def check_cuts(manifest):
+    layout = manifest['shard_plan']
+    limit = layout['max_elements']
+    previous = None
+    seen = set()
+    for i, shard in enumerate(manifest['shards']):
+        require(shard['representation'] == layout['representation'], 'ShardRepresentationMismatch')
+        require(shard['spans'], 'ShardWithoutSpans')
+        cursor = 0
+        for span in shard['spans']:
+            row = span['occurrence']
+            key = (row['revision'], row['split'], row['ordinal'])
+            bounds = span['raw_start'], span['raw_end']
+            require(bounds[0] <= bounds[1], 'WrongRawRange')
+            length = span['length']
+            if key != previous:
+                require(key not in seen, 'RepeatedRow')
+                seen.add(key)
+                previous, raw_range, offset = key, bounds, 0
+            else:
+                require(bounds == raw_range, 'WrongRawRange')
+                require(offset and length, 'EmptyRowSplit')
+                require(cursor == 0, 'WrongShardCut')
+            require(span['shard_offset'] == cursor and cursor + length < 2**64, 'ShardOffsetMismatch')
+            require(span['record_offset'] == offset and offset + length < 2**64, 'RecordOffsetMismatch')
+            require(cursor < limit and cursor + length <= limit, 'WrongShardCut')
+            cursor += length
+            offset += length
+        require(cursor == shard['elements'], 'ShardSizeMismatch')
+        require(cursor == limit or i + 1 == len(manifest['shards']), 'WrongShardCut')
+    require(len(seen) == manifest['validation']['accepted'], 'AcceptedCountMismatch')
+
+
 def local_checks(t, v):
+    if t == 'ShardPlan':
+        require(v['max_elements'], 'ZeroShardLimit')
+        profile = v['parquet_profile']
+        if v['representation'] == ['Parquet']:
+            require(profile is not None, 'MissingParquetProfile')
+            require(profile == parquet_id(), 'WrongParquetProfile')
+        else:
+            require(profile is None, 'UnexpectedParquetProfile')
+    if t == 'DataManifest':
+        check_cuts(v)
     if t == 'Purpose':
         registry = {'training': 1, 'evaluation': 2}
         require(v['text'] in registry, 'unknown purpose text')
@@ -167,6 +210,11 @@ def audit(positive, negative, encode):
         require(encode(t, actual) == raw, row['id'])
         # Numeric equality alone would accept +0.0 for -0.0 and 1 for true.
         require(json.dumps(actual) == json.dumps(row['value']), row['id'])
+    # Only a bare Shard tuple can carry an empty list of spans.
+    empty, = [r for r in negative if r['id'] == 'DataManifest.local.no_spans']
+    raw = fields(fields(bytes.fromhex(empty['hex']))[3])[-1]
+    shard = read('Shard', raw, coverage, 'Shard')
+    require(not shard['spans'] and encode('Shard', shard) == raw, 'empty span list')
     require(required <= coverage, f'uncovered fields or cases {required - coverage}')
     for row in negative:
         try:
@@ -205,6 +253,8 @@ def check_refusals(negative):
             targets.add((t, 'tag'))
             targets.update((t, 'payload' if k else 'bare') for _, k in FIELDS[t])
         for name, k in FIELDS.get(t, []):
+            if t in PIN_REQUESTS:
+                required.update(f'{t}.{t}.{name}.{error}' for error in ('short', 'long'))
             for error in {'%': ['duplicate', 'descending'], '?': ['tag', 'bare', 'payload'],
                           '+': ['empty']}.get(k[:1], []):
                 targets.add((t + '.' + name, error))

@@ -36,6 +36,33 @@ expected failure. Readers need no particular diagnostic wording.
 The reader checks framing, coverage, scalars and local Decode rules.
 Opaque fields use synthetic data. Decode alone establishes no authority.
 
+### Campaign pin requests
+
+For MakePinRequest, ShowPinRequest and InvalidatePinRequest, row 0 names
+the same project and campaign. Rows 1 and 2 change project and campaign
+respectively. Make rows 3, 4 and 5 change cell, expected_object and
+expected_generation respectively. Each change gives a new `object_id`,
+the blob ID of the complete versioned request. Match it to `Command.object`
+and the project to `Command.project`. The 16 campaign bytes are in
+little-endian order. Replies use the existing wire Pin.
+
+For broker tests, start with cell 42 at generation 7 holding the blob
+`current`. Make row 4 names the blob `prior`. Both are ASCII without a
+newline. Use the required rights and a fresh request ID for each new
+operation. Replay with the original request ID.
+
+* Before creating the pin, try make rows 4 and 5 separately. A stale
+  object or generation returns `Conflict`. Make row 0 requires Promote
+  and Read. While the pin is valid, a replay returns the same pin even
+  after the cell moves.
+* Show requires Read and reports current validity. Show and invalidate
+  row 2 return `NotFound` when that campaign is unknown.
+* Invalidate requires Cancel and has no expected object or generation.
+  It stops new work even if the cell has moved. It grants no read access.
+  Apply invalidate row 0 twice as a replay and expect one effect and the
+  same answer. Show now reports an invalid pin. Refuse `start_under` after
+  invalidation. Replaying the stop cannot restore validity.
+
 ## adoption-admission.jsonl
 
 Run the named `check` on `inputs`. Compare `disposition` and the fields in
@@ -182,3 +209,28 @@ The manifest IDs are opaque fixtures. These checks do not admit manifests.
   zero-based ordinals in the same revision and split as the text rows.
   `token_count` checks only the payload byte count against the encoded
   shard's elements and word width, including multiplication overflow.
+
+## shard-plan-admission.jsonl
+
+Run only the named check. Compare the result with `disposition`. A named
+error means refusal. Hex fields hold the complete bytes of the named type.
+The recipe examples above still vary the same seven inputs. Their eighth
+shared input, ShardPlan, is equal there and tested separately here.
+
+* `profile` names a changed ParquetProfile row in negative.jsonl. Hash
+  its bytes as a blob. Only that ID changes in the Parquet plan. Reading
+  the plan must fail with WrongParquetProfile.
+* `bare_shard` checks the Shard tuple alone. Its empty list of spans
+  can be encoded. A manifest with that shard fails with ShardWithoutSpans.
+* `shard_plan` gives ManifestSpec, DataManifest, OrderedSchema and the
+  accepted rows in supplied order. Read both records, including their plans
+  and the manifest cuts. At admission compare the plans first, then check
+  the schema and rows. `expected.stage` says where the check ends. Only
+  one profile ID is valid for Parquet, so a profile-only change fails
+  during decoding. The limit and representation can differ between two
+  valid plans even when the actual cuts are the same.
+* Measure row lengths and offsets in tokens for U16 and U32, in normalized
+  bytes for Parquet. Raw ranges use source bytes. An empty row has one span
+  even when it starts a new shard. The source, stored shards and other
+  external objects have opaque IDs here. These cases test the metadata
+  only and do not authorize publication.

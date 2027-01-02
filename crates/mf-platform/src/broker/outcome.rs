@@ -271,6 +271,7 @@ impl Outcome for () {
         ("RIGHT_PROMOTE", Route::Access),
         ("RIGHT_CANCEL", Route::Access),
         ("RIGHT_POLICY_ADMIN", Route::Access),
+        ("reconcile", Route::Update),
     ];
     fn write(&self, _: &mut Vec<u8>) {}
     fn read(_: &mut &[u8]) -> Option<Self> {

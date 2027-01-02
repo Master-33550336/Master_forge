@@ -149,6 +149,24 @@ structure!(Arithmetic, Some(Arithmetic::NAME), 12,
     options: [u8; 32],
 );
 
+structure!(MakePinRequest, Some(MakePinRequest::NAME), 6,
+    project: u64,
+    campaign: [u8; 16],
+    cell: u64,
+    expected_object: [u8; 32],
+    expected_generation: u64,
+);
+
+structure!(ShowPinRequest, Some(ShowPinRequest::NAME), 3,
+    project: u64,
+    campaign: [u8; 16],
+);
+
+structure!(InvalidatePinRequest, Some(InvalidatePinRequest::NAME), 3,
+    project: u64,
+    campaign: [u8; 16],
+);
+
 structure!(SitePosition, None, 3,
     region: [u8; 32],
     path: Vec<u64>,
@@ -559,7 +577,13 @@ alternatives!(Completeness,
     1 => Incomplete,
 );
 
-structure!(DataManifest, Some(DataManifest::NAME), 13,
+structure!(ShardPlan, Some(ShardPlan::NAME), 4,
+    representation: Representation,
+    max_elements: u64,
+    parquet_profile: Option<[u8; 32]>,
+);
+
+structure!(DataManifest, Some(DataManifest::NAME), 14,
     sources: NonEmpty<DataSource>,
     transforms: Vec<Transform>,
     shards: Vec<Shard>,
@@ -572,6 +596,7 @@ structure!(DataManifest, Some(DataManifest::NAME), 13,
     ordered_schema: [u8; 32],
     normalization: [u8; 32],
     supplied_order: [u8; 32],
+    shard_plan: ShardPlan,
 );
 
 structure!(ManifestGrant, Some(ManifestGrant::NAME), 5,
@@ -1457,7 +1482,7 @@ structure!(Purpose, Some(Purpose::NAME), 3,
     id: u64,
 );
 
-structure!(ManifestSpec, Some(ManifestSpec::NAME), 8,
+structure!(ManifestSpec, Some(ManifestSpec::NAME), 9,
     sources: NonEmpty<DataSource>,
     transforms: Vec<Transform>,
     framing: [u8; 32],
@@ -1465,6 +1490,7 @@ structure!(ManifestSpec, Some(ManifestSpec::NAME), 8,
     normalization: [u8; 32],
     supplied_order: [u8; 32],
     tolerance: Fraction,
+    shard_plan: ShardPlan,
 );
 
 structure!(Framing, Some(Framing::NAME), 2,
@@ -2002,6 +2028,9 @@ messages!(
     PreviewRecord => ADOPTION_SCHEMA,
     ConsentRecord => ADOPTION_SCHEMA,
     Arithmetic => ARITHMETIC_SCHEMA,
+    MakePinRequest => CAMPAIGN_SCHEMA,
+    ShowPinRequest => CAMPAIGN_SCHEMA,
+    InvalidatePinRequest => CAMPAIGN_SCHEMA,
     Subject => CLAIMS_SCHEMA,
     Claim => CLAIMS_SCHEMA,
     Use => CLAIMS_SCHEMA,
@@ -2014,6 +2043,7 @@ messages!(
     CompilePlan => COMPILE_SCHEMA,
     CompileResult => COMPILE_SCHEMA,
     CutManifest => CUTS_SCHEMA,
+    ShardPlan => DATA_SCHEMA,
     DataManifest => DATA_SCHEMA,
     ManifestGrant => DATA_SCHEMA,
     OpenStream => DATA_SCHEMA,
