@@ -149,6 +149,24 @@ structure!(Arithmetic, Some(Arithmetic::NAME), 12,
     options: [u8; 32],
 );
 
+structure!(MakePinRequest, Some(MakePinRequest::NAME), 6,
+    project: u64,
+    campaign: [u8; 16],
+    cell: u64,
+    expected_object: [u8; 32],
+    expected_generation: u64,
+);
+
+structure!(ShowPinRequest, Some(ShowPinRequest::NAME), 3,
+    project: u64,
+    campaign: [u8; 16],
+);
+
+structure!(InvalidatePinRequest, Some(InvalidatePinRequest::NAME), 3,
+    project: u64,
+    campaign: [u8; 16],
+);
+
 structure!(SitePosition, None, 3,
     region: [u8; 32],
     path: Vec<u64>,
@@ -2010,6 +2028,9 @@ messages!(
     PreviewRecord => ADOPTION_SCHEMA,
     ConsentRecord => ADOPTION_SCHEMA,
     Arithmetic => ARITHMETIC_SCHEMA,
+    MakePinRequest => CAMPAIGN_SCHEMA,
+    ShowPinRequest => CAMPAIGN_SCHEMA,
+    InvalidatePinRequest => CAMPAIGN_SCHEMA,
     Subject => CLAIMS_SCHEMA,
     Claim => CLAIMS_SCHEMA,
     Use => CLAIMS_SCHEMA,
