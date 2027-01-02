@@ -292,7 +292,7 @@ impl DataWorker {
             .map_err(|_| "Invalid validation report or memory limit. Check counts and quota.")?;
         charge(&mut remaining, bytes.capacity())?;
         answer.blobs.push((ValidationReport::NAME.into(), bytes));
-        // JOIN: mark the quarantine object restricted at supervisor staging.
+        // The handler requests restricted installation by this exact name.
         // Only its object ID belongs in the manifest.
         if !quarantine.rows.is_empty() {
             answer.blobs.push((

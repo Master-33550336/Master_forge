@@ -2,12 +2,15 @@
 
 mod publication;
 mod source;
+mod staging;
 
 pub use publication::{
     ManifestSpec, MaterialiseCommand, MaterialiseEvidence, PublicationError, materialise,
     read_candidate,
 };
 pub use source::{Access, RegisteredSource, SourceError, register_source};
+
+pub use staging::install_validation;
 
 #[cfg(test)]
 use publication::{check_publishable, check_spec};
