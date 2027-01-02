@@ -611,3 +611,18 @@ fn the_budget_covers_the_whole_lookup_and_a_new_index_always_misses() {
         );
     }
 }
+
+#[test]
+fn a_receipt_cannot_change_the_ideal_model_limit() {
+    let (_, _, proof) = proof_record();
+    let mut bytes = proof.encode(LIMITS.bytes, LIMITS.depth).unwrap();
+    let scope = mf_types::records::ProofScope::BYTES;
+    assert!(bytes.ends_with(scope));
+    assert_eq!(
+        ProofReceipt::decode(&bytes, LIMITS.bytes, LIMITS.depth).unwrap(),
+        proof
+    );
+    let pos = bytes.len() - scope.len();
+    bytes[pos] ^= 1;
+    assert!(ProofReceipt::decode(&bytes, LIMITS.bytes, LIMITS.depth).is_err());
+}
