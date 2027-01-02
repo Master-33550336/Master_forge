@@ -204,6 +204,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-decision-j2"
+version = "0.1.0"
+dependencies = [
+ "forge-decision",
+ "hex",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "forge-decision-j3"
+version = "0.1.0"
+dependencies = [
+ "forge-decision-j2",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -325,6 +342,8 @@ name = "mf-check"
 version = "0.1.0"
 dependencies = [
  "forge-decision",
+ "forge-decision-j2",
+ "forge-decision-j3",
  "mf-types",
 ]
 
@@ -349,6 +368,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-data"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
 name = "mf-evaluator"
 version = "0.1.0"
 dependencies = [
@@ -368,12 +396,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-import"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
 name = "mf-os"
 version = "0.1.0"
 dependencies = [
  "libc",
  "mf-types",
  "rustix",
+]
+
+[[package]]
+name = "mf-phone-diagnostic"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
 ]
 
 [[package]]
@@ -385,6 +431,24 @@ dependencies = [
  "mf-types",
  "mf-wire",
  "rusqlite",
+]
+
+[[package]]
+name = "mf-proof"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
+name = "mf-proof-judge"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
 ]
 
 [[package]]
@@ -416,10 +480,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-solver"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
+ "mf-worker",
+]
+
+[[package]]
 name = "mf-types"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde_json",
 ]
 
 [[package]]

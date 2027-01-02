@@ -1,4 +1,5 @@
 use super::*;
+use mf_types::records::{PolicyBinding, policy_id};
 
 fn text(s: &str) -> V {
     V::Text(s.into())
@@ -89,7 +90,26 @@ fn encoded(value: &V) -> String {
     value.encode().into_iter().map(char::from).collect()
 }
 
-pub(super) fn key(policy: &Policy, work: &Workload, run: &Run) -> (gate::Key, V) {
+impl Policy {
+    /// The bytes that stand for this policy in the key of every receipt,
+    /// whatever judge decides. Take them from here and encode the policy
+    /// nowhere else.
+    pub fn definition(&self) -> Vec<u8> {
+        definition(self).encode()
+    }
+
+    /// How a run, a prediction or a list of cuts names this policy. The hash
+    /// is over the definition itself, never over its text in the key.
+    pub fn binding(&self) -> PolicyBinding {
+        PolicyBinding {
+            id: self.id.clone(),
+            version: self.version,
+            hash: policy_id(&self.definition()),
+        }
+    }
+}
+
+fn definition(policy: &Policy) -> V {
     let outputs = policy
         .outputs
         .iter()
@@ -111,11 +131,15 @@ pub(super) fn key(policy: &Policy, work: &Workload, run: &Run) -> (gate::Key, V)
             ]),
         })
         .collect();
-    let pi = V::List(vec![
+    V::List(vec![
         text(&policy.id),
         V::Int(policy.version.into()),
         V::List(outputs),
-    ]);
+    ])
+}
+
+pub(super) fn key(policy: &Policy, work: &Workload, run: &Run) -> (gate::Key, V) {
+    let pi = definition(policy);
     let provenance = V::List(vec![
         workload(work),
         V::Int(run.attempt.into()),
@@ -223,4 +247,41 @@ pub(super) fn slots(c: &Continuous, e: &Evidence) -> V {
         }
     }
     V::List(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_of_every_judge_carries_the_definition() {
+        let declaration = V::Map([("dtype".into(), text("int32"))].into()).encode();
+        let output = Output::Discrete(Discrete {
+            name: "t".into(),
+            check: "tokens".into(),
+            declaration,
+            accepted_scopes: vec!["exact".into()],
+        });
+        // A version above 127 has a byte that is two bytes in UTF-8 text.
+        let policy = Policy::new("p", 200, vec![output]).unwrap();
+        for judge in [Revision::J1, Revision::J2, Revision::J3] {
+            let run = Run {
+                subject: "s".into(),
+                workload: "w".into(),
+                attempt: 1,
+                epoch: 1,
+                seeds: vec![],
+                input: "i".into(),
+                reference: "r".into(),
+                carry: "c".into(),
+                provenance: "p".into(),
+                evaluator: judge.evaluator(),
+            };
+            let (key, _) = key(&policy, &Workload::default(), &run);
+            let carried = key.pi["definition"].as_str().unwrap();
+            let bytes: Vec<_> = carried.chars().map(|c| c as u8).collect();
+            assert_eq!(bytes, policy.definition());
+            assert!(carried.len() > bytes.len());
+        }
+    }
 }

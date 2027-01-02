@@ -1,0 +1,35 @@
+version = 1
+
+[record]
+CompileRequest = """
+root:OrderedRoot pathway_preference:*text target:digest precision:digest
+probes:*digest transformations:*digest policy:digest budget:digest"""
+CompilePlan = """
+request:digest variant:digest regions:+RegionChoice whole_plan:QueryRegion
+support:digest fallbacks:%Fallback edge_costs:*EdgeCost capacity:*Capacity
+transfers:*digest fences:*digest memory_plan:digest selection_rule:digest
+program:ProgramRef certificate:?digest refused:*PlanFailure"""
+CompileResult = "result:Compilation"
+
+[sum]
+Compilation = "Compiled:CompiledArtifact NotLowerable:NotLowerable Inconclusive:SearchStop"
+SearchStop = "Budget:*PlanFailure"
+ArtifactStatus = "Promoted Experimental"
+
+[tuple]
+RegionChoice = "region:digest pathway:text backend:text device:digest query:QueryRegion support:digest"
+CompiledArtifact = """
+pathway:text backend:text device:digest artifact_hash:digest schedule_id:digest
+program_id:digest structural_answer:digest assumptions:%digest
+precision_promotions:*digest memory_estimate:u64 obligations:*digest
+applied_rules:*AppliedRule status:ArtifactStatus"""
+AppliedRule = "rule_id:digest w2_class:text evidence_status:CheckResult"
+PlanFailure = "role:?text edge:?digest operation:?digest shape:?Shape reason:text"
+NotLowerable = "pathway:text reasons:+PlanFailure"
+
+# Obligations name existing Obligation records. Memory estimates use bytes.
+# Require the full resolved program, one query per region and one whole-plan
+# query including all boundaries and fallbacks before admitting a plan.
+# Only complete exclusion yields NotLowerable. Exhausted search or program
+# checks with no checked feasible plan yield Inconclusive(Budget), retaining
+# reasons so far. A successful build alone never authorizes dispatch.

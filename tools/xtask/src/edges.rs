@@ -345,7 +345,10 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                     && name != owner
                     && !row.allowed.contains(&name)
                     && !row.below.contains(&name)
-                    && !(name == "forge-decision" && row.allowed.contains("mf-check"))
+                    && !(matches!(
+                        name.as_str(),
+                        "forge-decision" | "forge-decision-j2" | "forge-decision-j3"
+                    ) && row.allowed.contains("mf-check"))
                 {
                     reasons.push(format!(
                         "{owner} reaches forbidden {name} through {}",

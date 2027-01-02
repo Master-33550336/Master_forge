@@ -7,36 +7,36 @@ from schema_data import AIR, STORE
 
 # Primary section for counting. Include the applicable ordering rule as well.
 SITES = {
-    'scope':('5.2','232-258,671'),
-    'constraint':('5.2','232-258,671'),
-    'entry':('5.2','232-258,671'),
-    'premise':('5.2','232-258,671'),
-    'declarations':('5.2','232-258,671'),
-    'setting':('6.2','142-150,336-350,565,677'),
-    'map':('7.2','521-524,695'),
-    'scan':('7.2','521-524,695'),
-    'envelope':('13.1','661-662'),
-    'table':('13.1','662-663'),
-    'reader':('13.1','663-667'),
-    'definition':('13.1','264-275,324,664,669,671'),
-    'definition-table':('13.1','366-375,443-449,664'),
-    'rights':('6.13','459-466,666'),
-    'program':('5.6','295-297,667'),
-    'port':('4.7','126-150,162-185,324,669'),
-    'region-fields':('13.1','665,669,671,673-686'),
-    'region':('13.1','665'),
-    'row':('13.1','126,136,185,581,669,673-687'),
-    'switch':('7.2','508-531,686-687'),
-    'arms':('7.2','508-531,694,703'),
-    'while':('7.2','508-531,696'),
-    'state-read':('4.10','203-211,697'),
-    'state-out':('4.10','203-211,698'),
-    'index':('13.1','699'),
-    'stack':('13.1','700'),
-    'child':('8.3','567-569,703'),
-    'child-entry':('5.2','258,324,703'),
-    'writer-rows':('13.1','679-684,705'),
-    'writer-children':('13.1','669,679-684,705'),
+    'scope':('5.2','232-258,773'),
+    'constraint':('5.2','232-258,773'),
+    'entry':('5.2','232-258,773'),
+    'premise':('5.2','232-258,773'),
+    'declarations':('5.2','232-258,773'),
+    'setting':('6.2','142-150,336-350,667,779'),
+    'map':('7.2','623-626,797'),
+    'scan':('7.2','623-626,797'),
+    'envelope':('13.1','763-764'),
+    'table':('13.1','764-765'),
+    'reader':('13.1','765-769'),
+    'definition':('13.1','264-275,324,766,771,773'),
+    'definition-table':('13.1','366-375,545-551,766'),
+    'rights':('6.13','561-568,768'),
+    'program':('5.6','295-297,769'),
+    'port':('4.7','126-150,162-185,324,771'),
+    'region-fields':('13.1','767,771,773,775-788'),
+    'region':('13.1','767'),
+    'row':('13.1','126,136,185,683,771,775-789'),
+    'switch':('7.2','610-633,788-789'),
+    'arms':('7.2','610-633,796,805'),
+    'while':('7.2','610-633,798'),
+    'state-read':('4.10','203-211,799'),
+    'state-out':('4.10','203-211,800'),
+    'index':('13.1','801'),
+    'stack':('13.1','802'),
+    'child':('8.3','669-671,805'),
+    'child-entry':('5.2','258,324,805'),
+    'writer-rows':('13.1','781-786,807'),
+    'writer-children':('13.1','771,781-786,807'),
 }
 
 
@@ -80,17 +80,17 @@ def section(row,expected):
         ranges.append('119-133')
         refs = ['air-storage/README.md:'+','.join(dict.fromkeys(ranges))]
         if any(e['schema']=='air' for e in expected):
-            refs.append('air-se3/README.md:150,665,669')
+            refs.append('air-se3/README.md:150,767,771')
         return 'air-storage §15',refs
     if 'input' in row:
         number,refs = SITES[row['stage']]
     elif row['id']=='two-fresh':
-        number,refs = '5.5','285-293,686'
+        number,refs = '5.5','285-293,788'
     elif 'pad_to' in row:
-        number,refs = '13.1','661'
+        number,refs = '13.1','763'
     else:
         assert row['id'].startswith('inventory-')
-        number,refs = '7.7','555,675'
+        number,refs = '7.7','657,777'
     return 'air-se3 §'+number,['air-se3/README.md:'+refs]
 
 

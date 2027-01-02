@@ -1,0 +1,48 @@
+version = 1
+
+# README digest = 1eeae0ac92074ebc1ecf77a99d2308baaa22c8118189afb9117dd223c4031592
+[record]
+ShardPlan = "representation:Representation max_elements:u64 parquet_profile:?digest"
+DataManifest = """
+sources:+DataSource transforms:*Transform shards:*Shard licence_set:%digest
+dedup:Dedup validation:Validation bytes_per_unit:?f64 scored_bytes:?ScoredByteSpec
+framing:digest ordered_schema:digest normalization:digest supplied_order:digest
+shard_plan:ShardPlan"""
+ManifestGrant = "manifest:digest project:u64 access:digest grant_ids:%handle"
+OpenStream = "manifests:+digest sampler:digest seed:u64 cursor:digest authority:handle"
+ContaminationRequest = "train_manifest:digest eval_set_refs:+digest normalization:digest records:digest eligible_starts:digest query:digest"
+EvalReceiptRef = "receipt_id:digest eval_set_ref:digest verdict:digest issued_by:digest"
+
+[tuple]
+DataSource = "revision:digest split:text content:digest licence:?digest purposes:%text locality:digest"
+Transform = "implementation:digest version:text settings:digest tokenizer_or_encoder:?digest"
+Shard = "content:digest representation:Representation elements:u64 spans:*RecordSpan"
+RecordSpan = "occurrence:Occurrence raw_start:u64 raw_end:u64 record_offset:u64 shard_offset:u64 length:u64"
+Occurrence = "revision:digest split:text ordinal:u64"
+Dedup = "parameters:digest normalized_keys:digest statistics:digest"
+Validation = """
+framed:u64 accepted:u64 rejected:u64 quarantined:u64 reasons:%ReasonCount
+quarantine:?Quarantine completeness:Completeness tolerance:Fraction report:digest"""
+ReasonCount = "disposition:Disposition reason:text count:u64"
+Quarantine = "shard:digest"
+Fraction = "numerator:u64 denominator:u64"
+ScoredByteSpec = "raw_records:digest alignment:digest offset_table:digest"
+
+[sum]
+Representation = "U16 U32 Parquet"
+Disposition = "Rejected Quarantined"
+Completeness = "Complete Incomplete"
+
+# Decode: require a positive shard limit. Only Parquet takes a profile,
+# the blob ID of ParquetProfile@1. Check the manifest's cuts, spans and
+# accepted count against its plan as in data/README.md.
+# Decode: accepted + rejected + quarantined = framed without overflow.
+# Counts by disposition must sum to their respective totals. Require unique
+# (disposition, reason) pairs. Require quarantine when quarantined is positive.
+# Require a positive denominator and numerator <= denominator.
+# The default tolerance is zero. Never publish an incomplete or empty input.
+# Record external transforms only. Compare normalized bytes on a BLAKE3 hit.
+# supplied_order names the supplied ordering of these records. Bind the later
+# OrderProgram@1 and Segment@1 chain through sampler, outside the manifest.
+# Require the matching OrderCursor@1 and trusted reader. Receipt and grant
+# stay outside content identity. Recheck rights, locality and evidence at use.

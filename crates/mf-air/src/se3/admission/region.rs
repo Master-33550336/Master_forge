@@ -12,6 +12,8 @@ pub(super) struct Summary {
     pub strict: bool,
     pub token: bool,
     pub stops: Stops,
+    pub choices: operation::Choices,
+    pub nondeterministic: bool,
     pub key_ops: bool,
     pub polymorphic: bool,
     depth: usize,
@@ -90,12 +92,12 @@ pub(super) fn header<'a>(
     Ok(b.scope.rows_with_entry(&b.entry)?)
 }
 
-pub(super) fn check(
+pub(super) fn check<'a>(
     r: Digest,
     nodes: &[Digest],
     entries: &Table<'_>,
     sigs: &BTreeMap<Digest, Signature>,
-    checked: &BTreeMap<Digest, Summary>,
+    checked: impl Fn(Option<(usize, usize)>, &Digest) -> &'a Summary,
     root: bool,
     reading: Option<&Exchange<'_>>,
 ) -> Result<Summary> {
@@ -121,6 +123,7 @@ pub(super) fn check(
     let mut values = Values::default();
     let mut next = None;
     let mut bad_order = false;
+    let mut strict_rows = vec![];
     let mut numbering = numbers::Order::default();
     for (i, p) in ps.iter().enumerate() {
         ports::check(p, if root { Place::Input } else { Place::Row }, b)
@@ -145,17 +148,23 @@ pub(super) fn check(
         items(field(interface, 0)).count(),
     )?;
     let mut variables = BTreeSet::new();
-    for d in nodes {
+    for (i, d) in nodes.iter().enumerate() {
         let k = (Tag::Node, *d);
         let node = entries[&k];
-        let m = op(entries, *d);
+        let id = digest(field(node, 1));
+        if !registry::registered(&id) {
+            return Err(at(unsupported(), node));
+        }
+        let m = entries[&(Tag::Meaning, id)];
         let name = text(field(m, 2));
-        let sig = &sigs[&digest(field(node, 1))];
+        let sig = &sigs[&id];
         let children = items(field(node, 4))
-            .map(|r| &checked[&digest(r)])
+            .enumerate()
+            .map(|(j, r)| checked(Some((i, j)), &digest(r)))
             .collect::<Vec<_>>();
         for child in &children {
             summary.depth = summary.depth.max(child.depth + 1);
+            summary.nondeterministic |= child.nondeterministic;
             summary.key_ops |= child.key_ops;
             summary.polymorphic |= child.polymorphic;
         }
@@ -172,7 +181,7 @@ pub(super) fn check(
         )
         .map_err(|e| at(e, field(node, 3)))?;
         let semantics = field(m, 13);
-        let body = (tag(semantics) == 2).then(|| &checked[&digest(arg(semantics, 0))]);
+        let body = (tag(semantics) == 2).then(|| checked(None, &digest(arg(semantics, 0))));
         let row = Row {
             m,
             sig,
@@ -220,7 +229,7 @@ pub(super) fn check(
             None
         };
         let (checks, stop) = row
-            .check(&args, &results, b, literal)
+            .check(&args, &results, b, literal, &mut summary.choices)
             .map_err(|e| at(e, node))?;
         sources
             .admit(&args, &results, &settings, &checks)
@@ -228,12 +237,11 @@ pub(super) fn check(
         let forced = row.forced();
         bad_order |= row.children.iter().any(|c| c.token != (forced || c.strict));
         let effects = field(m, 8);
-        let required = stop.any()
-            || field(effects, 2) == [0]
+        let nondeterministic = field(effects, 2) == [0];
+        summary.nondeterministic |= nondeterministic;
+        let forced_strict = nondeterministic
             || items(field(effects, 0)).next().is_some()
             || row.children.iter().any(|c| c.token);
-        summary.stops.merge(&stop);
-        summary.strict |= required;
         let mut outgoing = None;
         for (i, p) in outputs.iter().enumerate() {
             let id = (k, i as u64);
@@ -256,8 +264,9 @@ pub(super) fn check(
             }
             values.put(id, p, value);
         }
-        bad_order |= required != incoming.is_some() || required != outgoing.is_some();
-        if required {
+        strict_rows.push((stop, forced_strict, incoming.is_some()));
+        bad_order |= incoming.is_some() != outgoing.is_some();
+        if incoming.is_some() {
             bad_order |= incoming != next;
             next = outgoing
         }
@@ -308,7 +317,15 @@ pub(super) fn check(
     if variables.iter().any(|&k| k >= n) {
         return Err(element());
     }
+    summary.choices.check()?;
     summary.polymorphic |= n != 0;
+    for (mut stop, forced, has_token) in strict_rows {
+        stop.restrict(&summary.choices);
+        let required = forced || stop.any();
+        summary.strict |= required;
+        summary.stops.merge(&stop);
+        bad_order |= required != has_token;
+    }
     if summary.depth > crate::MAX_REGION_DEPTH {
         return Err(error("LimitExceeded", "nesting"));
     }
@@ -319,4 +336,54 @@ pub(super) fn check(
         numbering.check(b)?;
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+pub(super) fn replay_uses(keys: usize, tokens: usize, input: &[Type], lane: &[Type]) -> Result<()> {
+    // Local comparison after the rows, before element choices. A whole
+    // child with an unused token would be refused before reaching this site.
+    let mut values = Values::default();
+    for (i, (ty, uses)) in [(input[2].clone(), keys), (input[3].clone(), tokens)]
+        .into_iter()
+        .enumerate()
+    {
+        let key = ((Tag::Parameter, [i as u8; 32]), 0);
+        values.put(
+            key,
+            &Port {
+                ty,
+                role: Role::Value,
+                name: None,
+            },
+            None,
+        );
+        for _ in 0..uses {
+            values.get(&key, true)?;
+        }
+    }
+    let scope = Scope::default();
+    let mut rows = scope.rows()?;
+    let child = Boundary {
+        parameters: lane.to_vec(),
+        yields: lane[..1].to_vec(),
+        ..Default::default()
+    };
+    let scan = Control::Scan {
+        carries: 0,
+        sequences: 1,
+        axis: 0,
+        reverse: false,
+    };
+    let checks = scan.check_row(&input[..2], &input[..1], &[child], None, &scope)?;
+    rows.admit(&input[..2], &input[..1], &[], &checks)?;
+    values.check(&rows)
+}
+
+#[cfg(test)]
+pub(super) fn replay_reference(p: Port, index: u64) -> Result<()> {
+    let mut values = Values::default();
+    let node = (Tag::Node, [1; 32]);
+    values.put((node, 0), &p, None);
+    values.get(&(node, index), true)?;
+    Ok(())
 }

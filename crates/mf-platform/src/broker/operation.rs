@@ -71,6 +71,12 @@ operations! {
     Effect "effect",
     #[cfg(test)]
     WithdrawRead "withdraw read",
+    StageIntent "stage intent",
+    CommitIntent "commit intent",
+    ReceiptOf "receipt of",
+    Events "events",
+    View "view",
+    Reconcile "reconcile",
 }
 impl Operation {
     /// What it uses the catalog for. Only a closing write may use the space that
@@ -86,9 +92,12 @@ impl Operation {
             | Self::InvalidateCampaign
             | Self::Release => Purpose::Closing,
             // Stop work, learn how it ended and settle what it used.
-            Self::RecordStop | Self::Stop | Self::Fact | Self::Settle | Self::Close => {
-                Purpose::Closing
-            }
+            Self::RecordStop
+            | Self::Stop
+            | Self::Fact
+            | Self::Settle
+            | Self::Close
+            | Self::Reconcile => Purpose::Closing,
             // The right to stop, and no other one. Every old grant can have ended
             // when the catalog is full, and then somebody must still get it.
             Self::GrantCancel => Purpose::Closing,
@@ -105,6 +114,8 @@ impl Operation {
             | Self::Submit
             | Self::Publish
             | Self::Seal
+            | Self::StageIntent
+            | Self::CommitIntent
             | Self::SealReplay => Purpose::New,
             // It takes nothing away. A decision checks the deadline again.
             Self::ExpireReviews => Purpose::New,
@@ -117,6 +128,9 @@ impl Operation {
             | Self::Campaign
             | Self::RunningPin
             | Self::Budget
+            | Self::ReceiptOf
+            | Self::Events
+            | Self::View
             | Self::Holds => Purpose::Read,
             // A check before any other effect. A stop checks its right itself.
             Self::RightRead
@@ -178,6 +192,7 @@ fn stored_names_never_change() {
         "settle",
         "close",
         "release",
+        "reconcile",
     ];
     // A grant of more than the right to cancel, and a release that fails.
     let ordinary = [
@@ -216,6 +231,11 @@ fn stored_names_never_change() {
         "RIGHT_POLICY_ADMIN",
         "effect",
         "withdraw read",
+        "stage intent",
+        "commit intent",
+        "receipt of",
+        "events",
+        "view",
     ];
     let sorted = |mut names: Vec<&'static str>| {
         names.sort();

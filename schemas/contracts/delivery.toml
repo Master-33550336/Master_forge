@@ -1,0 +1,51 @@
+version = 1
+
+[record]
+DeliveryAuthority = """
+request:digest execution:digest dispatcher:digest recipient:digest
+occurrence_map:digest program:ProgramRef inputs:digest attempt:u64
+epoch:u64 fence:u64 lease:u64 reservation:u64 predecessor:digest"""
+WorkerEffect = """
+assignment:digest attempt:u64 sequence:u64 execution:digest fence:u64
+role:EffectRole intent:EffectIntent"""
+PendingDelivery = """
+authority:digest intent:EffectIntent stack:digest counters:digest live:digest
+draft:digest last_commit:digest remaining_fuel:u64 keys:digest prefix:digest
+continuation:digest outbox:digest"""
+RecipientEvidence = """
+authority:digest recipient:digest intent:EffectIntent fence:u64
+result:RecipientResult"""
+WorkerContinuation = "attempt:u64 sequence:u64 fence:u64 intent:digest response:EffectResponse"
+DeliveryRecovery = """
+pending:digest prior_fence:u64 idle:digest final_usage:digest settlement:digest
+predecessor:digest renewed_authority:digest evidence:digest"""
+
+[tuple]
+EffectIntent = """
+mapping:digest request:digest program:ProgramRef invocation:digest visit:digest
+channel:text position:u64 strict_predecessor:digest occurrence:digest payload:bytes"""
+Confirmation = "contiguous_position:u64 response:bytes"
+
+[sum]
+EffectRole = "Authoritative Comparison"
+RecipientResult = "Confirmed:Confirmation RefusedBeforeApply:text AbsentAfterFence:digest Conflict Gap Uncertain"
+EffectResponse = "Applied:bytes WriteRefused Pending Difference"
+
+# Only the bound execution may ask the fenced dispatcher to publish. Only the
+# dispatcher has recipient access. An assignment names an existing Assignment.
+# Keep gap-free worker counters. The supervisor obtains evidence independently.
+# Persist the entire continuation and outbox before delivery. Deduplicate and
+# apply contiguous positions atomically. Confirm and advance together once.
+# A comparison computes its own intent and sees only the matched response.
+# It cannot dispatch, query, acknowledge or borrow a response across events.
+# No success, fault or successor for a gap, conflict, silence or uncertain apply.
+# Restore a confirmed response once. Only a definitive pre-apply refusal gives
+# WriteRefused. Retry the same occurrence only after fencing, proven absence,
+# confirmed idle, final settlement, predecessor check and a fresh reservation.
+#
+# Negative vectors at admission: change binding, payload, visit, position,
+# strict predecessor or ID. Swap dispatcher or recipient. Repeat the same ID
+# with different bytes. Substitute a worker report for independent evidence.
+# Try comparison dispatch or query, stale fence, late response, out-of-order
+# confirmation, skipped settlement, reused lease and retry with a new draw.
+# A lost reply keeps the occurrence pending until independently reconciled.

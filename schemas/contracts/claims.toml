@@ -1,0 +1,54 @@
+version = 1
+
+# Extensions of Obligation. Field references name complete typed preimages.
+# No evidence, proof status or current gate belongs to a source identity.
+[record]
+Subject = """
+source_closure:+digest profile:text schema:digest entry:digest projections:*digest
+site:ClaimSite level:Semantics carrier:digest primitives:*VersionPin interpretations:*VersionPin
+boundary:digest domain:digest start:digest transition:digest reset:digest
+observation:digest order:digest learning:?digest plan:?digest executable:?digest
+target:?digest workload:?digest"""
+Claim = """
+subject:digest property:digest template_version:u64 binders:*Binder quantifier:Quantifier
+polarity:Polarity domain:digest guards:*digest hypotheses:*digest body:digest
+outcome:digest permitted_assumptions:%digest"""
+Use = """
+parent:digest slot:digest child:digest substitution:*Substitution guards:*digest
+premises:*digest frame_proofs:*digest interaction_proofs:*digest
+projected_conclusions:*digest remaining_assumptions:%digest"""
+Answer = """
+claim:digest uses:*digest challenge:?digest solution:?digest producer:digest
+tool_closure:digest result:CheckResult scope:digest evidence:?Witness
+dependencies:*digest residual_trust:%digest attempt:u64 cost:digest"""
+Slot = """
+action:Action site:ClaimSite use_position:u64 port:u64 rule_version:u64
+clause_ordinal:u64 kind:text variant:?digest claim:digest applicability:text"""
+FiniteRequest = "design:digest required:*Slot"
+FiniteResponse = "request:digest answers:*FiniteAnswer"
+
+[tuple]
+SitePosition = "region:digest path:*u64 position:u64"
+VersionPin = "identity:digest version:text"
+Binder = "position:u64 type_id:digest"
+Substitution = "binder:u64 term:digest"
+FiniteAnswer = "slot:Slot answer:Answer"
+
+[sum]
+Action = "Compile Execute Train"
+ClaimSite = "Site:SitePosition Boundary:digest"
+Semantics = "RealSpec ExactRing IeeeModel ReferenceExec Kernel:digest"
+Quantifier = "Universal Existential"
+Polarity = "Positive Negative"
+CheckResult = """
+Proven ConditionallyProven EmpiricallyValidated Inconclusive:text
+Unverified Disproven NotApplicable:text"""
+Witness = "Witness:digest Counterexample:digest"
+
+# Keep template, application and contract versions separate. Terms keep
+# quantifier nesting, position, all endpoints, steps, widths and effects.
+# Slot order is schema, source, declaration. Preserve multiplicity even when
+# two ports share an operand. Include interactions and whole-design duties.
+# Require one answer matching each required slot and exact claim in order.
+# Missing, duplicate, surplus or changed entries block use. A failed sufficient
+# rule never removes the whole-design slot. No kernel credit for a finite test.

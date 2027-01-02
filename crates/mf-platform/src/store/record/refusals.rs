@@ -255,10 +255,232 @@ fn strict_before_port_link() {
 
     // The two single faults and their pair from the storage refusal vectors.
     // Key 11, port 1 names the last strict result even with an i32 label.
-    let strict = id("5e3773f9883e5e9d12a843e36bb3b4b11b9a01098a8d55bf7e64c333aac2f4ef");
-    let port = id("b494393151a2cb055316444a18fcacd085796df2a8cb402f8c8b2d524f1b551a");
-    let both = id("8c9346a951df69b9ef0e61263c225c53b6c5f394e3ac6837680a077bdf6eee78");
+    let strict = id("282efe8dc430553ef44af941d84359d412538ba0347e722eb38fd6c2e0e0e09f");
+    let port = id("8c85320400de37b133a892cf7ddcd98eeca03883382ac6b2904369e7b169de8e");
+    let both = id("9ec0f3268effc90603af400d710c61c6b851dbf1bb88b6034aa958d35151b64e");
     assert_eq!(read(&a, strict), STRICT);
     assert_eq!(read(&a, port), LINK);
     assert_eq!(read(&a, both), STRICT);
+}
+
+fn revision_pair(
+    pool: &Archive,
+    parent: ObjectId,
+    child: ObjectId,
+    record: ObjectId,
+    root: ObjectId,
+) {
+    let load = |id| {
+        let (ty, data) = &pool.objects[&id];
+        assert_eq!(*ty, ObjectType::MANIFEST);
+        let m = Manifest::parse(data).unwrap();
+        assert_eq!(m.encode().unwrap(), *data);
+        assert_eq!(m.record, record);
+        assert_eq!(m.root.as_bytes(), root.as_bytes());
+        m
+    };
+    let blob_id = |data: &[u8]| {
+        let key = ObjectType::BLOB.id_of(data);
+        let (ty, bytes) = &pool.objects[&key];
+        assert_eq!(*ty, ObjectType::BLOB);
+        assert_eq!(bytes, data);
+        key
+    };
+    let first = load(parent);
+    first.check_generation(|_| unreachable!()).unwrap();
+    let next = load(child);
+    assert_eq!(next.parents, [parent]);
+    next.check_generation(|p| Ok(load(p).generation)).unwrap();
+    assert_eq!(first.source, None);
+    assert_eq!(next.source, Some(blob_id(b"fixture")));
+    for (m, name) in [(first, b"x"), (next, b"y")] {
+        assert_eq!(m.lock, blob_id(b"fixture registry"));
+        assert_eq!(
+            m.attachments,
+            [(0, blob_id(name)), (1, blob_id(b"fixture provenance"))]
+        );
+    }
+}
+
+// Run with the object corpus on stdin. Only a unit test can supply
+// different bytes under an existing ID without changing Archive::put.
+#[test]
+fn stored_corpus() {
+    if std::env::var_os("MF_STORED_CORPUS").is_none() {
+        return;
+    }
+    fn replay(a: &Archive, key: ObjectId, asked: &str) -> Result<()> {
+        let mut uses = Uses::default();
+        let load = |id| {
+            let (ty, bytes) = a.objects.get(&id).ok_or(Error::Missing)?;
+            assert_eq!(*ty, ObjectType::MANIFEST);
+            Manifest::parse(bytes)
+        };
+        if asked == "-" {
+            let m = load(key)?;
+            m.check_generation(|parent| Ok(load(parent)?.generation))?;
+            return m.check_root(a.unpack(m.record, &mut uses, &AddFixture)?.root);
+        }
+        let loaded = a.unpack(key, &mut uses, &AddFixture)?;
+        assert!(loaded.uses.validate(&loaded.region));
+        if loaded.root.as_bytes() != id(asked).as_bytes() {
+            return Err(Error::Root);
+        }
+        // Repacking must recover the same head, including ordered sites.
+        assert_eq!(a.clone().pack(&loaded.region, loaded.summary)?, key);
+        Ok(())
+    }
+    let mut pool = Archive::new();
+    let mut additional = 0;
+    let mut checks = 0;
+    let mut failures = 0;
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        match fields.as_slice() {
+            ["bound", field, limit, count, data, within] => {
+                // A count at the isolated bound need not be a valid page.
+                let n = count.parse().unwrap();
+                let b = if matches!(*field, "air-region.expanded_parameters" | "air-gaps.gaps") {
+                    // The sum across leaves and the gap count have no
+                    // prefix on the wire. Check the numeric bound alone.
+                    assert_eq!(*data, "None");
+                    let mut isolated = Vec::new();
+                    number(&mut isolated, n);
+                    isolated
+                } else {
+                    unhex(data)
+                };
+                let mut cursor = Cursor(&b);
+                assert_eq!(cursor.n().unwrap(), n);
+                assert!(cursor.0.is_empty());
+                let actual = Cursor(&b).count(limit.parse().unwrap());
+                let expected = if *within == "1" {
+                    Ok(n as usize)
+                } else {
+                    Err(Error::Limit)
+                };
+                assert_eq!(actual, expected, "{field}");
+                additional += 1;
+            }
+            ["size", name, count, byte, within] => {
+                let ty = ObjectType::ALL
+                    .into_iter()
+                    .find(|t| t.name() == *name)
+                    .unwrap();
+                let b = vec![u8::from_str_radix(byte, 16).unwrap(); count.parse().unwrap()];
+                let actual = Archive::new().put(ty, b).map(|_| ());
+                let expected = if *within == "1" {
+                    Ok(())
+                } else {
+                    Err(Error::Limit)
+                };
+                assert_eq!(actual, expected, "{name} {count}");
+                additional += 1;
+            }
+            ["revision", parent, child, record, root] => {
+                revision_pair(&pool, id(parent), id(child), id(record), id(root));
+                additional += 1;
+            }
+            ["number", answer, data] => {
+                let b = unhex(data);
+                let mut cursor = Cursor(&b);
+                match cursor.n() {
+                    Ok(n) => {
+                        assert!(cursor.0.is_empty());
+                        assert_eq!(n.to_string(), *answer);
+                        let mut encoded = vec![];
+                        number(&mut encoded, n);
+                        assert_eq!(encoded, b);
+                    }
+                    Err(e) => assert_eq!(e.to_string().replace(": ", "/"), *answer),
+                }
+                additional += 1;
+            }
+            ["change", ty, field, original, changed] => {
+                let kind = ObjectType::ALL
+                    .into_iter()
+                    .find(|t| t.name() == *ty)
+                    .unwrap();
+                assert_ne!(
+                    kind.id_of(&unhex(original)),
+                    kind.id_of(&unhex(changed)),
+                    "{ty} {field}"
+                );
+                additional += 1;
+            }
+            ["cuts", kind, data, ends @ ..] => {
+                assert!(matches!(*kind, "list" | "rows" | "gaps"));
+                let ends = ends
+                    .iter()
+                    .map(|s| s.parse::<usize>().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(cuts(&unhex(data), *kind == "list"), ends);
+                additional += 1;
+            }
+            ["layout", name, answer, record, stored] => {
+                let actual = check_layout(&unhex(record), &unhex(stored)).map_or_else(
+                    |e| e.to_string().replace(": ", "/"),
+                    |()| "accept".to_owned(),
+                );
+                assert_eq!(actual, *answer, "{name}");
+                additional += 1;
+            }
+            ["aux", name, answer, data] => {
+                // Replace the summary, the final ID of the region, so the
+                // reader visits the reserved kind under its correct ID.
+                let (mut a, r) = chain(16, 0);
+                let root = a.pack(&r, Summary::default()).unwrap();
+                a.unpack(root, &mut Uses::default(), &AddFixture).unwrap();
+                let head = &a.objects[&root].1;
+                let summary = ObjectId::from_bytes(head[head.len() - 32..].try_into().unwrap());
+                let (a, root) = altered(a, root, summary, unhex(data));
+                assert_eq!(
+                    read(&a, root).to_string().replace(": ", "/"),
+                    *answer,
+                    "{name}"
+                );
+                additional += 1;
+            }
+            ["object", key, name, data] => {
+                let ty = ObjectType::ALL
+                    .into_iter()
+                    .find(|t| t.name() == *name)
+                    .unwrap();
+                assert_eq!(pool.put(ty, unhex(data)).unwrap(), id(key));
+            }
+            ["check", name, expected, key, root, objects @ ..] => {
+                // Archive::new supplies the profile, even to a missing-object test.
+                let mut archive = Archive {
+                    objects: BTreeMap::new(),
+                };
+                for s in objects {
+                    if let Some((k, b)) = s.split_once('=') {
+                        let old = &mut archive.objects.get_mut(&id(k)).unwrap().1;
+                        assert_ne!(*old, unhex(b));
+                        *old = unhex(b);
+                    } else {
+                        let k = id(s);
+                        assert!(
+                            archive
+                                .objects
+                                .insert(k, pool.objects[&k].clone())
+                                .is_none()
+                        );
+                    }
+                }
+                let answer = replay(&archive, id(key), root).map_or_else(
+                    |e| e.to_string().replace(": ", "/"),
+                    |()| "accept".to_owned(),
+                );
+                println!("{name}\t{expected}\t{answer}");
+                failures += usize::from(answer != *expected);
+                checks += 1;
+            }
+            _ => panic!("expected an object or a storage check"),
+        }
+    }
+    println!("{additional} field, layout, cut and auxiliary checks");
+    assert!(checks > 0);
+    assert_eq!(failures, 0, "{checks} storage checks");
 }

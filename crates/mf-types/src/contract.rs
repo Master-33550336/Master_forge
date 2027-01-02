@@ -16,6 +16,31 @@ pub enum Reason {
     Negative,
     Inexact,
     InvalidReceipt,
+    UnknownPurposeText,
+    UnknownPurposeId,
+    PurposeMismatch,
+    UnknownNormalization,
+    EmptyFields,
+    ZeroShardLimit,
+    MissingParquetProfile,
+    WrongParquetProfile,
+    UnexpectedParquetProfile,
+    ShardPlanMismatch,
+    RecordNeedsParquet,
+    TokenDtypeMismatch,
+    TokenCountMismatch,
+    ShardRepresentationMismatch,
+    ShardWithoutSpans,
+    WrongShardCut,
+    ShardSizeMismatch,
+    ShardOffsetMismatch,
+    RecordOffsetMismatch,
+    WrongRawRange,
+    EmptyRowSplit,
+    RepeatedRow,
+    AcceptedCountMismatch,
+    WrongRowOrder,
+    RowLengthMismatch,
     Version = 100,
     Size,
     Depth,
@@ -43,7 +68,61 @@ impl Reason {
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::records::RecipeError;
         let why = match self {
+            Self::UnknownPurposeText => RecipeError::UnknownPurposeText.message(),
+            Self::UnknownPurposeId => RecipeError::UnknownPurposeId.message(),
+            Self::PurposeMismatch => RecipeError::PurposeMismatch.message(),
+            Self::UnknownNormalization => RecipeError::UnknownNormalization.message(),
+            Self::EmptyFields => RecipeError::EmptyFields.message(),
+            Self::ZeroShardLimit => "ZeroShardLimit: set max_elements to at least one",
+            Self::MissingParquetProfile => {
+                "MissingParquetProfile: provide the ParquetProfile@1 blob ID for Parquet"
+            }
+            Self::WrongParquetProfile => {
+                "WrongParquetProfile: use the blob ID of the exact ParquetProfile@1 record"
+            }
+            Self::UnexpectedParquetProfile => {
+                "UnexpectedParquetProfile: omit the Parquet profile for token shards"
+            }
+            Self::ShardPlanMismatch => {
+                "ShardPlanMismatch: use the exact shard plan from the manifest specification"
+            }
+            Self::RecordNeedsParquet => "RecordNeedsParquet: use Parquet for record data",
+            Self::TokenDtypeMismatch => {
+                "TokenDtypeMismatch: match the token width to the decoded u16 or u32 type"
+            }
+            Self::TokenCountMismatch => "TokenCountMismatch: provide one token per numeric element",
+            Self::ShardRepresentationMismatch => {
+                "ShardRepresentationMismatch: use the planned representation in every shard"
+            }
+            Self::ShardWithoutSpans => "ShardWithoutSpans: open a shard only when a span arrives",
+            Self::WrongShardCut => {
+                "WrongShardCut: cut at exactly max_elements and put the next span in a new shard"
+            }
+            Self::ShardSizeMismatch => {
+                "ShardSizeMismatch: set the shard size to the sum of its span lengths"
+            }
+            Self::ShardOffsetMismatch => {
+                "ShardOffsetMismatch: keep shard offsets contiguous from zero and within u64"
+            }
+            Self::RecordOffsetMismatch => {
+                "RecordOffsetMismatch: keep record offsets contiguous from zero and within u64"
+            }
+            Self::WrongRawRange => {
+                "WrongRawRange: keep the original byte range on every part of a row"
+            }
+            Self::EmptyRowSplit => "EmptyRowSplit: use exactly one span for an empty row",
+            Self::RepeatedRow => "RepeatedRow: keep all parts of each occurrence together",
+            Self::AcceptedCountMismatch => {
+                "AcceptedCountMismatch: match the number of rows to the accepted count"
+            }
+            Self::WrongRowOrder => {
+                "WrongRowOrder: include all accepted rows once in supplied order"
+            }
+            Self::RowLengthMismatch => {
+                "RowLengthMismatch: match the span lengths to the original payload length"
+            }
             Self::Digest => "use the expected digest kind and exactly 32 bytes",
             Self::Unit => "specify bytes, tokens, joules or seconds",
             Self::Negative => "use a nonnegative amount",

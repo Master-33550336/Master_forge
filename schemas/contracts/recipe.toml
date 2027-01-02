@@ -1,0 +1,38 @@
+version = 1
+
+# README digest = 3158bd3e990644277be3a1d1f64ca088ee2fd1d43c2d115cd6cf5858cc4b108c
+# See recipe/README.md. QuarantineShard has the wire name Quarantine@1.
+# The unversioned Quarantine tuple in data.toml holds its blob ID.
+[record]
+Purpose = "text:text id:u64"
+ManifestSpec = """
+sources:+DataSource transforms:*Transform framing:digest ordered_schema:digest
+normalization:digest supplied_order:digest tolerance:Fraction shard_plan:ShardPlan"""
+Framing = "kind:FrameKind"
+OrderedSchema = "kind:SchemaKind"
+Normalization = "transform:text"
+ValidationReport = """
+ordered_schema:digest framed:u64 accepted:u64 rejected:u64 quarantined:u64
+reasons:%ReasonCount input_complete:bool"""
+QuarantineShard = "rows:*QuarantineRow"
+DedupParams = "normalization:digest ordered_schema:digest"
+DedupStats = "accepted:u64 unique:u64 repeats:u64"
+DuplicateKeys = "keys:*digest"
+SuppliedOrder = "occurrences:*Occurrence"
+
+[tuple]
+NumericLayout = "dtype:text shape:*u64"
+QuarantineRow = """
+occurrence:Occurrence raw_start:u64 raw_end:u64 raw:bytes reason:text disposition:Disposition"""
+
+[sum]
+FrameKind = "TextLines:?+text Numeric:NumericLayout Structured:digest"
+SchemaKind = "Fields:+text Numeric:NumericLayout Text"
+
+# Decode: Purpose pairs are training=1 and evaluation=2 only.
+# Normalization.transform must be identity. Check ManifestSpec tolerance
+# as in Validation. Require ValidationReport totals and unique reason pairs
+# as in Validation and only the listed disposition/reason combinations.
+# Quarantine rows require a quarantined reason and matching span length.
+# DedupStats unique + repeats = accepted. Reject repeated occurrences in
+# SuppliedOrder. Check full coverage against framed counts at admission.

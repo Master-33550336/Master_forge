@@ -1,6 +1,8 @@
 //! Apply the type rule at a use, including checks outside the generic signature.
 use super::*;
 use region::Summary;
+mod choices;
+pub(super) use choices::Choices;
 pub(super) struct Row<'a> {
     pub m: &'a [u8],
     pub sig: &'a Signature,
@@ -9,9 +11,46 @@ pub(super) struct Row<'a> {
     pub body: Option<&'a Summary>,
 }
 
-fn same(x: &Type, y: &Type) -> Result<bool> {
+fn precision_matches(a: &Precision, b: &Precision, choices: &mut Choices) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.floor != b.floor
+        || a.unit != b.unit
+        || matches!(
+            (a.element, b.element),
+            (Element::Concrete(_), Element::Concrete(_))
+        )
+    {
+        return false;
+    }
+    choices.equal(a.element, b.element);
+    true
+}
+
+// State parts must agree exactly, including axis roles. Only an element
+// slot can be specialised, and tuple nesting must still match.
+fn exact(x: &Type, y: &Type, choices: &mut Choices) -> bool {
+    let mut pairs = vec![(x, y)];
+    while let Some((a, b)) = pairs.pop() {
+        match (a, b) {
+            (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
+                pairs.extend(xs.iter().zip(ys).rev())
+            }
+            (Type::Tensor(p, xs), Type::Tensor(q, ys))
+                if xs == ys && precision_matches(p, q, choices) => {}
+            _ if a == b => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn same(x: &Type, y: &Type, choices: &mut Choices) -> Result<bool> {
     match (x, y) {
-        (Type::Tensor(a, xs), Type::Tensor(b, ys)) if a == b && xs.len() == ys.len() => {
+        (Type::Tensor(a, xs), Type::Tensor(b, ys))
+            if precision_matches(a, b, choices) && xs.len() == ys.len() =>
+        {
             let mut stop = false;
             for (a, b) in xs.iter().zip(ys) {
                 match a.dim.compare(&b.dim)? {
@@ -22,13 +61,14 @@ fn same(x: &Type, y: &Type) -> Result<bool> {
             }
             Ok(stop)
         }
+        (Type::State(a), Type::State(b)) if exact(a, b, choices) => Ok(false),
         _ if x == y => Ok(false),
         (Type::State(_), _) | (_, Type::State(_)) => Err(state()),
         _ => Err(shape()),
     }
 }
 
-fn stack(inputs: &[Type], result: &Type) -> Result<bool> {
+fn stack(inputs: &[Type], result: &Type, choices: &mut Choices) -> Result<bool> {
     fn tensor(ty: &Type) -> Result<(&Precision, &[Axis])> {
         match ty {
             Type::Tensor(p, axes) => Ok((p, axes)),
@@ -54,14 +94,14 @@ fn stack(inputs: &[Type], result: &Type) -> Result<bool> {
     };
     for input in rest {
         let (p, other) = tensor(input)?;
-        if p != precision {
+        if !precision_matches(p, precision, choices) {
             return Err(shape());
         }
         compare_axes(other)?;
     }
 
     let (p, output) = tensor(result)?;
-    if p != precision {
+    if !precision_matches(p, precision, choices) {
         return Err(shape());
     }
     let (count, tail) = output.split_first().ok_or_else(shape)?;
@@ -79,6 +119,7 @@ pub(super) fn special(
     inputs: &[Type],
     outputs: &[Type],
     settings: &[Option<Setting>],
+    choices: &mut Choices,
 ) -> Result<bool> {
     let mut open = false;
     match op {
@@ -91,17 +132,22 @@ pub(super) fn special(
                 if inputs.len() != 1 || outputs.len() != parts.len() {
                     return Err(count());
                 }
-                if !outputs.iter().eq(parts) {
-                    return Err(shape());
+                for (result, part) in outputs.iter().zip(parts) {
+                    if matches!(result, Type::State(_)) {
+                        return Err(state());
+                    }
+                    if !exact(result, part, choices) {
+                        return Err(shape());
+                    }
                 }
             } else {
                 if inputs.len() != parts.len() + 1 || outputs.len() != 1 {
                     return Err(count());
                 }
                 for (a, b) in parts.into_iter().zip(&inputs[1..]) {
-                    open |= same(a, b)?
+                    open |= same(a, b, choices)?
                 }
-                open |= same(&inputs[0], &outputs[0])?
+                open |= same(&inputs[0], &outputs[0], choices)?
             }
         }
         "index" => {
@@ -109,9 +155,13 @@ pub(super) fn special(
                 return Err(shape());
             };
             let rest = axes.get(1..).ok_or_else(|| error("AxisMissing", "axis"))?;
-            open |= same(&Type::Tensor(p.clone(), rest.to_vec()), &outputs[0])?;
+            open |= same(
+                &Type::Tensor(p.clone(), rest.to_vec()),
+                &outputs[0],
+                choices,
+            )?;
         }
-        "stack" => open = stack(inputs, &outputs[0])?,
+        "stack" => open = stack(inputs, &outputs[0], choices)?,
         "const" => {
             let bits = match &settings[0] {
                 Some(Setting::Literal(b)) => Some(b.as_slice()),
@@ -153,15 +203,23 @@ fn control(op: &str, settings: &[Option<Setting>]) -> Option<Control> {
     })
 }
 
-pub(super) fn child_count(sig: &Signature, n: usize) -> Result<()> {
+pub(super) fn child_count(sig: &Signature, n: usize) -> Checked<()> {
     match sig.children {
         ChildRule::Exactly(k) if k == n as u64 => Ok(()),
         ChildRule::AtLeast(k) if k <= n as u64 => Ok(()),
-        _ => Err(count()),
+        _ => Err(Cursor::default().count("children")),
     }
 }
 impl Row<'_> {
+    fn arity(&self, e: &Expr, expected: usize, site: RuleSite) -> Checked<()> {
+        table::arity_at(e, self.settings, Some((site, expected)))
+            .map(drop)
+            .map_err(Located::for_count)
+    }
     pub fn counts(&self, args: usize, results: usize) -> Result<()> {
+        self.checked_counts(args, results).map_err(Into::into)
+    }
+    fn checked_counts(&self, args: usize, results: usize) -> Checked<()> {
         let sig = self.sig;
         child_count(sig, self.children.len())?;
         if !match sig.operands.last() {
@@ -170,23 +228,25 @@ impl Row<'_> {
                 .is_some_and(|x| x as u64 >= *k),
             _ => args == sig.operands.len(),
         } {
-            return Err(count());
+            return Err(Cursor::default().count("operands"));
         }
         if !match sig.results.last() {
             Some(ResultRule::Group(k)) => results
                 .checked_sub(sig.results.len() - 1)
                 .is_some_and(|x| x as u64 >= *k),
-            Some(ResultRule::Repeat(_, e)) => table::arity(e, self.settings)? == results,
+            Some(ResultRule::Repeat(_, e)) => {
+                self.arity(e, results, RuleSite::Repeat)?;
+                true
+            }
             _ => results == sig.results.len(),
         } {
-            return Err(count());
+            return Err(Cursor::default().count("results"));
         }
         let rule = field(self.m, 6);
         if tag(rule) == 3
             && let Some(e) = table::emit_count(arg(rule, 0))?
-            && table::arity(&e, self.settings)? != results
         {
-            return Err(count());
+            self.arity(&e, data_results(sig, results), RuleSite::EmitCount)?;
         }
         Ok(())
     }
@@ -198,21 +258,53 @@ impl Row<'_> {
         }
     }
 
-    fn promised(&self, types: &[Element]) -> bool {
-        let Some(bits) = some(field(self.m, 14)) else {
-            return false;
+    // The promise concerns the body only. The caller's own open checks
+    // still stop independently (§9.1). Keep each unpromised stopping case
+    // conditional until later rows and callers have restricted the slots.
+    fn body_stops(
+        &self,
+        body: &Summary,
+        variables: &[Element],
+        actual: &[Element],
+        stops: &mut Stops,
+    ) {
+        let b = &body.boundary;
+        let mut inner = Stops {
+            always: !b.entry.is_empty()
+                || !b.scope.constraints.is_empty()
+                || b.scope
+                    .lengths
+                    .iter()
+                    .any(|l| !matches!(l, Length::Open(None))),
+            ..Stops::default()
         };
-        let mut index = 0;
-        for (var, &elem) in self.sig.elements.iter().zip(types) {
-            let Element::Concrete(d) = elem else {
-                return items(bits).all(|b| b == [1]);
-            };
-            let Some(j) = var.domain.iter().position(|x| *x == d) else {
-                return false;
-            };
-            index = index * var.domain.len() + j;
+        inner.inherit(&body.stops, variables);
+        let Some(bits) = some(field(self.m, 14)) else {
+            stops.merge(&inner);
+            return;
+        };
+        // The promise already lists the signature product, last slot
+        // changing fastest. Never expand the surrounding region's product.
+        for (mut index, bit) in items(bits).enumerate() {
+            if bit == [1] {
+                continue;
+            }
+            let mut case = vec![];
+            let mut chosen = Choices::default();
+            for (var, &e) in self.sig.elements.iter().zip(actual).rev() {
+                let d = var.domain[index % var.domain.len()];
+                index /= var.domain.len();
+                chosen.restrict(e, &[d]);
+                case.push((e, d));
+            }
+            if chosen.check().is_ok() {
+                let mut candidate = inner.clone();
+                candidate.restrict(&chosen);
+                if candidate.any() {
+                    stops.cases.insert(case);
+                }
+            }
         }
-        items(bits).nth(index) == Some(&[1][..])
     }
 
     pub fn check(
@@ -221,10 +313,11 @@ impl Row<'_> {
         results: &[Type],
         caller: &Boundary,
         literal: Option<i128>,
+        choices: &mut Choices,
     ) -> Result<(Checks, Stops)> {
         let name = text(field(self.m, 2));
         let rule = field(self.m, 6);
-        let mut checks = self.sig.resolve(
+        let mut checks = self.sig.resolve::<true>(
             args,
             results,
             self.settings,
@@ -232,6 +325,10 @@ impl Row<'_> {
             &caller.entry,
             self.body.map(|body| &body.producers),
         )?;
+        choices.equalities(&checks);
+        for (formal, &actual) in self.sig.elements.iter().zip(&checks.elements) {
+            choices.restrict(actual, &formal.domain);
+        }
         let mut stops = Stops {
             always: checks.can_stop(),
             ..Stops::default()
@@ -243,19 +340,23 @@ impl Row<'_> {
                     .iter()
                     .map(|c| (&c.boundary, &c.producers))
                     .collect::<Vec<_>>();
-                checks = ctrl.check_regions(args, results, &children, literal, &caller.scope)?;
+                checks =
+                    ctrl.check_regions(args, results, &children, literal, &caller.scope, true)?;
+                choices.equalities(&checks);
+                for (child, binding) in self.children.iter().zip(&checks.children) {
+                    choices.equalities(binding);
+                    choices.inherit(&child.choices, &binding.elements)?;
+                }
                 stops.always |= checks.can_stop();
             } else {
-                stops.always |= special(name, args, results, self.settings)?
+                stops.always |= special(name, args, results, self.settings, choices)?
             }
             match registry::stopping_rule(text(arg(rule, 0))).ok_or_else(unsupported)? {
                 "0" => (),
                 "1" => stops.always = true,
                 "children" => {
-                    for child in &self.children {
-                        let ports = if name == "cond" { &args[1..] } else { args };
-                        let vars = variables(&child.boundary, ports, results);
-                        stops.inherit(&child.stops, &vars);
+                    for (child, binding) in self.children.iter().zip(&checks.children) {
+                        stops.inherit(&child.stops, &binding.elements);
                     }
                 }
                 "cast" | "integers" => {
@@ -298,39 +399,62 @@ impl Row<'_> {
                     |i, path| args.get(i)?.axis(path).ok().cloned(),
                 )?;
             }
-            let types = variables(&body.boundary, args, results);
-            if !self.promised(&types) {
-                stops.inherit(&body.stops, &types);
-                let b = &body.boundary;
-                stops.always |= !b.entry.is_empty()
-                    || !b.scope.constraints.is_empty()
-                    || b.scope
-                        .lengths
-                        .iter()
-                        .any(|l| !matches!(l, Length::Open(None)));
-            }
+            let types = variables(&body.boundary, rule, args, results)?;
+            self.body_stops(body, &types, &checks.elements, &mut stops);
         }
         Ok((checks, stops))
     }
 }
 
-fn variables(b: &Boundary, args: &[Type], results: &[Type]) -> Vec<Element> {
+// §6.5. The body sees the arguments of emit, in order. Use the same
+// mapping for domain coverage and for a particular call's stop conditions.
+fn body_inputs(
+    rule: &[u8],
+    n: usize,
+    operand: impl Fn(usize) -> Vec<Element>,
+) -> Result<Vec<Vec<Element>>> {
+    if tag(rule) != 3 {
+        return Ok((0..n).map(operand).collect());
+    }
+    let emit = items(field(arg(rule, 0), 1))
+        .last()
+        .ok_or_else(|| error("DefinitionInvalid", "rule"))?;
+    Ok(items(arg(emit, 1))
+        .map(|a| {
+            let source = arg(a, 0);
+            if tag(a) == 1 {
+                return vec![Element::Concrete(decode::dtype(source))];
+            }
+            let i = unsigned(source) as usize;
+            if i < n {
+                operand(i)
+            } else {
+                // An open instruction appends the two Key words as a u32 tensor.
+                vec![Element::Concrete(DType::U32)]
+            }
+        })
+        .collect())
+}
+
+fn variables(b: &Boundary, rule: &[u8], args: &[Type], results: &[Type]) -> Result<Vec<Element>> {
+    let elements = |ty: &Type| ports::precisions(ty).map(|p| p.element).collect::<Vec<_>>();
+    let inputs = body_inputs(rule, args.len(), |i| elements(&args[i]))?;
     let mut vars = vec![];
     for (formal, actual) in b
         .parameters
         .iter()
-        .zip(args)
-        .chain(b.yields.iter().zip(results))
+        .zip(inputs)
+        .chain(b.yields.iter().zip(results.iter().map(elements)))
     {
-        for (f, a) in ports::precisions(formal).zip(ports::precisions(actual)) {
+        for (f, a) in ports::precisions(formal).zip(actual) {
             if let Element::Variable(i) = f.element
                 && i == vars.len() as u64
             {
-                vars.push(a.element)
+                vars.push(a)
             }
         }
     }
-    vars
+    Ok(vars)
 }
 
 // A body may be strict for just some of the element choices. Keep that
@@ -339,10 +463,31 @@ fn variables(b: &Boundary, args: &[Type], results: &[Type]) -> Vec<Element> {
 pub(super) struct Stops {
     always: bool,
     dependent: Vec<(&'static str, Element, Element)>,
+    cases: std::collections::HashSet<Vec<(Element, DType)>>,
 }
 impl Stops {
     pub fn any(&self) -> bool {
-        self.always || !self.dependent.is_empty()
+        self.always || !self.dependent.is_empty() || !self.cases.is_empty()
+    }
+    pub fn restrict(&mut self, choices: &Choices) {
+        self.cases.retain(|case| {
+            case.iter().enumerate().all(|(i, &(e, dtype))| {
+                choices.any(e, |t| t == dtype)
+                    && case[..i]
+                        .iter()
+                        .all(|&(other, t)| t == dtype || !choices.same(e, other))
+            })
+        });
+        // Only a cast can depend on two different arithmetic operands.
+        self.dependent.retain(|&(op, x, y)| {
+            choices.any(x, |a| {
+                if choices.same(x, y) {
+                    arithmetic_fault(op, a, a).is_some()
+                } else {
+                    choices.any(y, |b| arithmetic_fault(op, a, b).is_some())
+                }
+            })
+        });
     }
     fn add(&mut self, op: &'static str, x: Element, y: Element) {
         if let (Element::Concrete(a), Element::Concrete(b)) = (x, y) {
@@ -359,6 +504,10 @@ impl Stops {
             _ => e,
         };
         self.always |= other.always;
+        for case in &other.cases {
+            self.cases
+                .insert(case.iter().map(|&(e, d)| (map(e), d)).collect());
+        }
         for &(op, a, b) in &other.dependent {
             self.add(op, map(a), map(b))
         }
@@ -367,3 +516,6 @@ impl Stops {
         self.inherit(other, &[])
     }
 }
+
+#[cfg(test)]
+mod emit_tests;

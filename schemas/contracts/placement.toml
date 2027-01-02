@@ -1,0 +1,39 @@
+version = 1
+
+[record]
+QueryRegion = """
+scope:QueryScope shapes:*Shape layouts:*digest aliasing:digest types:*digest
+minima:*digest effects:digest observations:digest control_bounds:digest
+allowed_fallbacks:%Fallback placement:digest memory:*Capacity"""
+RegionSupport = "query:digest inventory_epoch:u64 device:digest driver:digest answer:Support"
+PlacementCertificate = """
+inventory_epoch:u64 units:text premises:digest unary:*UnaryPrice
+groups:*TransferGroup pins:%PinLabel capacities:*ArcCapacity
+forbidden:u64 flow:*ArcFlow cut:u64 assignment:*bool independent_score:u64"""
+
+[sum]
+QueryScope = "Region:digest WholePlan:AssembledPlan"
+Support = "Yes:digest No:text Unknown:text"
+
+[tuple]
+Shape = "dimensions:*u64"
+AssembledPlan = "lowered:digest regions:+digest boundaries:*digest"
+Fallback = "guard:digest alternative:digest target:digest requirements:digest"
+Capacity = "device:digest pool:text required_bytes:u64 available_bytes:u64"
+EdgeCost = "group:digest from_device:digest to_device:digest bytes:u64 price:u64 units:text"
+UnaryPrice = "region:digest label_zero:?u64 label_one:?u64"
+TransferGroup = """
+tensor_version:digest layout:digest representation:digest lifetime:digest
+retention_epoch:u64 producer:u64 consumers:%u64 zero_to_one:u64 one_to_zero:u64"""
+PinLabel = "region:u64 label:bool"
+ArcCapacity = "from_vertex:u64 to_vertex:u64 capacity:u64"
+ArcFlow = "from_vertex:u64 to_vertex:u64 amount:u64"
+
+# Query each connected region, then the whole assembly with every boundary.
+# Region and plan digests here identify lowered inputs before support replies.
+# Require current capability, placement and reservation checks before issue.
+# For the serial two-label certificate contract equalities first. Absent price
+# forbids a label. Source side is zero. H = 1 + sum of finite capacities.
+# Check exact prices, pins, directional charges once per group, conservation,
+# cut < H, and flow = cut = independently rescored assignment. Never wrap.
+# Capacity and price witnesses do not establish actual execution or speed.

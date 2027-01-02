@@ -1,7 +1,9 @@
 //! Local authority assumes the installation key and record survived.
 //! Rolling both storage and authority back together can go undetected.
+mod recovery;
 use super::*;
 use crate::store::Room;
+pub use recovery::RecoveryCause;
 use rusqlite::{Transaction, types::ValueRef};
 use std::{
     cell::Cell as Slot,
@@ -238,16 +240,31 @@ fn link(
     h.update(&state);
     *h.finalize().as_bytes()
 }
-// The settled position beside a reservation is its predecessor. Each local
-// transaction carries one request. More would follow in order. The answer is
-// not known yet, so the reservation cannot hold a link.
+const CANCEL_ONLY: u8 = 0x01;
+
+/// Local reservation format (§56.17, line 11401). The settled position
+/// beside the reservation is its predecessor. The authenticated record
+/// holds the next sequence (i64 LE), body digest (32 bytes), request length
+/// (u64 LE) and request. The answer is not yet known.
+///
+/// Only a new cancel-only grant appends 0x01 after the request, inside the
+/// same authentication. Both grants use "grant" on the chain. No trailer
+/// means an ordinary grant, including on older records. Reject every other
+/// trailer. This keeps the catalog exception (§52.19 C11, line 3614) on
+/// restart without changing the request or the grant's chain link.
 fn reservation(sequence: i64, entry: &Entry) -> Vec<u8> {
     let mut out = sequence.to_le_bytes().to_vec();
-    let mut bodies = blake3::Hasher::new();
-    part(&mut bodies, &entry.body);
-    out.extend(bodies.finalize().as_bytes());
+    out.extend(body_digest(&entry.body));
     field(&mut out, &entry.request);
+    if entry.operation == Operation::GrantCancel {
+        out.push(CANCEL_ONLY);
+    }
     out
+}
+fn body_digest(body: &[u8]) -> Digest {
+    let mut bodies = blake3::Hasher::new();
+    part(&mut bodies, body);
+    *bodies.finalize().as_bytes()
 }
 impl Control {
     pub(super) fn new(root: &Path, scope: Scope, l: Local, room: Room) -> Result<Self> {
@@ -286,6 +303,10 @@ impl Control {
         scopes.entry(self.identity).or_default().clone()
     }
     fn read(&self) -> Result<(Position, bool)> {
+        self.authority()
+            .map(|(pos, bytes)| (pos, !bytes.is_empty()))
+    }
+    fn authority(&self) -> Result<(Position, Vec<u8>)> {
         const FIXED: usize = 32 + 8 + 32;
         // The first form ends in a flag and the reserved digest. A present
         // reservation is always longer.
@@ -309,10 +330,10 @@ impl Control {
                 sequence: i64::from_le_bytes(body[32..40].try_into().unwrap()),
                 digest: body[40..FIXED].try_into().unwrap(),
             },
-            match body.len() {
-                FIXED => false,
-                FIRST => body[FIXED] != 0,
-                _ => true,
+            if body.len() == FIRST && body[FIXED] == 0 {
+                Vec::new()
+            } else {
+                body[FIXED..].to_vec()
             },
         ))
     }
@@ -428,6 +449,23 @@ impl Control {
         if pending {
             return Err(Error::RecoveryOnly);
         }
+        let state = self
+            .verify_prefix(db, pos, prior, false)
+            .map_err(|_| Error::RecoveryOnly)?;
+        if state != snapshot(db)? {
+            return Err(Error::RecoveryOnly);
+        }
+        self.confirmed.set(Some(pos));
+        self.blocked.set(false);
+        Ok(())
+    }
+    fn verify_prefix(
+        &self,
+        db: &Connection,
+        pos: Position,
+        prior: Option<Position>,
+        pending: bool,
+    ) -> std::result::Result<Digest, RecoveryCause> {
         let mut previous = self.identity;
         let mut state = None;
         let mut i = 0;
@@ -437,10 +475,16 @@ impl Control {
             ("prefix", "command"),
             ("chain", "request,body,outcome,result"),
         ] {
+            // Only a pending reservation can account for later chain rows.
+            let through = if pending && table == "chain" {
+                pos.sequence
+            } else {
+                i64::MAX
+            };
             let mut query = db.prepare(&format!(
-                "SELECT seq,digest,state,{columns} FROM {table} ORDER BY seq"
+                "SELECT seq,digest,state,{columns} FROM {table} WHERE seq<=? ORDER BY seq"
             ))?;
-            let mut rows = query.query([])?;
+            let mut rows = query.query([through])?;
             while let Some(row) = rows.next()? {
                 let next: Digest = row.get(2)?;
                 previous = if table == "prefix" {
@@ -449,22 +493,26 @@ impl Control {
                     let (request, body): (Vec<u8>, Vec<u8>) = (row.get(3)?, row.get(4)?);
                     link(previous, i, &request, &body, &answered(row, 5)?, next)
                 };
-                if row.get::<_, i64>(0)? != i
-                    || previous != row.get::<_, Digest>(1)?
-                    || prior.is_some_and(|p| p.sequence == i && p.digest != previous)
-                {
-                    return Err(Error::RecoveryOnly);
+                if row.get::<_, i64>(0)? != i {
+                    return Err(RecoveryCause::Position);
+                }
+                if previous != row.get::<_, Digest>(1)? {
+                    return Err(RecoveryCause::LinkDigest);
+                }
+                if prior.is_some_and(|p| p.sequence == i && p.digest != previous) {
+                    return Err(RecoveryCause::Predecessor);
                 }
                 state = Some(next);
                 i += 1;
             }
         }
-        if previous != pos.digest || i - 1 != pos.sequence || state != Some(snapshot(db)?) {
-            return Err(Error::RecoveryOnly);
+        if i - 1 != pos.sequence {
+            return Err(RecoveryCause::Position);
         }
-        self.confirmed.set(Some(pos));
-        self.blocked.set(false);
-        Ok(())
+        if previous != pos.digest {
+            return Err(RecoveryCause::Predecessor);
+        }
+        state.ok_or(RecoveryCause::Position)
     }
     pub(super) fn position(&self) -> Option<Position> {
         self.confirmed.get()
@@ -766,4 +814,63 @@ fn a_reservation_precedes_every_effect() {
         );
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Find the original verified stage across callers and grant renewals.
+pub(super) fn staged(db: &Connection, id: ObjectId) -> Result<Option<StagedIntent>> {
+    let mut query = db.prepare(
+        "SELECT request,outcome,result FROM chain
+        WHERE outcome='Done' AND substr(result,1,32)=? ORDER BY seq",
+    )?;
+    let mut rows = query.query([id.as_bytes()])?;
+    while let Some(row) = rows.next()? {
+        let name = Operation::StageIntent.name();
+        if operation(&row.get::<_, Vec<u8>>(0)?) == Some(name) {
+            return answered(row, 1)?
+                .recover(name)
+                .and_then(|r| r.ok())
+                .map(Some)
+                .ok_or(Error::RecoveryOnly);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+impl Broker {
+    /// Start the kill harness at an authenticated legacy tip with no project.
+    pub(crate) fn legacy_fixture(&self) {
+        let ctl = self.control().unwrap();
+        let db = &self.store.db;
+        db.execute_batch("DELETE FROM project; DELETE FROM chain")
+            .unwrap();
+        let state = snapshot(db).unwrap();
+        let digest = first_link(ctl.identity, 0, b"create", state);
+        db.execute(
+            "INSERT INTO prefix VALUES(0,?,?,?)",
+            params![b"create", state, digest],
+        )
+        .unwrap();
+        ctl.save(
+            Position {
+                sequence: 0,
+                digest,
+            },
+            &[],
+            false,
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn retained_fixture(&self) {
+        let entry = Entry::new(Operation::Effect, None, b"retained");
+        self.control().unwrap().update(&self.store.db, &entry, |db| {
+            let project = self.write_project(db)?;
+            db.execute(
+                "INSERT INTO event VALUES(?,9,'peer',1,x'01','actor','revision',x'01',zeroblob(32))",
+                [project],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
 }
