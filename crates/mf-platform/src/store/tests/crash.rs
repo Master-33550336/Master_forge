@@ -1412,3 +1412,226 @@ fn record_reservation_checks_each_remaining_upload() {
     assert_unchanged(&mut s, Head::EMPTY, before);
     s.files.reserve_part(blob(), ceiling + 1).unwrap();
 }
+
+// Run by the cross-crate reader test. Store::open and the publication
+// switch remain private to this crate. Each request starts a fresh process.
+#[test]
+fn side_table_fixture() {
+    let Ok(action) = std::env::var("MF_SIDE_FIXTURE") else {
+        return;
+    };
+    let dir = std::env::current_dir().unwrap();
+    assert_eq!(
+        dir.parent().unwrap(),
+        fs::canonicalize(std::env::temp_dir()).unwrap()
+    );
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("mf-side-")
+    );
+    if action.starts_with("worked-") {
+        // Reserving all 70 objects plus the manifest exceeds the small
+        // store fixture's 1 MiB quota even with 4 KiB volume units.
+        let cfg = Config::new(
+            Some(2.0),
+            Bytes::new(64),
+            Bytes::new(16 << 20),
+            Bytes::new(1 << 30),
+            Bytes::new(1 << 20),
+        )
+        .unwrap();
+        let mut store = Store::open(&dir, Grant::fixed(DOMAIN), cfg).unwrap();
+        return worked_record(&mut store, &action);
+    }
+    let mut store = Store::open(&dir, Grant::fixed(DOMAIN), config()).unwrap();
+    let mut manifests = vec![];
+    let mut ids = vec![];
+    let mut head = Head::EMPTY;
+    if action == "write" {
+        store.create_project(PROJECT).unwrap();
+    }
+    for generation in 0..3 {
+        let (mut archive, mut m) = candidate(generation, ids.last().copied());
+        if generation == 1 {
+            let label = archive
+                .put(ObjectType::BLOB, b"parent names".to_vec())
+                .unwrap();
+            m.attachments.insert(0, (0, label));
+        }
+        if generation == 2 {
+            m.parents.push(ids[0]);
+        }
+        if action == "write" {
+            head = store
+                .publish_record(
+                    record::Publication {
+                        project: PROJECT,
+                        expected: head,
+                        request: RequestId::from_raw(71 + u128::from(generation)),
+                        license: "fixture",
+                        manifest: &m,
+                    },
+                    &archive,
+                    &record::AddFixture,
+                )
+                .unwrap();
+            assert_eq!(head.generation, generation + 1);
+        }
+        ids.push(recorded_parent(&m));
+        manifests.push(m);
+    }
+    let latest = store.snapshot().unwrap().head(PROJECT).unwrap();
+    assert_eq!(latest.generation, 3);
+    let mut uses = record::Uses::default();
+    let id = latest.revision.unwrap();
+    let (index, rev) = match action.as_str() {
+        "write" => return,
+        "child" => (
+            2,
+            store
+                .load_record(PROJECT, id, &mut uses, &record::AddFixture)
+                .unwrap(),
+        ),
+        "first" => (
+            1,
+            store
+                .load_first_parent(PROJECT, id, &mut uses, &record::AddFixture)
+                .unwrap()
+                .unwrap(),
+        ),
+        _ => panic!("unknown side table request"),
+    };
+    assert_eq!(rev.manifest, manifests[index]);
+    let (a, m) = candidate(index as u64, Some(ids[index - 1]));
+    let rebuilt = a
+        .unpack(m.record, &mut record::Uses::default(), &record::AddFixture)
+        .unwrap();
+    let root = &rev.regions[&m.record];
+    assert_eq!(root.root, m.root);
+    assert_eq!(root.region, rebuilt.region);
+    assert_eq!(*root.uses, *rebuilt.uses);
+    assert_eq!(rev.regions.len(), 3);
+    let mut summaries = fs::File::create_new(dir.join("summaries")).unwrap();
+    for r in rev.regions.values() {
+        assert!(r.uses.validate(&r.region));
+        std::io::Write::write_all(&mut summaries, r.root.as_bytes()).unwrap();
+        std::io::Write::write_all(
+            &mut summaries,
+            &[r.summary.can_stop as u8, r.summary.nondeterministic as u8],
+        )
+        .unwrap();
+    }
+    // Export the exact checked manifest to the caller, without user paths.
+    let mut out = fs::File::create_new(dir.join("checked")).unwrap();
+    std::io::Write::write_all(&mut out, &rev.manifest.encode().unwrap()).unwrap();
+}
+
+// Only the test binary can publish the private writer fixture. Read back
+// every region and its actual input and exit links in a separate process.
+fn worked_record(store: &mut Store, action: &str) {
+    use record::Link;
+    use std::io::Write;
+    if action == "worked-write" {
+        let mut archive = record::Archive::new();
+        let mut manifest = None;
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            let [name, expected, data] = &*line.split_ascii_whitespace().collect::<Vec<_>>() else {
+                panic!("supply type, ID and bytes");
+            };
+            let ty = ObjectType::ALL
+                .into_iter()
+                .find(|k| k.name() == *name)
+                .unwrap();
+            let data = (0..data.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&data[i..i + 2], 16).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ty.id_of(&data).to_hex(), *expected);
+            if ty == ObjectType::MANIFEST {
+                assert!(
+                    manifest
+                        .replace(record::Manifest::parse(&data).unwrap())
+                        .is_none()
+                );
+            } else {
+                archive.put(ty, data).unwrap();
+            }
+        }
+        store.create_project(PROJECT).unwrap();
+        let publication = record::Publication {
+            project: PROJECT,
+            expected: Head::EMPTY,
+            request: RequestId::from_raw(1),
+            license: "fixture",
+            manifest: &manifest.unwrap(),
+        };
+        let head = store
+            .publish_record(publication, &archive, &record::AddFixture)
+            .unwrap();
+        assert_eq!(head.generation, 1);
+        return;
+    }
+    assert_eq!(action, "worked-read");
+    let id = store
+        .snapshot()
+        .unwrap()
+        .head(PROJECT)
+        .unwrap()
+        .revision
+        .unwrap();
+    let rev = store
+        .load_record(
+            PROJECT,
+            id,
+            &mut record::Uses::default(),
+            &record::AddFixture,
+        )
+        .unwrap();
+    let mut out = fs::File::create_new("checked").unwrap();
+    let links = |list: &[Link]| {
+        list.iter()
+            .map(|l| match l {
+                Link::Parameter(i) => format!("p{i}"),
+                Link::Result(i, j) => format!("r{i}.{j}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    writeln!(out, "manifest {}", recorded_parent(&rev.manifest).to_hex()).unwrap();
+    for (key, loaded) in rev.regions {
+        let r = loaded.region;
+        assert!(loaded.uses.validate(&r));
+        writeln!(
+            out,
+            "region {} {} {} {} {} {}",
+            key.to_hex(),
+            loaded.root.to_hex(),
+            r.parameters.len(),
+            loaded.summary.can_stop as u8,
+            loaded.summary.nondeterministic as u8,
+            links(&r.exits)
+        )
+        .unwrap();
+        for (i, row) in r.rows.iter().enumerate() {
+            let kids = row
+                .children
+                .iter()
+                .map(|k| k.to_hex())
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                out,
+                "row {i} {} {} {} {}",
+                row.meaning.to_hex(),
+                row.results.len(),
+                links(&row.inputs),
+                kids
+            )
+            .unwrap();
+        }
+    }
+}

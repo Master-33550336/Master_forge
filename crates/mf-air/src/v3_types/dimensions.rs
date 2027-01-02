@@ -99,8 +99,23 @@ impl Dim {
             }
         })
     }
+    /// Evaluate a closed normal form without specialising any variable.
+    pub(crate) fn constant(&self) -> Result<Option<i64>> {
+        match self.value(1)? {
+            Value::Number(n) => Ok(Some(i64::try_from(n).map_err(|_| LARGE)?)),
+            _ => Ok(None),
+        }
+    }
     pub fn compare(&self, other: &Self) -> Result<Comparison> {
-        Ok(self.value(1)?.compare(&other.value(1)?))
+        self.compare_indexed(other).map_err(|(_, e)| e)
+    }
+    pub(crate) fn compare_indexed(
+        &self,
+        other: &Self,
+    ) -> std::result::Result<Comparison, (usize, Refusal)> {
+        let left = self.value(1).map_err(|e| (0, e))?;
+        let right = other.value(1).map_err(|e| (1, e))?;
+        Ok(left.compare(&right))
     }
     pub fn specialise(shape: &[Dim], lengths: &[i64]) -> std::result::Result<(), Stop> {
         let concrete = shape
@@ -211,11 +226,18 @@ impl Dim {
     }
     /// The element-count check also sees factors beside a zero axis.
     pub fn check_product(dims: &[Dim]) -> Result<()> {
+        Self::check_product_indexed(dims).map_err(|(_, e)| e)
+    }
+    // Failure to evaluate a dimension belongs to that member. The final
+    // range check belongs to the product as a whole.
+    pub(crate) fn check_product_indexed(
+        dims: &[Dim],
+    ) -> std::result::Result<(), (Option<usize>, Refusal)> {
         let mut factors = vec![];
-        for d in dims {
-            d.factors(1, &mut factors)?;
+        for (i, d) in dims.iter().enumerate() {
+            d.factors(1, &mut factors).map_err(|e| (Some(i), e))?;
         }
-        Value::product(factors)?;
+        Value::product(factors).map_err(|e| (None, e))?;
         Ok(())
     }
     // Flatten before normalising. A zero must not hide a different factor

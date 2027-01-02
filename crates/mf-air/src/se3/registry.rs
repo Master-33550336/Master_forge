@@ -3,7 +3,7 @@
 use super::boundary::{Projection, list, option, sum, unit};
 use super::*;
 use crate::v3_types::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Text = &'static str;
 type Block = BTreeMap<Text, Vec<Text>>;
@@ -299,6 +299,29 @@ mod definitions;
 pub fn meaning(name: &str) -> Option<&'static Record> {
     primitive(name).or_else(|| definitions::REGISTERED.meanings.get(name))
 }
+/// Names select a writer's built-in. On input only the digest grants use.
+pub(super) fn published() -> impl Iterator<Item = (Text, &'static [u8])> {
+    definitions::SOURCE
+        .split("\ndefinition ")
+        .skip(1)
+        .take(27)
+        .map(|d| {
+            let name = d.lines().next().unwrap();
+            (name, definitions::REGISTERED.meanings[name].bytes())
+        })
+}
+
+pub(super) fn registered(id: &Digest) -> bool {
+    static IDS: LazyLock<BTreeSet<Digest>> = LazyLock::new(|| {
+        PRIMITIVES
+            .values()
+            .chain(definitions::REGISTERED.meanings.values())
+            .map(|m| *m.digest())
+            .collect()
+    });
+    IDS.contains(id)
+}
+
 pub(super) fn stopping_rule(name: &str) -> Option<&'static str> {
     static RULES: LazyLock<BTreeMap<String, Text>> = LazyLock::new(|| {
         GRAMMAR
@@ -319,3 +342,6 @@ pub(super) fn stopping_rule(name: &str) -> Option<&'static str> {
 pub(super) fn body_record(k: &exchange::Key) -> Option<&'static Record> {
     definitions::REGISTERED.records.get(k)
 }
+
+#[cfg(test)]
+pub(super) use definitions::{expr as test_expression, instruction as test_instruction};
