@@ -1,7 +1,9 @@
-use super::*;
+use super::{Block, IdentityRule, RewriteScope, RuleError, Target, W2Class, apply, source};
 use mf_air::{
     se3::{Input, Node, Region},
-    v3_types::*,
+    v3_types::{
+        Attributes, DType, Element, Interface, Observation, Port, Precision, Role, Setting, Type,
+    },
 };
 
 fn add() -> mf_air::se3::Program {

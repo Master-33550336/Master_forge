@@ -1,6 +1,9 @@
-use super::*;
+use super::{Facts, analyse};
 use mf_air::se3::{self, Input, Node, Region};
-use mf_air::v3_types::*;
+use mf_air::v3_types::{
+    Axis, AxisRole, DType, Dim, Element, Interface, Length, Observation, Port, Precision, Role,
+    Type,
+};
 
 fn vector(dtype: DType, dim: Dim) -> Port {
     Port {

@@ -1,5 +1,12 @@
-use mf_air::se3::{self, Input::*, Node, Region};
-use mf_air::v3_types::*;
+use mf_air::se3::{
+    self,
+    Input::{Parameter, Result},
+    Node, Region,
+};
+use mf_air::v3_types::{
+    Attributes, Axis, AxisRole, DType, Dim, Element, Interface, Observation, Port, Precision, Role,
+    Setting, Type,
+};
 
 fn tensor(dims: &[i64]) -> Port {
     Port {
@@ -182,7 +189,7 @@ fn scan_preallocates_a_single_body_frame() {
         let memory = plan_state(order.root(), &order, 4096, limits).unwrap();
         let frame = memory.entry().children[1].as_ref().unwrap();
         assert_eq!(frame.end - frame.start, 64);
-        assert_eq!(memory.required, 32 * n as u64 + 32 + 64);
+        assert_eq!(memory.required(), 32 * n as u64 + 32 + 64);
     }
 }
 
@@ -300,4 +307,48 @@ fn graph_words_and_direction_are_preserved() {
     };
     assert!(g.reverse && g.rounds == 0);
     assert_eq!(g.initializers[0].words, (-0f32).to_le_bytes());
+}
+
+#[test]
+fn r2_extra_operation_has_a_name() {
+    let mut d = two_tap(3, 1);
+    let outer = &mut d.regions[1];
+    outer.rows.push(Node {
+        operation: "core.tensor/square@1".into(),
+        inputs: vec![Result(1, 1)],
+        results: vec![outer.yields[1].0.clone()],
+        ..Default::default()
+    });
+    outer.yields[1].1 = Result(2, 0);
+    assert!(
+        matches!(super::plan(&d),Err(super::ScanError::Unsupported(name)) if name=="core.tensor/square@1")
+    );
+}
+
+#[test]
+fn r2_onnx_retained_storage_fits_the_budget() {
+    use super::{Initializer, Lowering, Source, Target};
+    let d = two_tap(3, 1);
+    let p = super::plan(&d).unwrap();
+    let Source::Onnx(g) = Target::Onnx.emit(&p, 5000).unwrap() else {
+        panic!()
+    };
+    let retained = size_of_val(&*g)
+        + g.nodes.capacity() * size_of::<super::Node>()
+        + g.initializers.capacity() * size_of::<Initializer>()
+        + g.nodes
+            .iter()
+            .map(|n| {
+                n.output.capacity()
+                    + n.args.capacity() * size_of::<String>()
+                    + n.args.iter().map(String::capacity).sum::<usize>()
+            })
+            .sum::<usize>()
+        + g.initializers
+            .iter()
+            .chain([&g.prefill])
+            .map(|a| a.words.capacity() + a.name.capacity())
+            .sum::<usize>();
+    assert!(Target::Onnx.emit(&p, retained - 1).is_err());
+    assert!(Target::Onnx.emit(&p, retained).is_ok());
 }

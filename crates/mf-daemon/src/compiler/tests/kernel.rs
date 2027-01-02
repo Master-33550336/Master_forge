@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    super::{BinaryGuard, GuardError, Kernel, Operand},
+    se3,
+};
+use mf_air::v3_types::DType;
 
 const DEVICE: se3::Digest = [5; 32];
 const FAST: Kernel = Kernel::Vector {

@@ -1,4 +1,11 @@
-use super::*;
+use super::{
+    super::{
+        CompileChecks, Facts, OrderMode, PoolLimits, RecordLimits, analyse, compile,
+        compile_schedule, current_support, plan_order, plan_state, search,
+    },
+    chain, se3,
+};
+use mf_air::v3_types::{DType, Dim};
 use mf_types::records as r;
 
 const D: [u8; 32] = [1; 32];
@@ -143,6 +150,7 @@ fn blob(bytes: &[u8]) -> [u8; 32] {
 }
 
 struct Trial {
+    observed: Option<r::Program>,
     plan: r::CompilePlan,
     program: r::Program,
     support: Vec<r::RegionSupport>,
@@ -178,8 +186,9 @@ impl CompileChecks for Trial {
         &mut self,
         _: &r::CompileRequest,
         p: &r::CompilePlan,
-        _: &r::Program,
+        program: &r::Program,
     ) -> Result<r::CompiledArtifact, Block> {
+        self.observed = Some(program.clone());
         self.check.clone()?;
         Ok(r::CompiledArtifact {
             pathway: "cpu".into(),
@@ -285,6 +294,7 @@ fn fixture(d: &se3::Program) -> (r::CompileRequest, Trial) {
     (
         request,
         Trial {
+            observed: None,
             plan,
             program,
             support,
@@ -370,4 +380,51 @@ fn request_result_requires_full_scope_and_checked_program() {
             r::Compilation::NotLowerable(_)
         ));
     }
+}
+
+#[test]
+fn r2_binding_checks_pool_base_even_at_offset_zero() {
+    let d = chain(DType::F32, Dim::Literal(4));
+    let order = plan_order(&d, OrderMode::Serial).unwrap();
+    let p = plan_state(
+        order.root(),
+        &order,
+        32,
+        PoolLimits {
+            alignment: 4,
+            capacity: 32,
+            reserved: 0,
+        },
+    )
+    .unwrap();
+    let mut buffers: Vec<_> = (0..3)
+        .map(|id| r::PhysicalBuffer {
+            id,
+            format: "f32".into(),
+            offset: 99,
+            strides: vec![4],
+            lifetime: D,
+            capacity: 16,
+            alignment: 16,
+            readers: vec![],
+            alias_rights: D,
+            ownership: D,
+        })
+        .collect();
+    let mut cap = r::Capacity {
+        device: D,
+        pool: "host".into(),
+        required_bytes: 0,
+        available_bytes: 32,
+    };
+    assert!(p.bind_pool(&mut buffers, &mut cap).is_err());
+    assert_eq!(buffers[0].offset, 99);
+    for b in &mut buffers {
+        b.alignment = 4;
+    }
+    cap.available_bytes = 0;
+    assert!(p.bind_pool(&mut buffers, &mut cap).is_err());
+    cap.available_bytes = 32;
+    p.bind_pool(&mut buffers, &mut cap).unwrap();
+    assert_eq!(cap.required_bytes, 32);
 }

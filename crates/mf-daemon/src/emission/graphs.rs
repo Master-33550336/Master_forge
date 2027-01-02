@@ -102,63 +102,99 @@ fn outputs(p: &ScanPlan<'_>) -> [(&'static str, usize); 2] {
     [("state_out", p.carry()), ("output", p.output)]
 }
 
-// Bound the in-memory graph, including raw data and names. Serialization
-// has a separate limit in the worker.
-fn onnx(p: &ScanPlan<'_>, mut remaining: usize) -> Built<Onnx> {
-    let mut charge = |n| {
-        remaining = remaining.checked_sub(n).ok_or(ScanError::Size)?;
-        Ok::<(), ScanError>(())
+// Reserve exact capacities before appending. No Vec growth or format!
+// temporary is charged as though it contained only the used elements.
+struct Budget(usize);
+impl Budget {
+    fn charge(&mut self, n: usize) -> Built<()> {
+        self.0 = self.0.checked_sub(n).ok_or(ScanError::Size)?;
+        Ok(())
+    }
+    fn vector<T>(&mut self, n: usize) -> Built<Vec<T>> {
+        self.charge(n.checked_mul(size_of::<T>()).ok_or(ScanError::Size)?)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| ScanError::Size)?;
+        Ok(v)
+    }
+    fn text(&mut self, name: &str) -> Built<String> {
+        self.charge(name.len())?;
+        Ok(name.to_owned())
+    }
+    fn slot(&mut self, i: usize) -> Built<String> {
+        match i {
+            0 => self.text("state_in"),
+            1 => self.text("frame"),
+            _ => {
+                let n = 2 + i.ilog10() as usize;
+                self.charge(n)?;
+                let mut s = String::with_capacity(n);
+                write!(s, "v{i}").map_err(|_| ScanError::Size)?;
+                Ok(s)
+            }
+        }
+    }
+    fn words(&mut self, b: &[u8]) -> Built<Vec<u8>> {
+        self.charge(b.len())?;
+        Ok(b.to_vec())
+    }
+    fn args(&mut self, indices: &[usize]) -> Built<Vec<String>> {
+        let mut args = self.vector(indices.len())?;
+        for &i in indices {
+            args.push(self.slot(i)?);
+        }
+        Ok(args)
+    }
+}
+fn onnx(p: &ScanPlan<'_>, limit: usize) -> Built<Onnx> {
+    let mut budget = Budget(limit);
+    budget.charge(size_of::<Onnx>())?;
+    let n = p
+        .steps
+        .iter()
+        .filter(|s| matches!(s, Step::Literal(_)))
+        .count();
+    let mut initializers = budget.vector(n)?;
+    let mut nodes = budget.vector(p.steps.len() - n + 2)?;
+    let prefill = Initializer {
+        name: budget.text("state_out")?,
+        words: budget.words(p.initial)?,
     };
-    charge(size_of::<Onnx>())?;
-    charge(p.initial.len())?;
-    charge("state_out".len())?;
+    for (i, step) in p.steps.iter().enumerate() {
+        let output = budget.slot(i + 2)?;
+        match *step {
+            Step::Literal(bits) => initializers.push(Initializer {
+                name: output,
+                words: budget.words(bits)?,
+            }),
+            Step::Binary(op, a, b) => nodes.push(Node {
+                op: operations(op)?.0,
+                args: budget.args(&[a, b])?,
+                output,
+            }),
+        }
+    }
+    for (result, i) in outputs(p) {
+        nodes.push(Node {
+            op: "Identity",
+            args: budget.args(&[i])?,
+            output: budget.text(result)?,
+        });
+    }
     let vector = |name| F32Vector {
         name,
         width: p.width(),
     };
-    let mut graph = Onnx {
+    Ok(Onnx {
         ir_version: 9,
         opset: 18,
-        prefill: Initializer {
-            name: "state_out".into(),
-            words: p.initial.to_vec(),
-        },
+        prefill,
         inputs: [vector("state_in"), vector("frame")],
         outputs: [vector("state_out"), vector("output")],
-        initializers: Vec::new(),
-        nodes: Vec::new(),
+        initializers,
+        nodes,
         rounds: p.rounds(),
         reverse: p.reverse,
-    };
-    let mut node = |op, args: Vec<String>, output: String| {
-        charge(size_of::<Node>())?;
-        charge(output.len())?;
-        for arg in &args {
-            charge(size_of::<String>() + arg.len())?;
-        }
-        graph.nodes.push(Node { op, args, output });
-        Ok::<(), ScanError>(())
-    };
-    for (i, step) in p.steps.iter().enumerate() {
-        if let Step::Binary(op, a, b) = *step {
-            node(operations(op)?.0, vec![name(a), name(b)], name(i + 2))?;
-        }
-    }
-    for (result, i) in outputs(p) {
-        node("Identity", vec![name(i)], result.into())?;
-    }
-    for (i, step) in p.steps.iter().enumerate() {
-        if let Step::Literal(bits) = step {
-            let name = name(i + 2);
-            charge(size_of::<Initializer>() + name.len())?;
-            charge(bits.len())?;
-            graph.initializers.push(Initializer {
-                name,
-                words: bits.to_vec(),
-            });
-        }
-    }
-    Ok(graph)
+    })
 }
 
 struct Text {

@@ -1,7 +1,10 @@
-use super::*;
+use super::{Gap, Metric, estimate_static, estimate_with_groups};
 use mf_air::learning::Group;
 use mf_air::se3::{self, Input, Node, Region};
-use mf_air::v3_types::*;
+use mf_air::v3_types::{
+    Axis, AxisRole, DType, Dim, Element, Interface, Length, Observation, Port, Precision, Reset,
+    Role, Start, StateLaw, StateLink, Type,
+};
 
 fn tensor(dim: Dim, role: Role) -> Port {
     Port {

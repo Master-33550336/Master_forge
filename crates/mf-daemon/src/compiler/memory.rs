@@ -71,10 +71,17 @@ pub struct Frame {
 pub struct MemoryPlan {
     frames: Vec<Frame>,
     /// Packed entry frame plus simultaneous reservations, in bytes.
-    pub required: u64,
+    required: u64,
+    alignment: u64,
 }
 
 impl MemoryPlan {
+    pub fn required(&self) -> u64 {
+        self.required
+    }
+    pub(super) fn alignment(&self) -> u64 {
+        self.alignment
+    }
     pub fn frames(&self) -> &[Frame] {
         &self.frames
     }
@@ -271,5 +278,9 @@ pub fn plan_state(
             available: limits.capacity,
         });
     }
-    Ok(MemoryPlan { frames, required })
+    Ok(MemoryPlan {
+        frames,
+        required,
+        alignment: limits.alignment,
+    })
 }

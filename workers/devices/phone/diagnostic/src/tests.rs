@@ -1,4 +1,4 @@
-use super::*;
+use super::Session;
 use mf_types::RequestId;
 
 const PAIRS: &str = include_str!("../pairs.toml");

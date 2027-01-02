@@ -149,7 +149,15 @@ pub fn plan(design: &se3::Program) -> Result<ScanPlan<'_>, ScanError> {
         .last()
         .ok_or_else(|| unsupported("empty program"))?;
     check_boundary(outer)?;
-    let ([series], [seed, scan]) = (outer.parameters.as_slice(), outer.rows.as_slice()) else {
+    let ([series], [seed, scan, rest @ ..]) = (outer.parameters.as_slice(), outer.rows.as_slice())
+    else {
+        if let Some(row) = outer
+            .rows
+            .iter()
+            .find(|r| r.operation != "core.tensor/const@1")
+        {
+            return Err(unsupported(&row.operation));
+        }
         return Err(unsupported("expected one sequence, seed and scan"));
     };
     let initial = literal(seed)?;
@@ -157,10 +165,6 @@ pub fn plan(design: &se3::Program) -> Result<ScanPlan<'_>, ScanError> {
         || !matches!(
             scan.inputs.as_slice(),
             [Input::Result(0, 0), Input::Parameter(0)]
-        )
-        || !matches!(
-            outer.yields.as_slice(),
-            [(_, Input::Result(1, 0)), (_, Input::Result(1, 1))]
         )
     {
         return Err(unsupported(&scan.operation));
@@ -199,11 +203,20 @@ pub fn plan(design: &se3::Program) -> Result<ScanPlan<'_>, ScanError> {
             return Err(unsupported("carry and output must match the input frame"));
         }
     }
-    let steps = body
+    let steps: Vec<_> = body
         .rows
         .iter()
         .map(|row| lower(row, vector))
         .collect::<Result<_, _>>()?;
+    if let Some(row) = rest.first() {
+        return Err(unsupported(&row.operation));
+    }
+    if !matches!(
+        outer.yields.as_slice(),
+        [(_, Input::Result(1, 0)), (_, Input::Result(1, 1))]
+    ) {
+        return Err(unsupported(&scan.operation));
+    }
     Ok(ScanPlan {
         root,
         rounds,

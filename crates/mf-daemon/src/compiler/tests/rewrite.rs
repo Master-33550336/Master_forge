@@ -1,5 +1,9 @@
-use super::*;
+use super::{
+    super::{Facts, IdentityRule, RewriteScope, RuleClass, RuleError, W2Class, analyse, apply},
+    Input, Node, Region, se3, vector,
+};
 use IdentityRule::{AddPositiveZero, MultiplyOne};
+use mf_air::v3_types::{Attributes, DType, Dim, Interface, Observation, Setting};
 
 fn identity_input(name: &str, words: &[u16]) -> se3::Program {
     let p = vector(DType::F16, Dim::Literal(words.len() as i64));

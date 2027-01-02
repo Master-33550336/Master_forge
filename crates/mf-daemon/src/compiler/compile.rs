@@ -4,7 +4,14 @@ use super::{
     search::{Block, Gate, Limits, Pathway, Space},
 };
 use mf_air::se3::{self, Digest};
-use mf_types::{ObjectType, Reason, records::*};
+use mf_types::{
+    ObjectType, Reason,
+    records::{
+        Compilation, CompilePlan, CompileRequest, CompileResult, CompiledArtifact, Fallback,
+        NonEmpty, NotLowerable, PlanFailure, Program, QueryRegion, QueryScope, RegionChoice,
+        RegionSupport, SearchStop,
+    },
+};
 use std::collections::BTreeSet;
 
 /// Trusted, request-scoped services. Each method checks the original

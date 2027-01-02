@@ -56,7 +56,7 @@ impl MemoryPlan {
         buffers: &mut [PhysicalBuffer],
         capacity: &mut Capacity,
     ) -> Result<(), Reason> {
-        if self.required > capacity.available_bytes {
+        if self.required() > capacity.available_bytes {
             return Err(Reason::Quota);
         }
         let f = self.entry();
@@ -78,6 +78,8 @@ impl MemoryPlan {
                 return Err(Reason::Duplicate);
             }
             if b.alignment == 0
+                || !self.alignment().is_multiple_of(b.alignment)
+                || span.end > self.required()
                 || !span.start.is_multiple_of(b.alignment)
                 || b.capacity != span.end - span.start
             {
@@ -90,7 +92,7 @@ impl MemoryPlan {
         for (b, span) in buffers.iter_mut().zip(spans) {
             b.offset = span.start;
         }
-        capacity.required_bytes = self.required;
+        capacity.required_bytes = self.required();
         Ok(())
     }
 }

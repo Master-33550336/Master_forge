@@ -1,4 +1,4 @@
-use super::*;
+use super::{Block, Family, Gate, Limits, Pathway, Space, Variant};
 use Family::{Adapted, Composed, Stock};
 use Pathway::{Primary, Reserve};
 

@@ -1,4 +1,11 @@
-use super::*;
+use super::{
+    super::{MemoryError, OrderMode, PoolLimits, plan_order, plan_state},
+    Input, Node, Region, chain, order, se3, vector,
+};
+use mf_air::v3_types::{
+    Attributes, DType, Dim, Interface, Length, Observation, Port, Reset, Role, Setting, Start,
+    StateLaw, StateLink, Type,
+};
 
 fn limits(alignment: u64, capacity: u64) -> PoolLimits {
     PoolLimits {
@@ -47,7 +54,7 @@ fn both_capacity_and_grant_include_outstanding_charges() {
             },
         )
     };
-    assert_eq!(plan(37, 37, 9).unwrap().required, 37);
+    assert_eq!(plan(37, 37, 9).unwrap().required(), 37);
     assert!(matches!(
         plan(36, 37, 9),
         Err(MemoryError::Grant { required: 37, .. })
@@ -83,7 +90,7 @@ fn no_storage_for_empty_values_and_no_guess_for_open_shapes() {
     assert_eq!(
         plan_state(order.root(), &order, 0, limits(16, 0))
             .unwrap()
-            .required,
+            .required(),
         0
     );
     let mut d = chain(DType::F32, Dim::Length(0));
@@ -128,7 +135,7 @@ fn two_dead_results_in_the_same_round_still_interfere() {
     for (mode, peak) in [(OrderMode::Serial, 24), (OrderMode::Parallel, 36)] {
         let order = plan_order(&d, mode).unwrap();
         let memory = plan_state(order.root(), &order, peak, limits(4, peak)).unwrap();
-        assert_eq!(memory.required, peak);
+        assert_eq!(memory.required(), peak);
         assert_eq!(memory.entry().live_peak, peak);
     }
 }
@@ -170,7 +177,7 @@ fn each_delayed_version_starts_aligned() {
     let memory = plan_state(order.root(), &order, 52, limits(16, 52)).unwrap();
     assert_eq!(memory.entry().parameters[0], 0..36);
     assert_eq!(memory.entry().drafts[0], 48..52);
-    assert_eq!(memory.required, 52);
+    assert_eq!(memory.required(), 52);
 }
 
 #[test]
