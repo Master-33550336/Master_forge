@@ -159,7 +159,7 @@ pub struct Accepted<'a> {
 }
 
 /// Cut only in supplied order. The sink stages complete files and must discard
-/// the attempt on any error. Bound both file and span storage per shard.
+/// the attempt on any error. The file and span storage share one byte limit per shard.
 pub fn write_shards(
     plan: &ShardPlan,
     schema: &SchemaKind,
@@ -183,54 +183,48 @@ pub fn write_shards(
         }
         _ => return Err(ShardError::Contract(Reason::RecordNeedsParquet)),
     };
-    let mut flush = |spans: &mut Vec<RecordSpan>, fragments: &mut Vec<&[u8]>, elements: u64| {
-        let file = if plan.representation == Representation::Parquet {
-            write_parquet(fragments, limit)?
-        } else {
-            let mut file = Vec::new();
-            file.try_reserve_exact(elements as usize * width)
-                .map_err(|_| ShardError::Limit)?;
-            for fragment in fragments.iter() {
-                file.extend_from_slice(fragment);
+    let mut index = 0;
+    let mut offset = 0;
+    while index < accepted.len() {
+        // Count this shard's spans without allocating. A record that crosses
+        // the cut is visited once for each fragment, never once per token.
+        let mut remaining = limit;
+        let mut elements = 0;
+        let mut count = 0;
+        for row in &accepted[index..] {
+            if row.raw.end < row.raw.start {
+                return Err(ShardError::Contract(Reason::WrongRawRange));
             }
-            file
-        };
-        fragments.clear();
-        emit(
-            Shard {
-                representation: plan.representation.clone(),
-                elements,
-                content: *ObjectType::BLOB.id_of(&file).as_bytes(),
-                spans: std::mem::take(spans),
-            },
-            file,
-        )
-    };
-    let mut spans = Vec::new();
-    let mut fragments = Vec::new();
-    let mut remaining = limit;
-    let mut used = 0;
-    for row in accepted {
-        if row.raw.end < row.raw.start {
-            return Err(ShardError::Contract(Reason::WrongRawRange));
-        }
-        if expected.is_some_and(|bytes| bytes != row.payload.len() as u64) {
-            return Err(ShardError::Contract(Reason::TokenCountMismatch));
-        }
-        let elements = (row.payload.len() / width) as u64;
-        let mut offset = 0;
-        // Even an empty row contributes one present span.
-        loop {
-            let length = (plan.max_elements - used).min(elements - offset);
-            if used + length > (limit / width) as u64 {
-                return Err(ShardError::Limit);
+            if expected.is_some_and(|bytes| bytes != row.payload.len() as u64) {
+                return Err(ShardError::Contract(Reason::TokenCountMismatch));
             }
+            let start = if count == 0 { offset } else { 0 };
+            let length = (row.payload.len() / width) as u64 - start;
+            elements += length.min(plan.max_elements - elements);
             remaining = remaining
                 .checked_sub(size_of::<RecordSpan>() + size_of::<&[u8]>())
                 .and_then(|n| n.checked_sub(row.occurrence.split.len()))
                 .ok_or(ShardError::Limit)?;
-            spans.try_reserve(1).map_err(|_| ShardError::Limit)?;
-            fragments.try_reserve(1).map_err(|_| ShardError::Limit)?;
+            count += 1;
+            if elements == plan.max_elements {
+                break;
+            }
+        }
+        if elements > (remaining / width) as u64 {
+            return Err(ShardError::Limit);
+        }
+        let mut spans = Vec::new();
+        let mut fragments = Vec::new();
+        spans
+            .try_reserve_exact(count)
+            .map_err(|_| ShardError::Limit)?;
+        fragments
+            .try_reserve_exact(count)
+            .map_err(|_| ShardError::Limit)?;
+        let mut used = 0;
+        for row in &accepted[index..index + count] {
+            let row_len = (row.payload.len() / width) as u64;
+            let length = (elements - used).min(row_len - offset);
             spans.push(RecordSpan {
                 occurrence: row.occurrence.clone(),
                 raw_start: row.raw.start,
@@ -243,18 +237,31 @@ pub fn write_shards(
                 .push(&row.payload[offset as usize * width..(offset + length) as usize * width]);
             used += length;
             offset += length;
-            if used == plan.max_elements {
-                flush(&mut spans, &mut fragments, used)?;
-                used = 0;
-                remaining = limit;
-            }
-            if offset == elements {
-                break;
+            if offset == row_len {
+                index += 1;
+                offset = 0;
             }
         }
-    }
-    if !spans.is_empty() {
-        flush(&mut spans, &mut fragments, used)?;
+        let file = if plan.representation == Representation::Parquet {
+            write_parquet(&fragments, remaining)?
+        } else {
+            let mut file = Vec::new();
+            file.try_reserve_exact(elements as usize * width)
+                .map_err(|_| ShardError::Limit)?;
+            for fragment in fragments {
+                file.extend_from_slice(fragment);
+            }
+            file
+        };
+        emit(
+            Shard {
+                representation: plan.representation.clone(),
+                elements,
+                content: *ObjectType::BLOB.id_of(&file).as_bytes(),
+                spans,
+            },
+            file,
+        )?;
     }
     Ok(())
 }

@@ -234,3 +234,47 @@ fn refuse_invalid_raw_ranges_and_bound_both_empty_spans_and_token_files() {
     row.raw.end = 4096;
     assert_eq!(check(vec![1024], &[row], 4095), Err(ShardError::Limit));
 }
+
+#[test]
+fn shard_budget_counts_reserved_capacity_and_live_token_bytes() {
+    let plan = ShardPlan {
+        representation: Representation::U16,
+        max_elements: 1,
+        parquet_profile: None,
+    };
+    let kind = SchemaKind::Numeric(Box::new(NumericLayout {
+        dtype: "u16".into(),
+        shape: vec![1],
+    }));
+    let row = Accepted {
+        occurrence: Occurrence {
+            revision: [1; 32],
+            split: "train".into(),
+            ordinal: 0,
+        },
+        raw: 0..2,
+        payload: &[2, 0],
+    };
+    let metadata = size_of::<RecordSpan>() + size_of::<&[u8]>() + row.occurrence.split.len();
+    for limit in [metadata, metadata + 1] {
+        assert_eq!(
+            write_shards(
+                &plan,
+                &kind,
+                std::slice::from_ref(&row),
+                limit,
+                |_, _| panic!("over budget")
+            ),
+            Err(ShardError::Limit)
+        );
+    }
+    let mut calls = 0;
+    write_shards(&plan, &kind, &[row], metadata + 2, |shard, file| {
+        calls += 1;
+        assert_eq!(shard.spans.capacity(), 1);
+        assert_eq!(file, [2, 0]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+}
