@@ -80,12 +80,14 @@ struct Practice {
     refusals: Vec<Reason>,
     expired: bool,
     proven: bool,
+    withdraw_after_proof: bool,
 }
 impl Authority for Practice {
     fn current(&mut self, _: &Permission) -> bool {
         !self.expired
     }
     fn parallel_proven(&mut self, _: &Permission) -> bool {
+        self.expired |= self.withdraw_after_proof;
         self.proven
     }
     fn refused(&mut self, why: Reason) {
@@ -212,3 +214,66 @@ fn no_parallel_delivery_without_proof_or_when_the_copy_does_not_fit() {
 }
 
 mod release;
+
+fn single_load(change: impl FnOnce(&mut InputSlice)) {
+    let mut permit = permission(PredictionMode::S);
+    let span = &mut permit.binding.inputs.0[0];
+    span.start = 2;
+    span.end = 3;
+    let mut load = span.clone();
+    let reader = Reader {
+        limit: 4096,
+        depth: 16,
+    };
+    let mut service = Practice::default();
+    reader
+        .predict(&mut service, &permit, &permit, &[Read::Span(load.clone())])
+        .unwrap();
+    change(&mut load);
+    assert_eq!(
+        reader.predict(&mut service, &permit, &permit, &[Read::Span(load)]),
+        Err(Refused)
+    );
+    assert_eq!(service.refusals, [Reason::Bounds]);
+}
+
+#[test]
+fn a_single_load_from_another_manifest_is_refused_and_logged() {
+    single_load(|s| s.manifest[0] ^= 1);
+}
+
+#[test]
+fn a_single_load_from_another_record_is_refused_and_logged() {
+    single_load(|s| s.record += 1);
+}
+
+#[test]
+fn a_single_load_before_the_view_is_refused_and_logged() {
+    single_load(|s| s.start -= 1);
+}
+
+#[test]
+fn a_single_empty_load_is_refused_and_logged() {
+    single_load(|s| s.end = s.start);
+}
+
+#[test]
+fn withdrawal_during_the_parallel_check_stops_prediction_delivery() {
+    let permit = permission(PredictionMode::WParallel);
+    let reader = Reader {
+        limit: 4096,
+        depth: 16,
+    };
+    let mut service = Practice {
+        proven: true,
+        withdraw_after_proof: true,
+        ..Default::default()
+    };
+    let load = Read::Span(permit.binding.inputs.0[0].clone());
+    assert_eq!(
+        reader.predict(&mut service, &permit, &permit, &[load]),
+        Err(Refused)
+    );
+    assert!(service.expired);
+    assert_eq!(service.refusals, [Reason::Authority]);
+}

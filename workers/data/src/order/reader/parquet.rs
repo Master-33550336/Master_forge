@@ -1,13 +1,17 @@
 //! Read the admitted file in memory. Only the overlap with the requested
 //! window leaves the reader. Offsets exclude page headers and length words.
-use super::{Error, Range, Result, require, reserve};
-use crate::shards::{GROUP, SCHEMA};
+use super::{Error, Range, Result, charge, require, reserve};
+use crate::shards::{GROUP, SCHEMA, metadata_bytes};
 use mf_types::records::Shard;
 use parquet::{
     basic::{Compression, Encoding},
     column::reader::ColumnReader,
     data_type::ByteArray,
-    file::reader::{FileReader, SerializedFileReader},
+    file::{
+        FOOTER_SIZE,
+        metadata::FooterTail,
+        reader::{FileReader, SerializedFileReader},
+    },
     schema::parser::parse_message_type,
 };
 
@@ -20,7 +24,27 @@ pub(super) fn copy(
 ) -> Result<()> {
     let invalid = |_| Error::Invalid("a readable Parquet fragment column");
     let mut value = reserve::<ByteArray>(&mut free, 1)?;
+    // Read the fixed-size tail before asking Parquet to allocate its
+    // schema and row groups. Keep space for the serialized footer and
+    // its decoded form while the column reader is live.
+    let tail = file
+        .last_chunk::<FOOTER_SIZE>()
+        .ok_or(Error::Invalid("a Parquet footer"))?;
+    let footer = FooterTail::try_new(tail)
+        .map_err(invalid)?
+        .metadata_length();
+    require(
+        footer <= file.len() - FOOTER_SIZE,
+        "the Parquet footer length",
+    )?;
+    charge(&mut free, footer)?;
+    let metadata = metadata_bytes(shard.spans.len()).ok_or(Error::Limit)?;
+    charge(&mut free, metadata)?;
+    charge(&mut free, size_of::<ColumnReader>())?;
     let reader = SerializedFileReader::new(bytes::Bytes::from(file)).map_err(invalid)?;
+    if reader.metadata().memory_size() > metadata {
+        return Err(Error::Limit);
+    }
     let meta = reader.metadata().file_metadata();
     require(
         meta.version() == 1

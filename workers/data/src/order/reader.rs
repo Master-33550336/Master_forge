@@ -273,31 +273,46 @@ impl Stream<'_> {
         let mut tokens = base.ok_or(Error::Invalid("a known starting token count"))?;
         require(target != 0 && target >= tokens, "the exact token target")?;
         let mut k = self.issued.k;
-        while tokens < target {
-            let n = self
-                .replay
-                .batch_size()
-                .ok_or(Error::Invalid("a reachable exact token end"))?;
-            for _ in 0..n {
-                let draw = self
-                    .replay
-                    .draw()?
-                    .ok_or(Error::Invalid("a complete batch"))?;
-                tokens = tokens
-                    .checked_add(self.layout(draw)?.3)
-                    .ok_or(Error::Limit)?;
+        require(!self.failed, "a fresh stream after a failed delivery")?;
+        // Replay has already advanced past the pending queue. Only the
+        // issued prefix is included in the caller's starting token count.
+        let last = permitted.iter().copied().max().unwrap_or(k);
+        loop {
+            if tokens == target
+                && permitted.contains(&k)
+                && (k == self.issued.k || writable.contains(&k))
+            {
+                return Ok(k);
+            }
+            // An empty record can leave the same count at a later cut.
+            require(k < last, "a permitted and writable terminal boundary")?;
+            if let Some(batch) = self.pending.pop_front() {
+                tokens = tokens.checked_add(batch.tokens).ok_or(Error::Limit)?;
                 require(
                     tokens <= target,
                     "a token target on a complete batch boundary",
                 )?;
+            } else {
+                let n = self
+                    .replay
+                    .batch_size()
+                    .ok_or(Error::Invalid("a reachable exact token end"))?;
+                for _ in 0..n {
+                    let draw = self
+                        .replay
+                        .draw()?
+                        .ok_or(Error::Invalid("a complete batch"))?;
+                    tokens = tokens
+                        .checked_add(self.layout(draw)?.3)
+                        .ok_or(Error::Limit)?;
+                    require(
+                        tokens <= target,
+                        "a token target on a complete batch boundary",
+                    )?;
+                }
             }
             k += 1;
         }
-        require(
-            permitted.contains(&k) && (k == self.issued.k || writable.contains(&k)),
-            "a permitted and writable terminal boundary",
-        )?;
-        Ok(k)
     }
 
     fn prepare(&mut self) -> Result<Option<Batch>> {

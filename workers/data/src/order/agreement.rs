@@ -19,6 +19,7 @@ struct Plan {
     order: ObjectId,
     initial: Vec<ObjectId>,
     alternatives: Vec<ObjectId>,
+    approvals: Vec<SegmentApproval>,
     seed: u64,
     step_order: ObjectId,
 }
@@ -26,6 +27,18 @@ impl Plan {
     fn read(x: &Value) -> Self {
         let t = &x["trajectory"];
         Self {
+            // The fixture supplies the original decision chain separately
+            // from each segment reopened from a stored cursor.
+            approvals: x["chain"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .map(|s| SegmentApproval {
+                    segment: id(&s["id"]),
+                    rule: id(&x["curriculum"]["rules"][0]),
+                })
+                .collect(),
             program: program(&x["program"]),
             curriculum: curriculum(&x["curriculum"]),
             segments: list(&x["chain"], segment),
@@ -47,6 +60,7 @@ impl Plan {
             order: self.order,
             initial: &self.initial,
             alternatives: &self.alternatives,
+            approvals: &self.approvals,
             seed: self.seed,
             step_order: self.step_order,
             predecessor,

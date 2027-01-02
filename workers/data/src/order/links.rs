@@ -5,12 +5,34 @@ use super::{
 use mf_types::ObjectId;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// From the controller's verified decision history. The segment ID
+/// binds the branch, decision, revision, predecessor cut and exact suffix.
+#[derive(Clone, Copy)]
+pub struct SegmentApproval {
+    pub rule: ObjectId,
+    pub segment: ObjectId,
+}
+
+fn approved(
+    curriculum: &super::Curriculum,
+    approvals: &[SegmentApproval],
+    id: ObjectId,
+) -> Result<()> {
+    require(
+        approvals
+            .iter()
+            .any(|a| a.segment == id && curriculum.rules.binary_search(&a.rule).is_ok()),
+        "the approved segment and its permitted rule",
+    )
+}
+
 /// Order fields resolved from the trajectory, its step plan and cut history.
 /// These comparisons do not authorize a branch or a cut.
 pub struct OrderLinks<'a> {
     pub order: ObjectId,
     pub initial: &'a [ObjectId],
     pub alternatives: &'a [ObjectId],
+    pub approvals: &'a [SegmentApproval],
     pub seed: u64,
     pub step_order: ObjectId,
     pub predecessor: Boundary,
@@ -27,6 +49,7 @@ pub use replay::{Draw, Replay};
 pub struct VerifiedOrder<'a> {
     pub(super) program: &'a OrderProgram,
     curriculum: &'a super::Curriculum,
+    approvals: &'a [SegmentApproval],
     segments: Vec<&'a Segment>,
     pub(super) cursor: &'a OrderCursor,
     prefix: Prefix,
@@ -51,7 +74,7 @@ impl VerifiedOrder<'_> {
     }
 }
 
-impl OrderLinks<'_> {
+impl<'links> OrderLinks<'links> {
     /// Recompute all counters for a stored cursor, including components
     /// absent from the current segment. No prefetch state enters the prefix.
     pub fn check(
@@ -73,7 +96,10 @@ impl OrderLinks<'_> {
         chain: &'a [OrderRecord],
         cursor: &'a OrderRecord,
         limit: usize,
-    ) -> Result<VerifiedOrder<'a>> {
+    ) -> Result<VerifiedOrder<'a>>
+    where
+        'links: 'a,
+    {
         let (OrderRecord::Program(p), OrderRecord::Curriculum(c), OrderRecord::Cursor(at)) =
             (program, curriculum, cursor)
         else {
@@ -123,6 +149,7 @@ impl OrderLinks<'_> {
                 "segment predecessor",
             )?;
             if let Some(d) = s.decision {
+                approved(c, self.approvals, at.chain[n])?;
                 require(decisions.insert(d), "a distinct decision per change")?;
             }
             let end = match chain.get(n + 1) {
@@ -141,6 +168,7 @@ impl OrderLinks<'_> {
         Ok(VerifiedOrder {
             program: p,
             curriculum: c,
+            approvals: self.approvals,
             segments,
             cursor: at,
             prefix,
@@ -259,6 +287,7 @@ impl VerifiedOrder<'_> {
                 && s.boundary == self.cursor.k,
             "the decision's cut and effective boundary",
         )?;
+        approved(self.curriculum, self.approvals, id)?;
         if self.cursor.chain.last() == Some(&id) {
             return Ok(OrderRecord::Cursor(self.cursor.clone()));
         }

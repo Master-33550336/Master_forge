@@ -105,6 +105,7 @@ pub(super) fn partial(x: &Value) -> &'static str {
     let links = OrderLinks {
         order,
         initial: &[segment],
+        approvals: Default::default(),
         alternatives: &[],
         seed,
         step_order: order,

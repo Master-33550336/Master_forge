@@ -199,6 +199,15 @@ impl<'a> Rows<'a> {
                 payload,
             });
         }
+        // Keep the writer buffers apart from retained files for the
+        // entire collection, then release them before encoding the manifest.
+        let buffers =
+            if spec.shard_plan.representation == Representation::Parquet && !rows.is_empty() {
+                crate::shards::WRITER_BUFFERS
+            } else {
+                0
+            };
+        charge(&mut out.free, buffers)?;
         let mut shards = Vec::new();
         write_with_budget(&spec.shard_plan, schema, &rows, out.free, |shard, bytes| {
             slot(&mut shards, &mut out.free).map_err(|_| ShardError::Limit)?;
@@ -217,6 +226,7 @@ impl<'a> Rows<'a> {
             Ok(out.free)
         })
         .map_err(|e| e.to_string())?;
+        out.free += buffers;
         Ok(shards)
     }
 }

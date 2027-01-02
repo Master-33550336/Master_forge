@@ -6,7 +6,7 @@ mod reader;
 mod tickets;
 pub use reader::{Batch, ReaderLimits, ReaderManifest, Receipt, Stream, StreamAccess, Visit};
 mod windows;
-pub use links::{Draw, OrderLinks, OrderLock, Playback, Replay, VerifiedOrder};
+pub use links::{Draw, OrderLinks, OrderLock, Playback, Replay, SegmentApproval, VerifiedOrder};
 use mf_types::{ObjectId, ObjectType};
 use std::{collections::BTreeMap, fmt};
 pub use windows::Starts;

@@ -1,6 +1,6 @@
 //! Deterministic positions only. This is not a shard access handle.
 use super::{Tickets, VerifiedOrder};
-use crate::order::{Error, Permutation, Result, Stage, require};
+use crate::order::{Error, Permutation, Reset, Result, Stage, require};
 use mf_types::{ObjectId, ObjectType, records::ComponentPopulation};
 use sha2::{Digest, Sha256};
 
@@ -90,6 +90,10 @@ impl VerifiedOrder<'_> {
             "one population per assigned component",
         )?;
         let seed = (self.program.permutation == Permutation::Shuffled).then_some(self.cursor.seed);
+        require(
+            seed.is_none() || self.program.reset == Reset::PerUnit,
+            "sequential order for units sharing carried state",
+        )?;
         let segment = self
             .segments
             .last()

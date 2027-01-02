@@ -245,8 +245,12 @@ fn linked(rows: &[Value], change: Option<&Value>) -> [OrderRecord; 5] {
 }
 
 fn check_links(context: &Value, records: &[OrderRecord; 5]) -> Result<(), mf_data::order::Error> {
-    use mf_data::order::OrderLinks;
+    use mf_data::order::{OrderLinks, SegmentApproval};
     OrderLinks {
+        approvals: &[SegmentApproval {
+            rule: id(&context["alternatives"][0]),
+            segment: records[3].id(4096)?,
+        }],
         order: id(&context["order"]),
         initial: &list(&context["segments"], id),
         alternatives: &list(&context["alternatives"], id),
@@ -377,7 +381,7 @@ fn verify_relinked(
     segments: &[OrderRecord],
     c: &OrderCursor,
 ) -> Result<(), mf_data::order::Error> {
-    use mf_data::order::OrderLinks;
+    use mf_data::order::{OrderLinks, SegmentApproval};
     let mut c = c.clone();
     c.chain.clear();
     let mut segments = segments.to_vec();
@@ -398,6 +402,12 @@ fn verify_relinked(
     OrderLinks {
         order: c.program,
         initial: &initial,
+        approvals: &c
+            .chain
+            .iter()
+            .skip(1)
+            .map(|&segment| SegmentApproval { rule, segment })
+            .collect::<Vec<_>>(),
         alternatives: &[rule],
         seed: c.seed,
         step_order: c.program,

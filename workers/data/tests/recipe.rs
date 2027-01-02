@@ -622,6 +622,40 @@ mod materialise {
     }
 
     #[test]
+    fn retained_text_and_parquet_work_buffers_share_the_worker_limit() {
+        let v = cases().find(|v| v["case"] == "crlf").unwrap();
+        let (mut spec, mut files) = job(&v);
+        spec.shard_plan.max_elements = 2 << 20;
+        let source = &mut spec.sources.0[0];
+        let mut row = vec![b'x'; 256 * 1024];
+        row.extend_from_slice(b"\r\n");
+        let data = row.repeat(4);
+        source.content = id(&data);
+        files.insert("source.0".into(), data);
+        let order = SuppliedOrder {
+            occurrences: (0..4)
+                .map(|ordinal| Occurrence {
+                    ordinal,
+                    revision: source.revision,
+                    split: source.split.clone(),
+                })
+                .collect(),
+        }
+        .encode(65536, 32)
+        .unwrap();
+        spec.supplied_order = id(&order);
+        files.insert("supplied_order".into(), order);
+        let output = prepare(&spec, &files, 16 << 20).unwrap();
+        let manifest = DataManifest::decode(&output[DataManifest::NAME], 65536, 32).unwrap();
+        assert_eq!(manifest.validation.accepted, 4);
+        assert_eq!(manifest.shards.len(), 1);
+        match prepare(&spec, &files, 2560 * 1024) {
+            Ok(_) => panic!("accepted the file without room for work buffers"),
+            Err(why) => assert!(why.contains("budget"), "{why}"),
+        }
+    }
+
+    #[test]
     fn materialised_candidates_match_independent_reports_keys_and_counts() {
         let mut checked = 0;
         for v in cases().filter(|v| v["check"] == "source" && v["disposition"] != "Refused") {

@@ -187,3 +187,40 @@ fn exact_end_needs_known_prefix_and_writable_advance_only() {
     assert!(next(Some(14), 13, &[1], &[1]).is_err());
     assert!(next(Some(u64::MAX - 1), u64::MAX, &[2], &[2]).is_err());
 }
+
+#[test]
+fn exact_end_counts_the_prefetched_batch_after_one_delivery() {
+    let row = cases().find(|r| r["case"] == "fixed").unwrap();
+    let x = &row["inputs"];
+    let plan = Plan::read(x);
+    let at = cursor(&x["cursor"]);
+    let verified = plan
+        .verify(&at, 1, Boundary::Zero, ObjectId::from_bytes([0; 32]))
+        .unwrap();
+    let sources = evidence(x).unwrap();
+    let rows = sources.iter().map(rows).collect::<Vec<_>>();
+    let inventory = inventory(&sources, &rows);
+    let inputs = pools(x, &plan.segments);
+    let req = request(x, &at);
+    for prefetch in 2..=4 {
+        let end = |target| {
+            let mut access = Access::new(x);
+            let mut stream = verified
+                .open_stream(
+                    &req,
+                    &inputs,
+                    &inventory,
+                    ReaderLimits {
+                        prefetch,
+                        ..limits()
+                    },
+                    &mut access,
+                )
+                .unwrap();
+            let first = stream.deliver().unwrap().unwrap();
+            stream.exact_end(Some(first.tokens()), target, &[2], &[2])
+        };
+        assert!(end(31).is_err());
+        assert_eq!(end(29), Ok(2));
+    }
+}

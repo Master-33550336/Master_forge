@@ -1,6 +1,6 @@
 use mf_data::order::{
     Boundary, Bounds, Component, Curriculum, OrderCursor, OrderLinks, OrderProgram, OrderRecord,
-    Permutation, Reset, Segment, Stage, Tail, Unit, Window,
+    Permutation, Reset, Segment, SegmentApproval, Stage, Tail, Unit, Window,
 };
 use mf_types::{
     ObjectId, ObjectType,
@@ -39,6 +39,7 @@ struct Plan {
     program: OrderRecord,
     curriculum: OrderRecord,
     chain: Vec<OrderRecord>,
+    approvals: Vec<SegmentApproval>,
     cursor: OrderRecord,
 }
 impl Plan {
@@ -95,6 +96,7 @@ impl Plan {
             program,
             curriculum,
             chain: vec![segment],
+            approvals: vec![],
             cursor,
         }
     }
@@ -115,6 +117,7 @@ impl Plan {
             order: t.order,
             initial: &t.segments,
             alternatives: &t.rules,
+            approvals: &self.approvals,
             seed: c.seed,
             step_order: t.order,
             predecessor: Boundary::Zero,
@@ -148,6 +151,10 @@ impl Plan {
         c.k = consumed.iter().sum();
         c.i = c.k;
         c.counters = vec![(0, consumed[0], 0), (1, consumed[1], 0)];
+        self.approvals.push(SegmentApproval {
+            rule: id(3),
+            segment: segment.id(LIMIT).unwrap(),
+        });
         self.chain.push(segment);
     }
 }
@@ -258,6 +265,8 @@ impl Plan {
                 panic!()
             };
             c.segments[0] = digest;
+        } else {
+            self.approvals[index - 1].segment = digest;
         }
     }
 }
@@ -473,7 +482,11 @@ fn a_new_segment_must_start_at_the_verified_cut_even_with_equal_counters() {
     let pools = [pool(&[1]), pool(&[2])];
     let mut plan = Plan::new(&pools, vec![1, 1], Permutation::Sequential);
     plan.branch(vec![1, 1], 10, [8, 8]);
-    let mut proposal = plan.chain.pop().unwrap();
+    let mut proposal = plan.chain[1].clone();
+    let original = plan.approvals[0];
+    plan.edit(1, |s| s.predecessor_cut = Some(id(5)));
+    plan.approvals.push(original);
+    plan.chain.pop();
     plan.cursor().chain.pop();
     let order = plan.checked();
     // Both the request and segment name cut 6, but the verified cut is 5.
@@ -487,4 +500,160 @@ fn a_new_segment_must_start_at_the_verified_cut_even_with_equal_counters() {
     };
     assert_eq!(after.boundary, Boundary::CommittedCut(id(5)));
     assert_eq!(after.chain.last(), Some(&proposal.id(LIMIT).unwrap()));
+}
+
+fn without_rules() -> Plan {
+    let mut plan = Plan::new(
+        &[pool(&[1]), pool(&[2])],
+        vec![1, 1],
+        Permutation::Sequential,
+    );
+    plan.branch(vec![1, 1], 10, [8, 8]);
+    plan.edit(1, |s| s.predecessor_cut = Some(id(5)));
+    let OrderRecord::Curriculum(c) = &mut plan.curriculum else {
+        panic!()
+    };
+    c.rules.clear();
+    plan
+}
+
+#[test]
+fn no_branch_activation_without_an_approved_rule() {
+    let mut plan = without_rules();
+    let next = plan.chain.pop().unwrap();
+    plan.cursor().chain.pop();
+    assert!(plan.checked().activate(&next, id(5), LIMIT).is_err());
+}
+
+#[test]
+fn no_branch_reopen_without_an_approved_rule() {
+    let plan = without_rules();
+    let OrderRecord::Curriculum(c) = &plan.curriculum else {
+        panic!()
+    };
+    let links = OrderLinks {
+        order: c.order,
+        initial: &c.segments,
+        alternatives: &[],
+        approvals: &plan.approvals,
+        seed: 11,
+        step_order: c.order,
+        predecessor: Boundary::Zero,
+        current_cut: id(7),
+    };
+    assert!(
+        links
+            .verify(
+                &plan.program,
+                &plan.curriculum,
+                &plan.chain,
+                &plan.cursor,
+                LIMIT
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn carried_windows_cannot_be_shuffled_between_steps() {
+    let mut source = pool(&[0, 1, 2]);
+    source.population.truncate(3);
+    for (i, entry) in source.population.iter_mut().enumerate() {
+        entry.occurrence.ordinal = 0;
+        entry.start = i as u64;
+    }
+    let pools = [source];
+    for permutation in [Permutation::Shuffled, Permutation::Sequential] {
+        let mut plan = Plan::new(&pools, vec![1], permutation);
+        let OrderRecord::Program(p) = &mut plan.program else {
+            panic!()
+        };
+        p.reset = Reset::Carried;
+        p.unit = Unit::Window(Window {
+            length: 1,
+            stride: 1,
+            context: 0,
+            horizon: 1,
+            alignment: 1,
+            scored: vec![0],
+            tail: Tail::Drop,
+        });
+        let order = plan.program.id(LIMIT).unwrap();
+        let OrderRecord::Curriculum(c) = &mut plan.curriculum else {
+            panic!()
+        };
+        c.order = order;
+        plan.cursor().program = order;
+        plan.cursor().carry = Some(id(4));
+        plan.edit(0, |s| s.program = order);
+        let verified = plan.checked();
+        let result = verified.replay(&pools, LIMIT, 8, 120);
+        if permutation == Permutation::Shuffled {
+            assert!(matches!(
+                result,
+                Err(mf_data::order::Error::Invalid(
+                    "sequential order for units sharing carried state"
+                ))
+            ));
+        } else {
+            let mut replay = result.unwrap();
+            let items = [(); 3].map(|_| replay.draw().unwrap().unwrap().item);
+            assert_eq!(items, [0, 1, 2]);
+        }
+    }
+}
+
+#[test]
+fn a_rule_does_not_approve_a_changed_branch_or_decision() {
+    let mut plan = Plan::new(
+        &[pool(&[1]), pool(&[2])],
+        vec![1, 1],
+        Permutation::Sequential,
+    );
+    plan.branch(vec![1, 1], 10, [8, 8]);
+    plan.edit(1, |s| s.predecessor_cut = Some(id(5)));
+    let approved = plan.chain.pop().unwrap();
+    plan.cursor().chain.pop();
+    let order = plan.checked();
+    let after = order.activate(&approved, id(5), LIMIT).unwrap();
+    let OrderRecord::Curriculum(c) = &plan.curriculum else {
+        panic!()
+    };
+    let links = OrderLinks {
+        order: c.order,
+        initial: &c.segments,
+        alternatives: &c.rules,
+        approvals: &plan.approvals,
+        seed: 11,
+        step_order: c.order,
+        predecessor: Boundary::CommittedCut(id(5)),
+        current_cut: id(7),
+    };
+    let reopen = |entry: &OrderRecord| {
+        let OrderRecord::Cursor(mut cursor) = after.clone() else {
+            panic!()
+        };
+        cursor.chain[1] = entry.id(LIMIT).unwrap();
+        links.check(
+            &plan.program,
+            &plan.curriculum,
+            &[plan.chain[0].clone(), entry.clone()],
+            &OrderRecord::Cursor(cursor),
+            LIMIT,
+        )
+    };
+    reopen(&approved).unwrap();
+    for change_branch in [true, false] {
+        let mut changed = approved.clone();
+        let OrderRecord::Segment(s) = &mut changed else {
+            panic!()
+        };
+        if change_branch {
+            s.branch += 1;
+        } else {
+            s.decision = Some(id(11));
+        }
+        assert!(order.activate(&changed, id(5), LIMIT).is_err());
+        assert!(reopen(&changed).is_err());
+    }
 }

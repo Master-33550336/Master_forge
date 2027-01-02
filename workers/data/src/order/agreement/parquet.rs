@@ -22,7 +22,15 @@ impl StreamAccess for Files {
     }
 }
 
-fn run(x: &Value, wrong_length: bool) {
+enum Check {
+    Read,
+    WrongLength,
+    EmptyEnd,
+    Metadata,
+}
+
+fn run(x: &Value, check: Check) {
+    let wrong_length = matches!(check, Check::WrongLength);
     let spec = ManifestSpec::decode(&bytes(&x["spec_hex"]), LIMIT, DEPTH).unwrap();
     let width = match spec.shard_plan.representation {
         Representation::U16 => 2,
@@ -177,6 +185,7 @@ fn run(x: &Value, wrong_length: bool) {
         segments: vec![segment],
         order,
         initial,
+        approvals: Default::default(),
         alternatives: vec![],
         seed: 1,
         step_order: order,
@@ -191,6 +200,33 @@ fn run(x: &Value, wrong_length: bool) {
         cursor: *at.id(LIMIT).unwrap().as_bytes(),
         authority: [3; 16],
     };
+    if matches!(check, Check::EmptyEnd) {
+        assert_eq!(
+            measured.iter().map(|r| r.elements).collect::<Vec<_>>(),
+            [2, 0]
+        );
+        let stream = verified
+            .open_stream(&req, &inputs, &inventory, limits(), &mut files)
+            .unwrap();
+        assert_eq!(stream.exact_end(Some(0), 2, &[2], &[2]), Ok(2));
+        return;
+    }
+    if matches!(check, Check::Metadata) {
+        assert_eq!(width, 1);
+        assert_eq!(units, 1);
+        let mut small = limits();
+        small.bytes = size_of::<Batch>() * small.prefetch
+            + size_of::<Visit>()
+            + data[0].len()
+            + files.0[&ObjectId::from_bytes(manifest.shards[0].content)].len()
+            + size_of::<::parquet::data_type::ByteArray>();
+        let mut stream = verified
+            .open_stream(&req, &inputs, &inventory, small, &mut files)
+            .unwrap();
+        assert!(matches!(stream.deliver(), Err(Error::Limit)));
+        assert_eq!(stream.issued_cursor(), at);
+        return;
+    }
     let mut stream = verified
         .open_stream(&req, &inputs, &inventory, limits(), &mut files)
         .unwrap();
@@ -237,10 +273,28 @@ fn read_normalized_fragments_including_empty_and_split_rows() {
     {
         let row: Value = serde_json::from_str(line).unwrap();
         if row["check"] == "shard_plan" && row["disposition"] == "Accepted" {
-            run(&row["inputs"], false);
-            run(&row["inputs"], true);
+            run(&row["inputs"], Check::Read);
+            run(&row["inputs"], Check::WrongLength);
             cases += 1;
         }
     }
     assert_eq!(cases, 9);
+}
+
+fn example(case: &str) -> Value {
+    include_str!("../../../../../schemas/contracts/vectors/shard-plan-admission.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["case"] == case && row["disposition"] == "Accepted")
+        .unwrap()
+}
+
+#[test]
+fn exact_end_can_advance_over_an_empty_record_to_a_permitted_cut() {
+    run(&example("empty_after_full")["inputs"], Check::EmptyEnd);
+}
+
+#[test]
+fn a_file_and_one_value_leave_no_room_for_parquet_metadata() {
+    run(&example("only_empty")["inputs"], Check::Metadata);
 }

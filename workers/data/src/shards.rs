@@ -11,10 +11,14 @@ use parquet::{
     basic::{Compression, Encoding},
     data_type::{ByteArray, ByteArrayType},
     file::{
+        metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData},
         properties::{EnabledStatistics, WriterProperties, WriterVersion},
         writer::SerializedFileWriter,
     },
-    schema::parser::parse_message_type,
+    schema::{
+        parser::parse_message_type,
+        types::{ColumnDescriptor, SchemaDescriptor, Type},
+    },
 };
 use std::{
     fmt,
@@ -74,6 +78,48 @@ impl Write for Output {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+// The pinned writer uses a default 8 KiB BufWriter and the plain
+// encoder starts with a 256-byte bit writer, even for binary columns.
+pub(crate) const WRITER_BUFFERS: usize = 8192 + 256 + size_of::<WriterProperties>();
+
+// The profile has one root and one binary column. Allow both the
+// in-progress and completed metadata while the footer is converted.
+pub(crate) fn metadata_bytes(n: usize) -> Option<usize> {
+    let schema = size_of::<ParquetMetaData>()
+        + size_of::<SchemaDescriptor>()
+        + size_of::<ColumnDescriptor>()
+        + 2 * size_of::<Type>()
+        + SCHEMA.len();
+    n.div_ceil(GROUP)
+        .checked_mul(size_of::<RowGroupMetaData>() + size_of::<ColumnChunkMetaData>())?
+        .checked_add(schema)?
+        .checked_mul(2)
+}
+
+// Only one group is written at a time. ByteArray owns a copy of each
+// fragment. A plain page can span the whole group, with spare Vec
+// capacity, and the V1 writer copies it before dropping the encoder bytes.
+fn budgeted_file(rows: &[&[u8]], limit: usize) -> Result<Vec<u8>, ShardError> {
+    let mut peak = 0;
+    for group in rows.chunks(GROUP) {
+        let mut work = group.len() * size_of::<ByteArray>();
+        for row in group {
+            let plain = row.len().checked_add(4).ok_or(ShardError::Limit)?;
+            work = plain
+                .checked_mul(3)
+                .and_then(|n| n.checked_add(row.len()))
+                .and_then(|n| n.checked_add(work))
+                .ok_or(ShardError::Limit)?;
+        }
+        peak = peak.max(work);
+    }
+    let file = limit
+        .checked_sub(peak)
+        .and_then(|n| n.checked_sub(metadata_bytes(rows.len())?))
+        .ok_or(ShardError::Limit)?;
+    write_parquet(rows, file)
 }
 
 /// Write one normalized fragment per span. The limit includes page headers,
@@ -258,7 +304,7 @@ pub(crate) fn write_with_budget(
             }
         }
         let file = if plan.representation == Representation::Parquet {
-            write_parquet(&fragments, remaining)?
+            budgeted_file(&fragments, remaining)?
         } else {
             let mut file = Vec::new();
             file.try_reserve_exact(elements as usize * width)
@@ -299,9 +345,10 @@ pub fn check_parquet_spans(
         }
         let mut position = 0u64;
         let mut fragments = Vec::new();
-        if shard.spans.len() > limit / 4 {
-            return Err(ShardError::Limit);
-        }
+        let remaining = limit
+            .checked_sub(WRITER_BUFFERS)
+            .and_then(|n| n.checked_sub(shard.spans.len().checked_mul(size_of::<&[u8]>())?))
+            .ok_or(ShardError::Limit)?;
         fragments
             .try_reserve_exact(shard.spans.len())
             .map_err(|_| ShardError::Limit)?;
@@ -330,7 +377,7 @@ pub fn check_parquet_spans(
         if position != shard.elements {
             return Err(ShardError::Span);
         }
-        let file = write_parquet(&fragments, limit)?;
+        let file = budgeted_file(&fragments, remaining)?;
         if ObjectType::BLOB.id_of(&file).as_bytes() != &shard.content {
             return Err(ShardError::Span);
         }

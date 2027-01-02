@@ -31,6 +31,8 @@ struct Store {
     stored: Vec<Capture>,
     linked: Vec<Binding>,
     releases: usize,
+    withdraw_at_storage: bool,
+    withdraw_at_copy: bool,
 }
 impl Authority for Store {
     fn current(&mut self, _: &Permission) -> bool {
@@ -48,12 +50,14 @@ impl Commitments for Store {
         self.calls.iter().find(|c| c.lane == binding.lane).cloned()
     }
     fn stored(&mut self, key: ObjectId) -> Option<Capture> {
+        self.practice.expired |= self.withdraw_at_storage;
         self.stored.iter().find(|c| id(c) == key).cloned()
     }
     fn sharing(&mut self, _: &Permission) -> Option<Vec<Binding>> {
         Some(self.linked.clone())
     }
     fn targets(&mut self, _: &Permission, _: ObjectId) -> Option<NonEmpty<PredictionValue>> {
+        self.practice.expired |= self.withdraw_at_copy;
         self.releases += 1;
         Some(NonEmpty(vec![value(8)]))
     }
@@ -151,4 +155,38 @@ fn each_prediction_sharing_a_target_has_its_own_state_ports() {
         ..Store::default()
     };
     assert!(reopen().loss(&mut store, &p, key).is_ok());
+}
+
+fn withdrawn_loss(mut store: Store, expected_copies: usize) {
+    let permit = permission(PredictionMode::S);
+    let capture = completed(&permit);
+    let key = id(&capture);
+    store.calls.push(capture.clone());
+    store.stored.push(capture);
+    assert_eq!(reopen().loss(&mut store, &permit, key), Err(Refused));
+    assert!(store.practice.expired);
+    assert_eq!(store.practice.refusals, [Reason::Authority]);
+    assert_eq!(store.releases, expected_copies);
+}
+
+#[test]
+fn withdrawal_at_storage_stops_the_target_read() {
+    withdrawn_loss(
+        Store {
+            withdraw_at_storage: true,
+            ..Default::default()
+        },
+        0,
+    );
+}
+
+#[test]
+fn withdrawal_during_target_copy_stops_loss_delivery() {
+    withdrawn_loss(
+        Store {
+            withdraw_at_copy: true,
+            ..Default::default()
+        },
+        1,
+    );
 }
