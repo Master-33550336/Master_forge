@@ -354,6 +354,15 @@ impl Number {
                 return Err(Error::NonFinite);
             }
         }
+        Self::write_numeric(name, shape, limit, |out| out.put(words))
+    }
+
+    fn write_numeric(
+        name: &str,
+        shape: &[u64],
+        limit: usize,
+        write: impl FnOnce(&mut Tuple) -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
         let mut out = Tuple::start(4, limit)?;
         out.field(b"numeric/1")?;
         out.field(name.as_bytes())?;
@@ -364,7 +373,7 @@ impl Number {
             }
             Ok(())
         })?;
-        out.field(words)?;
+        out.nested(write)?;
         Ok(out.finish())
     }
 }
@@ -496,33 +505,27 @@ impl WineCsv {
     }
 
     pub fn encode(&self, row: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-        let size = self
-            .columns
-            .checked_mul(8)
-            .filter(|&n| n <= limit)
-            .ok_or(Error::Limit)?;
-        let mut words = Vec::new();
-        words.try_reserve_exact(size).map_err(|_| Error::Limit)?;
-        let mut values = std::str::from_utf8(row)
-            .map_err(|_| Error::MalformedText)?
-            .split(';');
-        for _ in 0..self.columns {
-            let decimal = values.next().ok_or(Error::FieldCount)?;
-            let value = decimal.parse::<f64>().map_err(|_| Error::Decimal)?;
-            if !value.is_finite() {
-                return Err(Error::NonFinite);
+        // Emit into the final numeric payload. A separate words buffer
+        // would keep two complete arrays live beside the source frame.
+        let shape = [self.columns as u64];
+        let (name, _) = Number::F64.layout(&shape)?;
+        Number::write_numeric(name, &shape, limit, |out| {
+            let mut values = std::str::from_utf8(row)
+                .map_err(|_| Error::MalformedText)?
+                .split(';');
+            for _ in 0..self.columns {
+                let decimal = values.next().ok_or(Error::FieldCount)?;
+                let value = decimal.parse::<f64>().map_err(|_| Error::Decimal)?;
+                if !value.is_finite() {
+                    return Err(Error::NonFinite);
+                }
+                out.put(&value.to_le_bytes())?;
             }
-            words.extend_from_slice(&value.to_le_bytes());
-        }
-        if values.next().is_some() {
-            return Err(Error::FieldCount);
-        }
-        Number::F64.encode(
-            &[self.columns as u64],
-            &words,
-            true,
-            limit - words.capacity(),
-        )
+            if values.next().is_some() {
+                return Err(Error::FieldCount);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -585,7 +588,8 @@ pub fn scan(
     limit: usize,
     mut emit: impl FnMut(Prepared<'_>) -> Result<(), Error>,
 ) -> Result<Scan, Error> {
-    scan_with_budget(input, decoder, &mut { limit }, |row, _| emit(row))
+    let mut free = limit;
+    scan_with_budget(input, decoder, &mut free, |row, _| emit(row))
 }
 
 /// The sink deducts retained allocations from the space left while the

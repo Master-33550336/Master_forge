@@ -283,7 +283,12 @@ fn csv_temporaries_share_the_frame_allowance() {
         names: &refs,
         expected: layout,
     };
-    let csv = format!("{}\n{}", names.join(";"), ["1"; 64].join(";"));
+    // Direct encoding fits with a short row. An equally wide numeric
+    // array cannot fit with a larger live CSV frame at the same limit.
+    let short = format!("{}\n{}", names.join(";"), ["1"; 64].join(";"));
+    let csv = format!("{}\n{}", names.join(";"), ["1.00000"; 64].join(";"));
+    let complete = scan(short.as_bytes(), wine, 1000, |_| Ok(())).unwrap();
+    assert_eq!(complete.totals.accepted, 1);
     assert!(matches!(
         scan(csv.as_bytes(), wine, 1000, |_| Ok(())),
         Err(Error::Limit)
