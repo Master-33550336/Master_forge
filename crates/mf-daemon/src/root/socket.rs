@@ -86,6 +86,13 @@ pub(super) async fn listen(
     let uid = UnixStream::pair()?.0.peer_cred()?.uid();
     let directory = lock_directory(folder, uid)?;
     let path = folder.join(SOCKET);
+    // The staging name is shorter than the address clients use.
+    std::os::unix::net::SocketAddr::from_pathname(&path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The socket address is too long. Choose a shorter data directory path",
+        )
+    })?;
     // A refused connection alone may be between bind and listen. Only
     // recover a socket published with our private second link.
     if let Ok(old) = fs::symlink_metadata(&path) {
@@ -227,6 +234,41 @@ impl AsyncWrite for Connection {
 mod tests {
     use super::*;
     use std::os::unix::fs::{FileTypeExt, symlink};
+
+    #[test]
+    fn published_socket_must_fit_the_platform_address() {
+        use std::os::unix::net::SocketAddr;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = super::super::test_directory("length");
+            let mut name = String::from("a");
+            while SocketAddr::from_pathname(root.join(&name).join(SOCKET)).is_ok() {
+                name.push('a');
+            }
+            let long = root.join(&name);
+            name.pop();
+            let short = root.join(name);
+            for path in [&short, &long] {
+                fs::create_dir(path).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let limits = Limits::default();
+            let (endpoint, incoming) = listen(&short, limits).await.unwrap();
+            let client = UnixStream::connect(short.join(SOCKET)).await.unwrap();
+            drop((client, incoming, endpoint));
+            assert!(SocketAddr::from_pathname(long.join(".mf00000000")).is_ok());
+            let Err(error) = listen(&long, limits).await else {
+                panic!("unconnectable socket published");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("shorter"));
+            assert_eq!(fs::read_dir(long).unwrap().count(), 0);
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
 
     #[test]
     fn account_and_data_locks_are_independent() {
