@@ -338,3 +338,6 @@ impl Approvals {
 
 mod writer;
 pub use writer::{Input, Node, Program, Region};
+
+#[cfg(test)]
+mod replay;
