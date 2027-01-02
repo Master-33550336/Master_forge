@@ -1,0 +1,14 @@
+version = 1
+
+# README digest = f1a5719877e256f4d3230295c1cebf3c059be9a7264f534b0e6bf3523cccb04c
+# See adoption/README.md. Wire names for the standalone records:
+# PreviewRecord = Preview@1
+# ConsentRecord = Consent@1
+# Preserve the unversioned tuples in project.toml.
+[record]
+DirectoryIdentity = "platform:DirectoryPlatform device:u64 file:u64"
+PreviewRecord = "directory:DirectoryGrant manifest:?digest proposed:Project changes:*text collisions:*text"
+ConsentRecord = "preview:digest grants:%handle create_manifest:bool"
+
+[sum]
+DirectoryPlatform = "Unix Windows"

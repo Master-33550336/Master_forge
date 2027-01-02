@@ -98,6 +98,10 @@ def samples(t, hashes, path):
         return comparison_requests(hashes)
     if t == 'Arithmetic':
         path = t
+    if t == 'DirectoryIdentity':
+        # Only the platform tag differs, including for high-bit file IDs.
+        return [dict(platform=[platform], device=0xf1234567, file=0xfedcba9889abcdef)
+                for platform in ('Unix', 'Windows')]
     if t == 'Codec':
         return [{'name': r + '@1', 'schema': '0x' + hashes[FAMILY[r]].hex()}
                 for r in ('WorkerEffect', 'WorkerContinuation')]

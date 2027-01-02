@@ -29,6 +29,10 @@ def defects(t, v, path):
         yield 'version', 'version', frame([header[:-1] + b'2', *parts[1:]])
         if t == 'QuarantineShard':
             yield 'table_name', 'version', frame([b'QuarantineShard@1', *parts[1:]])
+        if t in ('PreviewRecord', 'ConsentRecord'):
+            yield 'table_name', 'version', frame([(t + '@1').encode(), *parts[1:]])
+            yield 'unversioned', 'version', frame(parts[1:])
+            yield 'wrapped', 'field count', frame([header, frame(parts[1:])])
         if not path:
             raw = frame(parts)
             yield 'missing', 'field count', frame(parts[:-1])

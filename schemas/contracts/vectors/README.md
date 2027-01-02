@@ -36,6 +36,31 @@ expected failure. Readers need no particular diagnostic wording.
 The reader checks framing, coverage, scalars and local Decode rules.
 Opaque fields use synthetic data. Decode alone establishes no authority.
 
+## adoption-admission.jsonl
+
+Run the named `check` on `inputs`. Compare `disposition` and the fields in
+`expected`. Fields ending in `_hex` are bytes in plain hex. IDs start with
+`0x`. Hash the length-prefixed tag `mf-object/1 blob` and length-prefixed
+record bytes with plain BLAKE3. Lengths are u64 little endian, with no
+tuple count. PreviewRecord and ConsentRecord have wire names Preview@1
+and Consent@1. The Preview and Consent tuples keep their original bytes.
+
+* `directory` supplies synthetic observations from the daemon. Assume a
+  verified peer and session unless stated otherwise. For a retained
+  handle compare the fresh ID with `retained_id`. Neither the handle
+  kind nor the observations come from a client record.
+* `binding` starts with the same live, approved scope as `unchanged`.
+  Decode `live_directory_hex` as DirectoryGrant and `identity_hex` as
+  DirectoryIdentity. Check the standalone preview and consent, approval
+  ID and Binding in the order in the adoption schema. The manifest is
+  the one in `exact_file`. Only `changed` differs from the baseline.
+  The two expected IDs are recomputed from the supplied records.
+* `create` uses a new preview and explicit approval of the supplied
+  consent. Check the create flag before writing anything.
+* `manifest` supplies the entire file. The accepted export equals the
+  input byte for byte. On refusal offer read-only recovery. Never adopt,
+  export a prefix or rewrite the file.
+
 ## delivery-admission.jsonl
 
 For each `case`, decode both `baseline_hex` and `mutated_hex` as `record`.
