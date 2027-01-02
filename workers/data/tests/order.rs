@@ -476,3 +476,32 @@ fn check_the_planned_suffix_even_at_the_zero_boundary() {
     s.components[0].units = 1001;
     assert!(verify_relinked(&p, &segments, &c).is_err());
 }
+
+#[test]
+fn weight_ceiling_is_checked_before_the_first_ticket() {
+    let (mut p, mut segments, mut c) = reappearing();
+    let OrderRecord::Program(program) = &mut p else {
+        panic!()
+    };
+    program.bounds.max_weight = 1;
+    c.program = p.id(4096).unwrap();
+    c.k = 0;
+    c.i = 0;
+    c.boundary = Boundary::Zero;
+    c.counters = vec![(0, 0, 0), (1, 0, 0)];
+    segments.truncate(1);
+    let OrderRecord::Segment(first) = &mut segments[0] else {
+        panic!()
+    };
+    first.program = c.program;
+    assert_eq!(first.stages[0].weights, [1, 0]);
+    verify_relinked(&p, &segments, &c).unwrap();
+    let OrderRecord::Segment(first) = &mut segments[0] else {
+        panic!()
+    };
+    first.stages[0].weights = vec![2, 0];
+    assert_eq!(
+        verify_relinked(&p, &segments, &c),
+        Err(mf_data::order::Error::Invalid("the weight bound"))
+    );
+}
