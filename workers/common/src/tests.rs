@@ -712,3 +712,77 @@ fn only_verified_named_inputs_of_this_assignment_reach_the_worker() {
         assert!(end.outputs.is_empty());
     }
 }
+
+#[test]
+fn remaining_bytes_are_checked_before_opening_a_named_input() {
+    struct Limited;
+    impl Worker for Limited {
+        const ARTIFACT: ObjectType = ObjectType::BLOB;
+        fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn run(&mut self, _: &Call, _: u32) -> Result<Answer, String> {
+            panic!()
+        }
+        fn run_with_budget(
+            &mut self,
+            _: &Call,
+            _: u32,
+            read: &dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>>,
+        ) -> Result<Answer, String> {
+            let id = ObjectType::BLOB.id_of(b"body");
+            // No file exists. A filesystem lookup would give NotFound.
+            assert_eq!(
+                read("absent", id, Some(3)).unwrap_err().kind(),
+                io::ErrorKind::FileTooLarge
+            );
+            assert_eq!(
+                read("absent", id, Some(4)).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            let design = ObjectType::BLOB.id_of(b"abc");
+            assert_eq!(read("design", design, Some(3)).unwrap(), b"abc");
+            assert_eq!(
+                read("design", design, Some(2)).unwrap_err().kind(),
+                io::ErrorKind::FileTooLarge
+            );
+            Ok(Answer::default())
+        }
+        fn unload(&mut self) {}
+    }
+    let messages = exercise_assignment(
+        &[CallKind::Load, CallKind::Run],
+        false,
+        &mut Limited,
+        |_| {},
+        |a, _| {
+            a.limits.push(Charge {
+                meter: Some(mf_wire::record::Meter::MemoryBytes as i32),
+                amount: Some(8),
+            });
+            a.inputs.push(NamedObject {
+                name: Some("absent".into()),
+                object: Some(ObjectType::BLOB.id_of(b"body").as_bytes().to_vec()),
+                length: Some(4),
+            });
+        },
+    );
+    assert!(
+        matches!(messages.as_slice(), [Message::Capture(a),Message::Capture(b), Message::Final(f)] if a.refusal.is_none() && b.refusal.is_none() && f.outcome() == Outcome::Complete)
+    );
+}
+
+#[test]
+fn run_only_workers_keep_their_output_without_reading_named_inputs() {
+    let call = Call::default();
+    for repeat in [0, 1] {
+        let expected = Echo.run(&call, repeat).unwrap();
+        let actual = Echo
+            .run_with_budget(&call, repeat, &|_, _, _| panic!("unexpected read"))
+            .unwrap();
+        assert_eq!(actual.blobs, expected.blobs);
+        assert_eq!(actual.outputs, expected.outputs);
+        assert_eq!(actual.state, expected.state);
+        assert_eq!(actual.nonfinite, expected.nonfinite);
+    }
+}

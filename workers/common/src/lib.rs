@@ -61,6 +61,16 @@ pub trait Worker {
     ) -> Result<Answer, String> {
         self.run(call, repeat)
     }
+    /// Workers retaining earlier inputs can lower the ceiling on each read.
+    /// The original reader still uses the whole assignment allowance.
+    fn run_with_budget(
+        &mut self,
+        call: &Call,
+        repeat: u32,
+        read: &dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>>,
+    ) -> Result<Answer, String> {
+        self.run_with_inputs(call, repeat, &|name, id| read(name, id, None))
+    }
     fn unload(&mut self);
     fn used(&self) -> Vec<Charge> {
         vec![]
@@ -178,12 +188,15 @@ pub fn serve<W: Worker>(
     let memory = worker
         .bind_memory(assigned)
         .map(|bound| assigned.map(|n| n.min(bound.unwrap_or(n))));
-    let read_blob = |name: &str, expected: ObjectId| {
+    let read_blob = |name: &str, expected: ObjectId, remaining: Option<usize>| {
         let denied = io::ErrorKind::PermissionDenied;
         let limit = memory.as_ref().ok().copied().flatten().ok_or(denied)?;
         let input = a.inputs.iter().find(|i| i.name() == name).ok_or(denied)?;
         if input.object() != expected.as_bytes() || input.length() > limit {
             return Err(denied.into());
+        }
+        if remaining.is_some_and(|n| input.length() > n as u64) {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
         object(dir, input, ObjectType::BLOB)
     };
@@ -291,7 +304,7 @@ pub fn serve<W: Worker>(
                     let mut capture = empty();
                     let mut blobs = vec![];
                     let start = Instant::now();
-                    let result = worker.run_with_inputs(&c, repeat, &read_blob);
+                    let result = worker.run_with_budget(&c, repeat, &read_blob);
                     let end = Instant::now();
                     wall = end - begin;
                     match result {
