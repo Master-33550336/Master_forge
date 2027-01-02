@@ -73,6 +73,9 @@
 {"hex":"ffff0f0000000000","limit":"rule_live_bytes","schema":"air","value":1048575,"within_limit":true}
 {"hex":"0000100000000000","limit":"rule_live_bytes","schema":"air","value":1048576,"within_limit":true}
 {"hex":"0100100000000000","limit":"rule_live_bytes","refusals":[{"name":"LimitExceeded","phase":5,"reason":"count or length","site":"row step 11"}],"schema":"air","value":1048577,"within_limit":false}
+{"hex":"ffff0f0000000000","limit":"proof_steps","schema":"air","value":1048575,"within_limit":true}
+{"hex":"0000100000000000","limit":"proof_steps","schema":"air","value":1048576,"within_limit":true}
+{"hex":"0100100000000000","limit":"proof_steps","refusals":[{"name":"LimitExceeded","phase":4,"reason":"definition proof","site":"definition"}],"schema":"air","value":1048577,"within_limit":false}
 {"hex":"0f00000000000000","limit":"faults","schema":"air","value":15,"within_limit":true}
 {"hex":"1000000000000000","limit":"faults","schema":"air","value":16,"within_limit":true}
 {"hex":"1100000000000000","limit":"faults","schema":"air","value":17,"within_limit":false}
