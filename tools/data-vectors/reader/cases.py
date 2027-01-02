@@ -62,22 +62,30 @@ def examples():
     yield simple('not_permitted', [1], [1], 12, 4, **dict(token, permitted=[8, 12]))
     yield plan('skipped', [1], [segment('a', (0, 12, 4, [1])),
                                 segment('a', (8, 12, 3, [1]))], **token)
-    for name, weights in [('empty_positive', [1, 1]), ('all_zero', [0, 0]),
-                          ('negative', [-1, 0]), ('wide_weight', [2**62, 0])]:
-        yield simple(name, [3, 0], weights)
+    yield simple('empty_positive', [3, 0], [1, 1])
+    yield simple('all_zero', [3, 0], [0, 0])
+    yield simple('negative', [3, 2], [-1, 2])
+    yield simple('wide_weight', [3, 2], [2**62, 1])
     yield simple('zero_batch', [2], [1], batch=0)
-    yield simple('zero_range', [2], [1], updates=0)
-    yield simple('overflow', [2], [1], 2, 2**63)
-    yield simple('sort_budget', [3], [1], max_units=2)
+    yield plan('zero_range', [2], [segment('a', (0, 0, 2, [1]), (0, 1, 2, [1]))])
+    # Each stage and each component fits. Only the global position overflows.
+    yield plan('overflow', [2, 1], [segment('ab', (0, 1, 2**63, [1, 1]),
+                                            (1, 2, 2**63, [1, 1]))])
+    yield simple('sort_budget', [3], [1], max_units=2, max_sort_bytes=120)
     yield simple('duplicate', [2, 1], [1, 1], tables={'a':[0, 1], 'b':[0, 1]})
     yield plan('duplicate_zero', [2], [segment('aa', (0, 4, 1, [1, 0]))])
     for fault in ('trajectory_order', 'trajectory_chain', 'step_order', 'segment_order',
                   'cursor_order', 'segment_index', 'predecessor', 'cursor_chain', 'cursor_seed',
                   'cursor_position', 'cursor_counter', 'cut_reference', 'prefetch_reference',
                   'delivery', 'receipt', 'span_gap', 'span_length', 'segment_counts'):
-        yield plan(fault, [3, 2], [segment('ab', (0, 4, 2, [5, 3])),
-                                   segment('ba', (2, 4, 2, [1, 1]))],
-                   lengths=[7, 2, 3], fault=fault)
+        chain = [segment('ab', (0, 4, 2, [5, 3]))]
+        if fault != 'cursor_chain':
+            chain.append(segment('ba', (2, 4, 2, [1, 1])))
+        args = {'cuts': [4]} if fault == 'cursor_chain' else {}
+        # The first cut after an edited segment must be the one under test.
+        if fault in ('segment_order', 'segment_index', 'predecessor', 'segment_counts', 'cut_reference'):
+            args = {'cuts': [2, 4]}
+        yield plan(fault, [3, 2], chain, lengths=[7, 2, 3], fault=fault, **args)
 
 
 REFUSALS = {

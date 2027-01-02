@@ -200,7 +200,7 @@ def make_chain(spec, p, tables, blocks):
     return [zero, *cursors]
 
 
-def admit(spec, tables, blocks, candidate, stored):
+def admit(spec, tables, blocks, candidate, stored, previous_cut=None):
     t, cur = spec['trajectory'], spec['curriculum']
     order = ids.blob(ids.program(spec['program']))
     require(t['order'] == cur['order'] == order, 'trajectory_order')
@@ -226,6 +226,8 @@ def admit(spec, tables, blocks, candidate, stored):
             candidate['chain'] == stored['chain'] == refs[:len(stored['chain'])], 'cursor_chain')
     require(candidate['seed'] == t['seed'], 'cursor_seed')
     require(candidate['boundary'] == stored['boundary'], 'cut_reference')
+    if previous_cut is not None:
+        require(candidate['boundary'] == previous_cut, 'cut_reference')
     count = max(max(s['numbers']) for s in spec['chain'][:len(candidate['chain'])])+1
     counts = totals(blocks, candidate['k'], len(tables))
     require(candidate['i'] == sum(counts), 'cursor_position')
@@ -245,16 +247,59 @@ def verify_batch(planned, fetched, receipt, reference):
     require(receipt == ids.fixture(planned), 'receipt')
 
 
+def edit_proposal(spec, candidate, other):
+    """Change one semantic field, then rebuild its enclosing objects and cut."""
+    fault = spec['fault']
+    cur = spec['curriculum']
+    last = spec['chain'][-1]
+    if fault == 'trajectory_order':
+        alternate = dict(spec['program'], permutation='sequential')
+        cur['order'] = ids.store(spec, ids.program(alternate))[2:]
+    elif fault == 'trajectory_chain':
+        alternate = dict(spec['chain'][0], plan_revision=3)
+        cur['segments'] = [ids.store(spec, ids.segment(alternate))[2:]]
+    elif fault == 'step_order':
+        spec['step_order'] = other
+    elif fault == 'segment_order':
+        last['program'] = other
+    elif fault == 'segment_index':
+        last['index'] = 2
+    elif fault == 'predecessor':
+        last['predecessor'] = other
+    elif fault == 'segment_counts':
+        last['counters'][0][1] += 1
+    elif fault == 'cursor_order':
+        candidate['program'] = other
+    elif fault == 'cursor_chain':
+        # Preserve the approved initial segment. The proposed chain has a
+        # different first revision, with identical weights and counters.
+        ids.store(spec, ids.segment(last))
+        last['plan_revision'] += 1
+    elif fault == 'cursor_seed':
+        candidate['seed'] = 0
+    elif fault == 'cursor_position':
+        candidate['i'] += 1
+    elif fault == 'cursor_counter':
+        candidate['counters'][0][1] += 1
+    elif fault == 'cut_reference':
+        candidate['boundary'] = other
+
+    cur['id'] = ids.blob(ids.curriculum(cur))
+    last['id'] = ids.blob(ids.segment(last))
+    candidate['chain'][-1] = last['id']
+    candidate['id'] = ids.blob(ids.cursor(candidate))
+    candidate['cut'] = ids.fixture([candidate['id'], candidate['k']])
+
+
 def run(spec):
     fault = spec.get('fault')
     manifests.make(spec)
-    if fault in ('span_gap', 'span_length'):
-        manifests.damage_span(spec, fault)
     units, excluded = shards.population(spec, shards.read(spec, require))
     limit = spec.get('max_units', 1000)
     p = dict(manifests=sorted(spec['manifest_ids']), window=spec['window'], reset='per_unit',
              permutation=spec['permutation'], max_weight=2**62-1, max_units=limit,
-             max_sort_bytes=40*limit, planned_updates=spec['planned_updates'])
+             max_sort_bytes=spec.get('max_sort_bytes', 40*limit),
+             planned_updates=spec['planned_updates'])
     spec['program'] = p
     tables, blocks = resolve(spec, p, units)
     saved = make_chain(spec, p, tables, blocks)
@@ -266,36 +311,24 @@ def run(spec):
                 proposal['current'] = proposal['chain'][-1]['boundary']
             spec['checking_segment'] = n-1
             endpoint = exact_end(proposal, tables, units, proposed, saved[0])
-    candidate = deepcopy(saved[-1] if fault else saved[0])
     other = ids.fixture('other')
     if fault:
-        spec['stored'] = saved[-1]
-        spec['candidate'] = candidate
-        second = spec['chain'][1]
-        edits = {
-            'trajectory_order': (spec['trajectory'], 'order', other),
-            'trajectory_chain': (spec['trajectory'], 'segments', [other]),
-            'step_order': (spec, 'step_order', other), 'segment_order': (second, 'program', other),
-            'segment_index': (second, 'index', 2), 'predecessor': (second, 'predecessor', other),
-            'segment_counts': (second, 'counters', []), 'cursor_order': (candidate, 'program', other),
-            'cursor_chain': (candidate, 'chain', [other]), 'cursor_seed': (candidate, 'seed', 0),
-            'cursor_position': (candidate, 'i', 1), 'cursor_counter': (candidate, 'counters', []),
-            'cut_reference': (candidate, 'boundary', other),
-        }
-        if fault in edits:
-            target, key, value = edits[fault]
-            target[key] = value
-            if target is second:
-                second['id'] = ids.blob(ids.segment(second))
-                candidate['chain'][-1] = second['id']
-            candidate['id'] = ids.blob(ids.cursor(candidate))
-    admit(spec, tables, blocks, candidate, saved[-1] if fault else saved[0])
+        candidate = deepcopy(saved[-1])
+        previous = next((c['cut'] for c in reversed(saved[:-1]) if 'cut' in c), 'zero')
+        edit_proposal(spec, candidate, other)
+        stored = deepcopy(candidate)
+        spec.update(stored=stored, candidate=candidate)
+        admit(spec, tables, blocks, candidate, stored, previous)
+    else:
+        admit(spec, tables, blocks, saved[0], saved[0])
     rows = list(deliver(spec, tables, units, blocks, saved[0], spec['world']))
     for left, right in zip(saved, saved[1:]):
         planned = rows[left['i']:right['i']]
         fetched = deepcopy(planned)
         if fault == 'delivery':
-            fetched[0]['data'] = '00'
+            payload = bytearray.fromhex(fetched[0]['data'])
+            payload[0] ^= 1
+            fetched[0]['data'] = payload.hex()
         reference = other if fault == 'prefetch_reference' else ids.fixture(fetched)
         receipt = other if fault == 'receipt' else ids.fixture(planned)
         if fault:
