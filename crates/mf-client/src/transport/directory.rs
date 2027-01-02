@@ -66,13 +66,41 @@ impl AsyncWrite for Stream {
 
 #[test]
 fn sends_once_after_selection() {
-    use std::future::poll_fn;
+    use std::{future::poll_fn, os::fd::AsFd, process::Command};
+
+    // Read each byte before the next write. The test peer can inspect
+    // handles without giving the client access to the OS receiver.
+    fn check_peer(peer: &UnixStream, expected: usize) {
+        const READ: &str = r#"
+import os, socket, sys
+data, fds, flags, _ = socket.recv_fds(socket.socket(fileno=0), 1, 2)
+assert data == b'x' and not flags & socket.MSG_CTRUNC
+assert len(fds) == int(sys.argv[1]), len(fds)
+assert all(os.path.samefile(fd, '.') for fd in fds)
+"#;
+        for python in ["python3", "python"] {
+            let result = Command::new(python)
+                .args(["-I", "-S", "-c", READ])
+                .arg(expected.to_string())
+                .stdin(peer.as_fd().try_clone_to_owned().unwrap())
+                .status();
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                status => {
+                    assert!(status.unwrap().success(), "expected {expected} handles");
+                    return;
+                }
+            }
+        }
+        panic!("Install Python 3.9 or newer to check the received handles");
+    }
+
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            let (socket, _peer) = UnixStream::pair().unwrap();
+            let (socket, peer) = UnixStream::pair().unwrap();
             let directory = Arc::new(OnceLock::new());
             let mut stream = Stream {
                 socket,
@@ -83,10 +111,15 @@ fn sends_once_after_selection() {
                 |stream: &mut Stream, cx: &mut Context<'_>| Pin::new(stream).poll_write(cx, b"x");
             assert_eq!(poll_fn(|cx| send(&mut stream, cx)).await.unwrap(), 1);
             assert!(!stream.sent);
+            check_peer(&peer, 0);
             directory.set(File::open(".").unwrap()).unwrap();
             assert_eq!(poll_fn(|cx| send(&mut stream, cx)).await.unwrap(), 1);
             assert!(stream.sent);
+            check_peer(&peer, 1);
             assert!(directory.set(File::open(".").unwrap()).is_err());
-            assert_eq!(poll_fn(|cx| send(&mut stream, cx)).await.unwrap(), 1);
+            for _ in 0..2 {
+                assert_eq!(poll_fn(|cx| send(&mut stream, cx)).await.unwrap(), 1);
+                check_peer(&peer, 0);
+            }
         });
 }
