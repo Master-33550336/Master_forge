@@ -257,6 +257,20 @@ pub(crate) fn access(
             .optional()?
             .ok_or(Error::NotFound)?;
         if let Some((object, ref bytes)) = range {
+            // The caller needs its own range for a restricted artifact.
+            // A wider parent still supplies the ordinary limits on delegation.
+            if id == c.grant
+                && right == Right::Read
+                && !restricted
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifact WHERE domain=(SELECT domain FROM writer_scope)
+                     AND digest=? AND classification='restricted')",
+                    [object.as_bytes()],
+                    |r| r.get::<_,bool>(0),
+                )?
+            {
+                return Err(Error::NotFound);
+            }
             covers(db, id, object, bytes)?;
             let remaining = u64::from_be_bytes(left)
                 .checked_sub(bytes.end.checked_sub(bytes.start).ok_or(Error::NotFound)?)
