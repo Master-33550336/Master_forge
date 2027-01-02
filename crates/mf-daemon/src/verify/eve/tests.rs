@@ -31,7 +31,7 @@ fn with_outputs(outputs: Vec<Continuous>) -> (Plan, Finished, Finished, Publishe
         input: "vector".into(),
         carry: "zero".into(),
         provenance: "synthetic".into(),
-        evaluator: "check".into(),
+        evaluator: mf_check::Revision::J1.evaluator(),
     };
     let work = Workload {
         id: "trace".into(),
