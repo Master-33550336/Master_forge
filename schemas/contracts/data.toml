@@ -1,10 +1,13 @@
 version = 1
 
+# README digest = 1eeae0ac92074ebc1ecf77a99d2308baaa22c8118189afb9117dd223c4031592
 [record]
+ShardPlan = "representation:Representation max_elements:u64 parquet_profile:?digest"
 DataManifest = """
 sources:+DataSource transforms:*Transform shards:*Shard licence_set:%digest
 dedup:Dedup validation:Validation bytes_per_unit:?f64 scored_bytes:?ScoredByteSpec
-framing:digest ordered_schema:digest normalization:digest supplied_order:digest"""
+framing:digest ordered_schema:digest normalization:digest supplied_order:digest
+shard_plan:ShardPlan"""
 ManifestGrant = "manifest:digest project:u64 access:digest grant_ids:%handle"
 OpenStream = "manifests:+digest sampler:digest seed:u64 cursor:digest authority:handle"
 ContaminationRequest = "train_manifest:digest eval_set_refs:+digest normalization:digest records:digest eligible_starts:digest query:digest"
@@ -30,6 +33,9 @@ Representation = "U16 U32 Parquet"
 Disposition = "Rejected Quarantined"
 Completeness = "Complete Incomplete"
 
+# Decode: require a positive shard limit. Only Parquet takes a profile,
+# the blob ID of ParquetProfile@1. Check the manifest's cuts, spans and
+# accepted count against its plan as in data/README.md.
 # Decode: accepted + rejected + quarantined = framed without overflow.
 # Counts by disposition must sum to their respective totals. Require unique
 # (disposition, reason) pairs. Require quarantine when quarantined is positive.
