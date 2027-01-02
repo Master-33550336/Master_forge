@@ -220,8 +220,7 @@ impl Store {
             },
         })
     }
-    pub(crate) fn excerpt(&self, id: ObjectId, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
-        use std::io::Read;
+    pub(crate) fn blob(&self, id: ObjectId) -> Result<VerifiedObject> {
         let length = self
             .db
             .query_row(
@@ -230,18 +229,24 @@ impl Store {
                 |r| r.get::<_, i64>(0),
             )
             .map_err(catalog::sql)?;
-        let domain = self.files.domain;
-        let object = VerifiedObject {
-            domain,
+        Ok(VerifiedObject {
+            domain: self.files.domain,
             spec: ObjectSpec {
                 expected: id,
                 length: Bytes::new(length as u64),
                 kind: ObjectType::BLOB,
             },
-        };
+        })
+    }
+    pub(crate) fn excerpt(
+        &self,
+        object: VerifiedObject,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>> {
+        use std::io::Read;
         let grant = Grant {
-            domain,
-            scope: Some((id, range.start, range.end)),
+            domain: self.files.domain,
+            scope: Some((object.id(), range.start, range.end)),
         };
         let mut bytes = Vec::new();
         self.read(object, range, grant)?

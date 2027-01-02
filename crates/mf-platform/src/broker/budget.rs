@@ -168,8 +168,10 @@ impl Broker {
             let entry = Entry::new(Operation::RecordStop, Some(c), &node.to_le_bytes());
             let mut done = false;
             // Without a verified chain this fails, and the fence stays.
-            self.control()?.verify(&self.store.db)?;
-            match delivery(&self.store.db, node)? {
+            match self
+                .control()?
+                .verified(&self.store.db, |db| delivery(db, node))?
+            {
                 Some(Delivery::Pending) => (),
                 Some(Delivery::Done) => done = true,
                 None => self.authorized_update(c, Right::Cancel, &entry, |db| {
@@ -193,18 +195,20 @@ impl Broker {
     /// Without verified authority the stop holds only in this process.
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
         let db = &self.store.db;
-        check(db, c, Right::Cancel)?;
         let control = self.control()?;
         let mut local = self.local_stops();
-        if control.verify(db).is_err() {
+        let Ok(allowed) = control.verified(db, |db| Ok(check(db, c, Right::Cancel))) else {
             // JOIN: fence this running writer and request supervisor cancellation.
             // No durable claim can be made without the original authority.
-            if Ledger::load(db)?.state(node).is_none() {
+            let tx = db.unchecked_transaction()?;
+            check(&tx, c, Right::Cancel)?;
+            if Ledger::load(&tx)?.state(node).is_none() {
                 return Ok(Answer::Refused);
             }
             local.answered.insert(node);
             return Ok(Answer::Stopped);
-        }
+        };
+        allowed?;
         self.stop_in_order(c, node, &mut local)
     }
     /// A refused stop report for a known attempt holds back this process
@@ -223,10 +227,11 @@ impl Broker {
         }
     }
     fn is_unwritten(&self, stop: Refused) -> Result<bool> {
-        let db = &self.store.db;
-        let Refused::Attempt { attempt, epoch } = stop;
-        let (_, key, ..) = assignment(db, attempt, epoch)?;
-        Ok(!has(db, key, FactKind::StopAsked)?)
+        self.control()?.verified(&self.store.db, |db| {
+            let Refused::Attempt { attempt, epoch } = stop;
+            let (_, key, ..) = assignment(db, attempt, epoch)?;
+            Ok(!has(db, key, FactKind::StopAsked)?)
+        })
     }
     fn stop_in_order(&self, c: Call, node: u64, local: &mut Fences) -> Result<Answer> {
         self.reconcile(c, local, &[node])?;
@@ -493,16 +498,15 @@ impl Broker {
         let attempt = u32::try_from(f.attempt()).map_err(|_| Error::NotFound);
         let stopping = right == Right::Cancel;
         if !local.answered.is_empty() {
-            let db = &self.store.db;
-            // The request below refuses an unknown assignment and records that.
-            match attempt.and_then(|attempt| assignment(db, attempt, f.epoch())) {
-                Ok((node, ..)) => {
-                    let above: Vec<_> = Ledger::load(db)?.path(node).collect();
-                    self.reconcile(c, local, &above)?;
+            let above = self.control()?.verified(&self.store.db, |db| {
+                // The request below refuses an unknown assignment and records that.
+                match attempt.and_then(|attempt| assignment(db, attempt, f.epoch())) {
+                    Ok((node, ..)) => stop_path(db, node),
+                    Err(Error::NotFound) => Ok(Vec::new()),
+                    Err(e) => Err(e),
                 }
-                Err(Error::NotFound) => (),
-                Err(e) => return Err(e),
-            }
+            })?;
+            self.reconcile(c, local, &above)?;
         }
         let recovery = stopping
             && (self.store.stop_only
@@ -615,6 +619,18 @@ impl Broker {
     }
 }
 
+// Follow Ledger::path in the verified snapshot without loading past operations.
+fn stop_path(db: &Connection, node: u64) -> Result<Vec<u64>> {
+    let mut parent = db.prepare("SELECT parent FROM ledger_node WHERE node=?")?;
+    let mut path = Vec::new();
+    let mut next = Some(node as i64);
+    while let Some(id) = next {
+        path.push(id as u64);
+        next = parent.query_row([id], |row| row.get(0))?;
+    }
+    Ok(path)
+}
+
 /// What the catalog keeps of the stop of one node.
 #[derive(PartialEq)]
 enum Delivery {
@@ -671,4 +687,22 @@ fn finish_delivery(db: &Connection, ledger: &Ledger, node: u64) -> Result<bool> 
 }
 fn charges(f: &Fact) -> Amounts {
     f.used.iter().map(|x| (x.meter(), x.amount())).collect()
+}
+
+#[test]
+fn stop_report_follows_parents_without_reading_operations() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../store/writer.sql"))
+        .unwrap();
+    let limit = |n| [(Meter::Fuel, n)].into();
+    let mut ledger = Ledger::new(ROOT, limit(10)).unwrap();
+    assert_eq!(ledger.open(ROOT, 7, limit(5)), Answer::Opened);
+    assert_eq!(ledger.open(ROOT, 9, limit(2)), Answer::Opened);
+    assert_eq!(ledger.open(7, u64::MAX, limit(1)), Answer::Opened);
+    ledger.save(&db).unwrap();
+    // Only the node rows are needed to route the report.
+    db.execute_batch("DROP TABLE ledger_op").unwrap();
+    for node in [ROOT, 7, 9, u64::MAX] {
+        assert_eq!(stop_path(&db, node), Ok(ledger.path(node).collect()));
+    }
 }

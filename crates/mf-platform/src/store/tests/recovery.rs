@@ -49,7 +49,7 @@ pub(super) fn retry_child(root: &Path) {
 fn db(root: &Path) -> Connection {
     Connection::open(root.join("catalog/catalog.sqlite")).unwrap()
 }
-fn control(root: &Path) -> PathBuf {
+pub(super) fn control(root: &Path) -> PathBuf {
     fs::read_dir(root.join("control"))
         .unwrap()
         .next()

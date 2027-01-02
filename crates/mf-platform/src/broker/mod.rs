@@ -383,8 +383,11 @@ impl Broker {
         self.store.control.as_ref().ok_or(Error::RecoveryOnly)
     }
     fn ready(&self) -> Result<()> {
+        self.preflight(|_| Ok(()))
+    }
+    fn preflight<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.available()?;
-        self.control()?.verify(&self.store.db)
+        self.control()?.verified(&self.store.db, read)
     }
     // Everything but the chain, for a use which verifies the chain itself.
     fn available(&self) -> Result<()> {
@@ -460,15 +463,14 @@ impl Broker {
         })
     }
     pub fn review(&mut self, c: Call, p: &Proposal) -> Result<Review> {
-        self.ready()?;
-        let db = &self.store.db;
-        check(db, c, Right::WriteNew)?;
-        check(db, c, Right::Read)?;
         let review = Review::of(self.scope, c, p);
         // Stage outside the transaction, and only for a proposal that is new
         // and current. The transaction below decides and records the answer.
-        let fresh =
-            matches!(reviewed(db, &review, c), Ok(false)) && validate(db, &review, c).is_ok();
+        let fresh = self.preflight(|db| {
+            check(db, c, Right::WriteNew)?;
+            check(db, c, Right::Read)?;
+            Ok(matches!(reviewed(db, &review, c), Ok(false)) && validate(db, &review, c).is_ok())
+        })?;
         let entry =
             Entry::new(Operation::Review, Some(c), &p.id.to_le_bytes()).with(review.binding);
         let mut objects = Vec::new();
@@ -531,13 +533,12 @@ impl Broker {
         review: &Review,
         action: Action,
     ) -> Result<DecisionReceipt> {
-        self.ready()?;
         let right = if action == Action::Cancel {
             Right::Cancel
         } else {
             Right::Promote
         };
-        check(&self.store.db, c, right)?;
+        self.preflight(|db| check(db, c, right))?;
         let req = request.raw().to_le_bytes();
         // The supplied binding names the proposal. The other one is made from
         // the content, so two refused contents are two bodies.
@@ -664,7 +665,7 @@ impl Broker {
         entry: &Entry,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        self.ready()?;
+        self.available()?;
         // Serialize issue with a cancellation even when authority is missing.
         let local = self.local_stops();
         if !local.is_empty() {
@@ -679,8 +680,9 @@ impl Broker {
         entry: &Entry,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        check(&self.store.db, c, right)?;
-        self.control()?.update(&self.store.db, entry, |db| {
+        let control = self.control()?;
+        control.verified(&self.store.db, |db| check(db, c, right))?;
+        control.update(&self.store.db, entry, |db| {
             check(db, c, right)?;
             effect(db)
         })

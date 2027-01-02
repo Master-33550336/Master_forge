@@ -81,15 +81,19 @@ impl Broker {
         kind: RevisionType,
         license: &str,
     ) -> Result<ObjectId> {
-        self.ready()?;
-        let db = &self.store.db;
-        check(db, c, Right::WriteNew)?;
-        store::check_license(license).map_err(|_| Error::InvalidLicense)?;
-        // Architecture revisions require a verified AIR closure.
-        if kind == RevisionType::Architecture {
-            return Err(Error::Conflict);
-        }
         let id = ObjectType::BLOB.id_of(bytes);
+        let (known, legacy) = self.preflight(|db| {
+            check(db, c, Right::WriteNew)?;
+            store::check_license(license).map_err(|_| Error::InvalidLicense)?;
+            // Architecture revisions require a verified AIR closure.
+            if kind == RevisionType::Architecture {
+                return Err(Error::Conflict);
+            }
+            Ok((
+                self.control()?.staged(db, id)?.is_some(),
+                self.project(db)?.is_none(),
+            ))
+        })?;
         let proposed = StagedIntent {
             object: id,
             revision_type: kind.name().into(),
@@ -99,8 +103,7 @@ impl Broker {
             .with(kind.name())
             .with(license);
         let mut objects = vec![];
-        if self.control()?.staged(db, id)?.is_none() {
-            let legacy = self.project(db)?.is_none();
+        if !known {
             let row = entry.row(&Answered::of("Done", &proposed));
             objects = self
                 .store
@@ -139,10 +142,21 @@ impl Broker {
             return Err(Error::NotFound);
         }
         let db = &self.store.db;
-        check(db, c, Right::WriteNew)?;
         let control = self.control()?;
-        control.verify(db)?;
-        let key = self.project(db)?;
+        let (key, staged, body) = control.verified(db, |db| {
+            check(db, c, Right::WriteNew)?;
+            let key = self.project(db)?;
+            let staged = control.staged(db, i.object)?;
+            let body = match (&staged, key) {
+                (Some(stage), Some(key)) => Some(
+                    self.store
+                        .staged_blob(key, i.object, &stage.license_id)
+                        .map_err(|_| Error::Unstaged)?,
+                ),
+                _ => None,
+            };
+            Ok((key, staged, body))
+        })?;
         let amount = mf_wire::amount_bytes(i.amount);
         let entry = Entry::new(
             Operation::CommitIntent,
@@ -153,17 +167,12 @@ impl Broker {
         .with(i.if_match.raw().to_le_bytes())
         .with(i.object.as_bytes())
         .with(amount);
-        let staged = self.control()?.staged(db, i.object)?;
         let prior = Head {
             generation: i.if_match.raw(),
             revision: (i.if_match.raw() != 0).then_some(i.if_match),
         };
-        let prepared = match (&staged, key) {
-            (Some(stage), Some(key)) => {
-                let body = self
-                    .store
-                    .staged_blob(key, i.object, &stage.license_id)
-                    .map_err(|_| Error::Unstaged)?;
+        let prepared = match (&staged, body) {
+            (Some(stage), Some(body)) => {
                 let kind = RevisionType::named(&stage.revision_type).ok_or(Error::Unstaged)?;
                 let change = Change {
                     request: i.request,

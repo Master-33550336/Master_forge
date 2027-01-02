@@ -4,6 +4,8 @@ use crate::broker::{Error, RecoveryCause, control::work};
 use room::{broker, caller, granted, permit};
 use rusqlite::Connection;
 
+mod snapshots;
+
 fn db(root: &Fixture) -> Connection {
     Connection::open(root.0.join("catalog/catalog.sqlite")).unwrap()
 }

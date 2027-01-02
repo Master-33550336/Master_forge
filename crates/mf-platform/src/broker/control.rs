@@ -423,18 +423,32 @@ impl Control {
         )
     }
     pub(super) fn verify(&self, db: &Connection) -> Result<()> {
+        self.verified(db, |_| Ok(()))
+    }
+    // Verification pins the WAL snapshot under the publication lock. A peer
+    // may then publish a stop, but the read still sees only the verified cut.
+    // Return owned metadata before any file work or write transaction.
+    pub(super) fn verified<T>(
+        &self,
+        db: &Connection,
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         let tx = db.unchecked_transaction()?;
-        let _guard = self.lock()?;
-        self.verify_locked(&tx)
+        {
+            let _guard = self.lock()?;
+            self.verify_locked(&tx)?;
+        }
+        #[cfg(test)]
+        crate::store::cut("verified read");
+        read(&tx)
     }
     pub(super) fn deliveries(&self, db: &Connection) -> Result<Vec<u64>> {
-        let tx = db.unchecked_transaction()?;
-        let _guard = self.lock()?;
-        self.verify_locked(&tx)?;
-        Ok(tx
-            .prepare("SELECT node FROM stop_delivery WHERE outcome='Pending'")?
-            .query_map([], |row| row.get::<_, i64>(0).map(|n| n as u64))?
-            .collect::<rusqlite::Result<_>>()?)
+        self.verified(db, |tx| {
+            Ok(tx
+                .prepare("SELECT node FROM stop_delivery WHERE outcome='Pending'")?
+                .query_map([], |row| row.get::<_, i64>(0).map(|n| n as u64))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
     }
     fn verify_locked(&self, db: &Connection) -> Result<()> {
         if self.blocked.get() {
@@ -550,13 +564,15 @@ impl Control {
         db: &Connection,
         sequence: i64,
     ) -> Result<std::result::Result<T, Refusal>> {
-        self.verify(db)?;
-        let kept = db.query_row(
-            "SELECT outcome,result,request FROM chain WHERE seq=?",
-            [sequence],
-            |row| Ok((answered(row, 0)?, row.get::<_, Vec<u8>>(2)?)),
-        );
-        let (answered, request) = kept.optional()?.ok_or(Error::NotFound)?;
+        let (answered, request) = self.verified(db, |db| {
+            db.query_row(
+                "SELECT outcome,result,request FROM chain WHERE seq=?",
+                [sequence],
+                |row| Ok((answered(row, 0)?, row.get::<_, Vec<u8>>(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)
+        })?;
         answered
             .recover(operation(&request).ok_or(Error::RecoveryOnly)?)
             .ok_or(Error::RecoveryOnly)

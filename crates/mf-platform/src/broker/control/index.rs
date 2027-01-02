@@ -93,6 +93,8 @@ impl Control {
         let Some(seq) = self.index.borrow().stage(id) else {
             return Ok(None);
         };
+        #[cfg(test)]
+        crate::store::cut("stage index hit");
         let name = Operation::StageIntent.name();
         let (request,answer)=db.query_row(
             "SELECT request,outcome,result FROM chain WHERE seq=? AND outcome='Done' AND substr(result,1,32)=?",
