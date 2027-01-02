@@ -3,7 +3,7 @@ mod named;
 
 use mf_types::{ObjectType, Reason, records::Record};
 use serde_json::Value as Json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.is_ascii() && s.len().is_multiple_of(2));
@@ -20,7 +20,7 @@ fn every_record_round_trips_with_independent_identities() {
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut objects = BTreeSet::new();
-    let mut comparisons = Vec::new();
+    let mut requests = BTreeMap::<String, Vec<Json>>::new();
     let (mut schedules, mut programs) = (0, 0);
     let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
     for row in rows.lines() {
@@ -54,31 +54,54 @@ fn every_record_round_trips_with_independent_identities() {
                     "{id}"
                 );
             }
-            Record::ComparisonRequest(_) => {
+            Record::ComparisonRequest(_)
+            | Record::MakePinRequest(_)
+            | Record::ShowPinRequest(_)
+            | Record::InvalidatePinRequest(_) => {
                 let object = ObjectType::BLOB.id_of(&bytes);
                 assert_eq!(row["object_id"], object.to_hex(), "{id}");
                 assert!(objects.insert(object), "duplicate object for {id}");
-                assert_eq!(id, format!("ComparisonRequest.{}", comparisons.len()));
-                comparisons.push(row["value"].clone());
+                let examples = requests.entry(name.to_owned()).or_default();
+                assert_eq!(id, format!("{name}.{}", examples.len()));
+                examples.push(row["value"].clone());
             }
             _ => assert_eq!(row.as_object().unwrap().len(), 4, "{id}"),
         }
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (60, 274, 25, 27)
+        (63, 286, 25, 27)
     );
-    let fields = [
-        "candidate",
-        "reference",
-        "policy",
-        "generator_version",
-        "seed",
-        "cases",
-    ];
-    assert_eq!(comparisons.len(), fields.len() + 1);
-    for (field, changed) in fields.into_iter().zip(&comparisons[1..]) {
-        let mut expected = comparisons[0].clone();
+    check_changes(
+        &requests["ComparisonRequest"],
+        &[
+            "candidate",
+            "reference",
+            "policy",
+            "generator_version",
+            "seed",
+            "cases",
+        ],
+    );
+    check_changes(
+        &requests["MakePinRequest"],
+        &[
+            "project",
+            "campaign",
+            "cell",
+            "expected_object",
+            "expected_generation",
+        ],
+    );
+    for name in ["ShowPinRequest", "InvalidatePinRequest"] {
+        check_changes(&requests[name], &["project", "campaign"]);
+    }
+}
+
+fn check_changes(examples: &[Json], fields: &[&str]) {
+    assert_eq!(examples.len(), fields.len() + 1);
+    for (&field, changed) in fields.iter().zip(&examples[1..]) {
+        let mut expected = examples[0].clone();
         assert_ne!(expected[field], changed[field], "{field}");
         expected[field] = changed[field].clone();
         assert_eq!(&expected, changed, "only {field} may change");
@@ -155,7 +178,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1234);
+    assert_eq!(ids.len(), 1273);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
