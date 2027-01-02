@@ -1,21 +1,20 @@
 //! Match the validation job's declared outputs to the candidate before
-//! forwarding any of the supervisor's verified, length-bounded streams.
+//! asking the broker to install any of the verified files.
 use super::PublicationError;
 use mf_platform::{broker, supervisor::Output};
 use mf_types::{
     ObjectId,
     records::{QuarantineShard, Validation, ValidationReport},
 };
-use mf_wire::{Codec, Message};
-use std::io::Read;
+use mf_wire::{Codec, Message, record::NamedObject};
 
-/// JOIN: broker install of verified staged outputs. Only the installer
-/// receives the stream. The handler keeps names and object IDs.
+/// The caller binds Broker::install_output to the current command and
+/// approved licence. Only the broker opens the verified stream.
 pub fn install_validation(
     output: &mut Output,
     attempt: u64,
     validation: &Validation,
-    mut install: impl FnMut(&str, ObjectId, bool, &mut dyn Read) -> broker::Result<ObjectId>,
+    mut install: impl FnMut(&mut Output, &NamedObject, bool) -> broker::Result<ObjectId>,
 ) -> Result<(), PublicationError> {
     use PublicationError::Evidence;
     if !output.accepted(attempt) {
@@ -49,13 +48,12 @@ pub fn install_validation(
         return Err(Evidence);
     }
     for (name, id, restricted) in expected {
-        let (verified, mut reader) = output.staged(name).map_err(|_| Evidence)?;
-        if verified.as_bytes() != &id {
-            return Err(Evidence);
-        }
-        let installed =
-            install(name, verified, restricted, &mut reader).map_err(PublicationError::Broker)?;
-        if installed != verified {
+        let item = declarations
+            .iter()
+            .find(|d| d.name() == name)
+            .ok_or(Evidence)?;
+        let installed = install(output, item, restricted).map_err(PublicationError::Broker)?;
+        if installed.as_bytes() != &id {
             return Err(PublicationError::WrongObject);
         }
     }

@@ -74,24 +74,23 @@ fn verify_all_validation_ids_before_install_and_restrict_quarantine() {
     ] {
         let mut output = staged(&parts);
         assert_eq!(
-            install_validation(&mut output, attempt, &validation, |_, _, _, _| panic!()),
+            install_validation(&mut output, attempt, &validation, |_, _, _| panic!()),
             Err(PublicationError::Evidence)
         );
     }
     let mut output = staged(&[raw, report]);
     let mut checked = vec![];
-    install_validation(
-        &mut output,
-        1,
-        &validation,
-        |name, id, restricted, reader| {
-            let mut bytes = vec![];
-            reader.read_to_end(&mut bytes).unwrap();
-            assert_eq!(id, blob(&bytes));
-            checked.push((name.to_owned(), restricted, bytes));
-            Ok(id)
-        },
-    )
+    install_validation(&mut output, 1, &validation, |out, item, restricted| {
+        use std::io::Read;
+        let name = item.name();
+        let (id, mut reader) = out.staged(name).unwrap();
+        assert_eq!(id.as_bytes(), item.object());
+        let mut bytes = vec![];
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(id, blob(&bytes));
+        checked.push((name.to_owned(), restricted, bytes));
+        Ok(id)
+    })
     .unwrap();
     assert_eq!(
         checked,
@@ -101,22 +100,28 @@ fn verify_all_validation_ids_before_install_and_restrict_quarantine() {
         ]
     );
     assert_eq!(
-        install_validation(&mut output, 1, &validation, |_, _, _, _| Err(
+        install_validation(&mut output, 1, &validation, |_, _, _| Err(
             broker::Error::Unavailable
         )),
         Err(PublicationError::Broker(broker::Error::Unavailable))
     );
     assert_eq!(
-        install_validation(&mut output, 1, &validation, |_, _, _, _| Ok(blob(b"wrong"))),
+        install_validation(&mut output, 1, &validation, |_, _, _| Ok(blob(b"wrong"))),
         Err(PublicationError::WrongObject)
     );
     validation.quarantined = 0;
     validation.quarantine = None;
     let mut clean = staged(&[report]);
-    install_validation(&mut clean, 1, &validation, |name, id, restricted, _| {
-        assert_eq!(name, REPORT);
+    install_validation(&mut clean, 1, &validation, |out, item, restricted| {
+        let (id, _) = out.staged(item.name()).unwrap();
+        assert_eq!(item.name(), REPORT);
+        assert_eq!(id.as_bytes(), item.object());
         assert!(!restricted);
         Ok(id)
     })
     .unwrap();
 }
+
+// The local catalog is supported on the same systems as the store checks.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod live;
