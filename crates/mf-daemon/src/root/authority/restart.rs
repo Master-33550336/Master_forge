@@ -55,25 +55,7 @@ fn release_daemon_excludes_the_restart_installation() {
             .windows(WRONG_PARENT.len())
             .any(|w| w == WRONG_PARENT.as_bytes())
     );
-    // The workspace checks already build both profiles. Standalone unit
-    // tests also need a current release executable and its compiler inputs.
-    if !target.ends_with("xtask-checks") {
-        assert!(
-            process::Command::new(env!("CARGO"))
-                .args([
-                    "build",
-                    "--offline",
-                    "--locked",
-                    "--release",
-                    "--bin",
-                    "mf-daemon"
-                ])
-                .env("CARGO_TARGET_DIR", target)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    build(target, &["--release", "--bin", "mf-daemon"]);
     let release = target.join("release");
     let inputs = fs::read_to_string(release.join("mf-daemon.d")).unwrap();
     assert!(inputs.contains("root/authority.rs"));
@@ -141,27 +123,23 @@ impl Installation {
     }
 }
 
+// A shared target directory does not guarantee either binary was built.
+fn build(target: &Path, args: &[&str]) {
+    assert!(
+        process::Command::new(env!("CARGO"))
+            .args(["build", "--offline", "--locked"])
+            .args(args)
+            .env("CARGO_TARGET_DIR", target)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 fn client() -> std::path::PathBuf {
     let test = std::env::current_exe().unwrap();
     let target = test.ancestors().nth(3).unwrap();
-    if !target.ends_with("xtask-checks") {
-        assert!(
-            process::Command::new(env!("CARGO"))
-                .args([
-                    "build",
-                    "--offline",
-                    "--locked",
-                    "-p",
-                    "mf-client",
-                    "--bin",
-                    "mf"
-                ])
-                .env("CARGO_TARGET_DIR", target)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    build(target, &["-p", "mf-client", "--bin", "mf"]);
     target.join("debug/mf")
 }
 
