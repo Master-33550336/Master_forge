@@ -29,6 +29,10 @@ def defects(t, v, path):
         yield 'version', 'version', frame([header[:-1] + b'2', *parts[1:]])
         if t == 'QuarantineShard':
             yield 'table_name', 'version', frame([b'QuarantineShard@1', *parts[1:]])
+        if t in ('PreviewRecord', 'ConsentRecord'):
+            yield 'table_name', 'version', frame([(t + '@1').encode(), *parts[1:]])
+            yield 'unversioned', 'version', frame(parts[1:])
+            yield 'wrapped', 'field count', frame([header, frame(parts[1:])])
         if not path:
             raw = frame(parts)
             yield 'missing', 'field count', frame(parts[:-1])
@@ -76,7 +80,14 @@ def defects(t, v, path):
     elif t == 'text':
         yield 'utf8', 'utf8', b'\xc0\x80'
     elif t in LITERALS:
-        yield 'literal', 'literal', v.upper().encode()
+        changed = v.upper() if v.upper() != v else v.lower()
+        if changed != v:
+            yield 'literal', 'literal', changed.encode()
+        # Mutate a numeric setting or version suffix without changing its width.
+        if v[-1:].isdecimal():
+            digit = int(v[-1])
+            other = digit - 1 if digit > 4 else digit + 1
+            yield 'digit', 'literal', (v[:-1] + str(other)).encode()
 
 
 def local(t, obj):
@@ -118,8 +129,9 @@ def refusals(t, positives):
     for row in sorted(positives, key=lambda r: len(r['hex'])):
         value = row['value']
         for kind, item, path, site in walk(t, value):
-            by_field = kind[0] in '?%+' or site in (('DataSource', 'split'),
-                                                   ('ComparisonWorkload', 'population'))
+            by_field = (kind[0] in '?%+'
+                        or site in (('DataSource', 'split'), ('ComparisonWorkload', 'population'))
+                        or (site and site[0] == 'ParquetProfile'))
             target = '.'.join(site) if by_field else kind
             for case, reason, bad in defects(kind, item, path):
                 label = target + '.' + case

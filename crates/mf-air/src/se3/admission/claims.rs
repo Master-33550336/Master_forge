@@ -174,6 +174,13 @@ fn check_sources(sig: &Signature, registered: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 pub(super) fn definition(m: &[u8]) -> Result<Signature> {
+    checked_definition(m, None, &mut ProofReader::default())
+}
+pub(super) fn checked_definition(
+    m: &[u8],
+    body: Option<usize>,
+    reader: &mut ProofReader,
+) -> Result<Signature> {
     let rule = field(m, 6);
     let meaning_field = field(m, 13);
     let form = tag(rule);
@@ -251,13 +258,11 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
         ports::check(p, ports::Place::Formal, &boundary)?;
     }
     numbering?;
-    let registered = meaning(&name).map(|record| record.bytes());
+    let registered = registry::registered(&Tag::Meaning.hash(m)).then_some(m);
     check_sources(&sig, registered)?;
     boundary.scope.validate(&[])?;
-    // Only built-in rules have a registration proof. Do not run a caller's
-    // expressions, even to work out how many results a rule would emit.
-    let registered = registered.ok_or_else(unsupported)?;
-    rules::check(m, &sig, registered)?;
+    rules::check(m, &sig)?;
+    proof::check(m, &sig, body, reader)?;
     let mut deps = vec![];
     let mut add = |kind, digest: &[u8]| {
         let value = tuple(&[&boundary::unit(kind), digest]);
@@ -311,33 +316,12 @@ pub(super) fn definition(m: &[u8]) -> Result<Signature> {
         }
         previous = Some(p);
     }
-    if registered != m {
-        return Err(if form == 3 {
-            invalid("rule")
-        } else {
-            error("Unsupported", "operation")
-        });
-    }
     Ok(sig)
 }
 
+#[cfg(test)]
 pub(super) fn body_results(sig: &Signature, n: usize, emit: Option<&Expr>) -> Result<()> {
-    let rounds = emit
-        .map(|e| table::known_count(e, sig))
-        .transpose()?
-        .flatten();
-    let signature = match sig.results.as_slice() {
-        [ResultRule::Repeat(_, expr)] => table::known_count(expr, sig)?,
-        rules => Some(rules.len()),
-    };
-    if emit.is_some() {
-        if n != 1 || matches!((rounds, signature), (Some(a), Some(b)) if a != b) {
-            return Err(count());
-        }
-    } else if signature.is_some_and(|k| k != n) || signature.is_none() && n == 0 {
-        return Err(count());
-    }
-    Ok(())
+    proof::body_results(sig, n, emit)
 }
 
 #[cfg(test)]
@@ -360,11 +344,20 @@ mod tests {
             constraints: vec![],
             children: ChildRule::Exactly(0),
         };
-        assert_eq!(body_results(&sig, 1, None), Err(count()));
+        assert_eq!(
+            body_results(&sig, 1, None),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
         assert_eq!(body_results(&sig, 2, None), Ok(()));
         assert_eq!(body_results(&sig, 1, Some(&Expr::Int(2))), Ok(()));
-        assert_eq!(body_results(&sig, 1, Some(&Expr::Int(3))), Err(count()));
-        assert_eq!(body_results(&sig, 2, Some(&Expr::Int(2))), Err(count()));
+        assert_eq!(
+            body_results(&sig, 1, Some(&Expr::Int(3))),
+            Err(count().site(RuleSite::Check("signature and emit")))
+        );
+        assert_eq!(
+            body_results(&sig, 2, Some(&Expr::Int(2))),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
         let two = Expr::Add(Box::new(Expr::Int(1)), Box::new(Expr::Int(1)));
         assert_eq!(body_results(&sig, 1, Some(&two)), Ok(()));
         let mut explicit = sig.clone();
@@ -373,13 +366,19 @@ mod tests {
         };
         explicit.results = vec![ResultRule::One(p.clone()); 2];
         assert_eq!(body_results(&explicit, 1, Some(&two)), Ok(()));
-        assert_eq!(body_results(&explicit, 2, Some(&two)), Err(count()));
+        assert_eq!(
+            body_results(&explicit, 2, Some(&two)),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
         let mut unknown = sig.clone();
         unknown
             .settings
             .push(SettingType::Number(DType::I64, Some(1), Some(3)));
         unknown.results = vec![ResultRule::Repeat(p.clone(), Expr::Setting(0))];
-        assert_eq!(body_results(&unknown, 0, None), Err(count()));
+        assert_eq!(
+            body_results(&unknown, 0, None),
+            Err(count().site(RuleSite::Check("body yields")))
+        );
     }
     #[test]
     fn repeated_length_changes_the_whole_call_claim() {
@@ -426,14 +425,16 @@ mod tests {
     }
 }
 #[cfg(test)]
+pub(super) fn field_changed(b: &[u8], i: usize, replacement: &[u8]) -> Vec<u8> {
+    let mut fields = items(b).collect::<Vec<_>>();
+    fields[i] = replacement;
+    tuple(&fields)
+}
+
+#[cfg(test)]
 mod mutations {
     use super::*;
     use boundary::{list, sum, unit};
-    fn field_changed(b: &[u8], i: usize, replacement: &[u8]) -> Vec<u8> {
-        let mut fields = items(b).collect::<Vec<_>>();
-        fields[i] = replacement;
-        tuple(&fields)
-    }
     fn refusal(m: &[u8], name: &str, reason: &str) {
         Value::read("meaning", m).unwrap();
         let e = definition(m).unwrap_err();
@@ -748,30 +749,25 @@ mod mutations {
             "core.tensor/reshape@1",
         ] {
             let m = meaning(name).unwrap().bytes();
-            refusal(&field_changed(m, 1, b"example"), "Unsupported", "operation");
-            refusal(
-                &field_changed(m, 3, &2u32.to_le_bytes()),
-                "Unsupported",
-                "operation",
-            );
+            registration::unsupported_at_row(&field_changed(m, 1, b"example"));
+            registration::unsupported_at_row(&field_changed(m, 3, &2u32.to_le_bytes()));
         }
     }
 
     #[test]
-    fn unregistered_count_expressions_are_never_run() {
+    fn definition_count_checks_are_independent_of_registration() {
         let m = meaning("core.key/rng_split@1").unwrap().bytes();
         let signature = field(m, 4);
         let port = arg(field(field(signature, 2), 0), 0);
         let zero = sum(0, &[&0i64.to_le_bytes()]);
-        // A computed zero would fail the count check if the evaluator ran.
         let computed = sum(15, &[&zero, &zero]);
         let repeated = sum(2, &[port, &computed]);
         let changed = field_changed(m, 4, &field_changed(signature, 2, &tuple(&[&repeated])));
-        refusal(&changed, "DefinitionInvalid", "rule");
+        refusal(&changed, "PortMismatch", "count");
         refusal(
             &field_changed(&changed, 1, b"example"),
-            "Unsupported",
-            "operation",
+            "PortMismatch",
+            "count",
         );
         let t = arg(field(m, 6), 0);
         let rows = field(t, 1);
@@ -793,8 +789,8 @@ mod mutations {
         let changed = field_changed(t, 1, &field_changed(rows, 3, &other));
         refusal(
             &field_changed(m, 6, &sum(3, &[&changed])),
-            "DefinitionInvalid",
-            "rule",
+            "PortMismatch",
+            "count",
         );
     }
     #[test]
@@ -983,3 +979,6 @@ mod mutations {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) mod registration;

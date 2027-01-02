@@ -5,6 +5,11 @@ pub(super) const POLICY_SCHEMA: [u8; 32] = [
     21, 210, 16, 74, 21, 122, 253, 192, 131, 182, 233,
 ];
 
+const ADOPTION_SCHEMA: [u8; 32] = [
+    140, 185, 16, 121, 121, 3, 105, 207, 182, 117, 13, 49, 118, 100, 97, 142, 199, 245, 116, 122,
+    5, 132, 125, 142, 255, 138, 238, 254, 51, 186, 199, 203,
+];
+
 const ARITHMETIC_SCHEMA: [u8; 32] = [
     100, 156, 22, 81, 86, 58, 85, 253, 14, 225, 87, 48, 221, 15, 51, 116, 32, 69, 96, 184, 70, 94,
     198, 49, 115, 198, 26, 213, 134, 195, 246, 122,
@@ -90,6 +95,11 @@ const RUN_SCHEMA: [u8; 32] = [
     121, 194, 49, 176, 143, 13, 252, 32, 164, 11, 235, 0,
 ];
 
+const SHARDS_SCHEMA: [u8; 32] = [
+    148, 98, 181, 35, 149, 182, 14, 115, 162, 6, 144, 117, 161, 26, 6, 2, 234, 161, 79, 153, 153,
+    147, 215, 7, 234, 255, 149, 62, 237, 37, 37, 173,
+];
+
 const WORKER_SCHEMA: [u8; 32] = [
     144, 172, 56, 89, 64, 51, 17, 40, 163, 159, 28, 7, 53, 194, 177, 6, 78, 40, 82, 3, 59, 43, 164,
     62, 75, 18, 182, 39, 76, 95, 187, 173,
@@ -103,6 +113,15 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/policy/definition.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        ADOPTION_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/adoption.toml"),
+            include_bytes!("../../../../schemas/contracts/project.toml"),
         ],
     );
 
@@ -250,6 +269,15 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/run.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        SHARDS_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/shards.toml"),
+            include_bytes!("../../../../schemas/contracts/data.toml"),
         ],
     );
 

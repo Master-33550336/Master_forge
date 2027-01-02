@@ -33,10 +33,11 @@ fn every_record_round_trips_with_independent_identities() {
         let expected = named::record(name, row.get("value").unwrap());
         let n = bytes.len();
         let record = Record::decode(&bytes, n, DEPTH).unwrap_or_else(|e| panic!("{id}: {e}"));
-        let wire = if name == "QuarantineShard" {
-            "Quarantine"
-        } else {
-            name
+        let wire = match name {
+            "PreviewRecord" => "Preview",
+            "ConsentRecord" => "Consent",
+            "QuarantineShard" => "Quarantine",
+            _ => name,
         };
         assert_eq!(record.name(), format!("{wire}@1"), "{id}");
         assert_eq!(record, expected, "{id}");
@@ -71,7 +72,7 @@ fn every_record_round_trips_with_independent_identities() {
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (71, 299, 25, 27)
+        (75, 306, 25, 27)
     );
     let fields = [
         "candidate",
@@ -196,7 +197,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1400);
+    assert_eq!(ids.len(), 1493);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
