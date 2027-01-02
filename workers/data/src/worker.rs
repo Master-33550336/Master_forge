@@ -7,6 +7,7 @@ use crate::{
 use mf_types::{ObjectId, ObjectType, records::*};
 use mf_worker::{Answer, BudgetRead, Call, Worker};
 use std::io;
+mod candidate;
 
 type ReadInput<'a> = dyn Fn(&str, ObjectId) -> io::Result<Vec<u8>> + 'a;
 
@@ -83,6 +84,7 @@ fn order_budget(
 }
 
 pub struct DataWorker {
+    materialise: bool,
     spec: Option<ManifestSpec>,
     launcher_limit: usize,
     limit: usize,
@@ -93,10 +95,20 @@ impl DataWorker {
     /// The launcher supplies the job's byte and nesting limits.
     pub fn new(limit: usize, depth: usize) -> Self {
         Self {
+            materialise: false,
             spec: None,
             launcher_limit: limit,
             limit,
             depth,
+        }
+    }
+
+    /// The materialisation job includes the candidate and all stored
+    /// evidence. A validation-only job still emits just the two reports.
+    pub fn materialiser(limit: usize, depth: usize) -> Self {
+        Self {
+            materialise: true,
+            ..Self::new(limit, depth)
         }
     }
 
@@ -210,6 +222,7 @@ impl DataWorker {
             }
             _ => return Err(RecipeError::WrongPairing.to_string()),
         };
+        let mut accepted = candidate::Rows::default();
         let mut totals = Counts::default();
         let mut quarantine = QuarantineShard { rows: vec![] };
         let mut complete = true;
@@ -223,6 +236,9 @@ impl DataWorker {
             charge(&mut remaining, data.capacity())?;
             let result = scan_with_budget(data.as_slice(), decoder, &mut remaining, |row, free| {
                 totals.record(row.disposition).map_err(|_| Error::Limit)?;
+                if self.materialise && matches!(row.disposition, Row::Accepted) {
+                    accepted.keep(source, &row, free)?;
+                }
                 if let Row::Quarantined(reason) = row.disposition {
                     // The slot contains the occurrence and fixed fields. Charge
                     // owned payloads separately before copying any of them.
@@ -273,6 +289,9 @@ impl DataWorker {
             order
                 .check_coverage(inventory.iter().copied())
                 .map_err(|e| e.to_string())?;
+            if self.materialise {
+                accepted.arrange(&order);
+            }
         }
         let counts = totals.finish();
         let report = ValidationReport {
@@ -301,6 +320,16 @@ impl DataWorker {
                     |_| "Cannot stage quarantine within the memory limit. Check spans and quota.",
                 )?,
             ));
+        }
+        if self.materialise {
+            accepted.finish(
+                spec,
+                &schema.kind,
+                report,
+                &mut answer,
+                remaining,
+                self.depth,
+            )?;
         }
         Ok(answer)
     }

@@ -231,6 +231,11 @@ fn order_budget_includes_decode_and_uniqueness_before_reporting() {
     assignment("order");
 }
 
+#[test]
+fn assignment_stages_the_manifest_and_every_referenced_output() {
+    assignment("materialise");
+}
+
 fn assignment(mode: &str) {
     use mf_types::RequestId;
     use mf_wire::{
@@ -360,13 +365,12 @@ fn assignment(mode: &str) {
             .unwrap();
     }
     let mut output = vec![];
-    mf_worker::serve(
-        &mut input.as_slice(),
-        &mut output,
-        &dir,
-        &mut DataWorker::new(65536, 32),
-    )
-    .unwrap();
+    let mut worker = if mode == "materialise" {
+        DataWorker::materialiser(65536, 32)
+    } else {
+        DataWorker::new(65536, 32)
+    };
+    mf_worker::serve(&mut input.as_slice(), &mut output, &dir, &mut worker).unwrap();
     let mut stream = output.as_slice();
     if matches!(mode, "rows" | "overlap" | "frame" | "output" | "order") {
         std::fs::remove_dir_all(dir).unwrap();
@@ -381,7 +385,7 @@ fn assignment(mode: &str) {
         assert!(stream.is_empty());
         return;
     }
-    if mode != "complete" {
+    if !matches!(mode, "complete" | "materialise") {
         std::fs::remove_dir_all(dir).unwrap();
         let Message::Final(result) = codec.receive(&mut stream).unwrap().unwrap().body else {
             panic!("a design above the assignment memory limit reached the run");
@@ -406,6 +410,32 @@ fn assignment(mode: &str) {
         }
     };
     assert_eq!(final_record.outcome(), Outcome::Complete);
+    if mode == "materialise" {
+        assert!(stream.is_empty());
+        assert_eq!(final_record.outputs.len(), 6);
+        let manifest = DataManifest::decode(&chunks[DataManifest::NAME], 65536, 32).unwrap();
+        assert_eq!(
+            manifest.validation.report,
+            id(&chunks[ValidationReport::NAME])
+        );
+        assert_eq!(manifest.dedup.parameters, id(&chunks[DedupParams::NAME]));
+        assert_eq!(
+            manifest.dedup.normalized_keys,
+            id(&chunks[DuplicateKeys::NAME])
+        );
+        assert_eq!(manifest.dedup.statistics, id(&chunks[DedupStats::NAME]));
+        assert_eq!(manifest.shards.len(), 1);
+        for item in final_record.outputs {
+            let object = ObjectType::BLOB.id_of(&chunks[item.name()]);
+            assert_eq!(item.object(), object.as_bytes());
+            assert_eq!(
+                std::fs::read(dir.join(object.to_hex())).unwrap(),
+                chunks[item.name()]
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
     assert_eq!(final_record.outputs.len(), 2);
     assert!(stream.is_empty());
     for (name, key) in [
@@ -556,3 +586,6 @@ fn token_storage_requires_the_declared_numeric_schema() {
     let error = run(&spec, &files).unwrap_err();
     assert_eq!(error, mf_types::Reason::RecordNeedsParquet.to_string());
 }
+
+#[path = "recipe/materialise.rs"]
+mod materialise;

@@ -168,6 +168,20 @@ pub fn write_shards(
     limit: usize,
     mut emit: impl FnMut(Shard, Vec<u8>) -> Result<(), ShardError>,
 ) -> Result<(), ShardError> {
+    write_with_budget(plan, schema, accepted, limit, |shard, file| {
+        emit(shard, file)?;
+        Ok(limit)
+    })
+}
+
+/// A collecting sink returns its remaining budget before the next file.
+pub(crate) fn write_with_budget(
+    plan: &ShardPlan,
+    schema: &SchemaKind,
+    accepted: &[Accepted<'_>],
+    mut limit: usize,
+    mut emit: impl FnMut(Shard, Vec<u8>) -> Result<usize, ShardError>,
+) -> Result<(), ShardError> {
     plan.check_schema(schema).map_err(ShardError::Contract)?;
     let (width, expected) = match (&plan.representation, schema) {
         (Representation::Parquet, _) => (1, None),
@@ -254,7 +268,7 @@ pub fn write_shards(
             }
             file
         };
-        emit(
+        limit = emit(
             Shard {
                 representation: plan.representation.clone(),
                 elements,
