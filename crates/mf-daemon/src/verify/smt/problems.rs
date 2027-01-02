@@ -17,6 +17,27 @@ pub struct Pipeline {
     pub step: i64,
     pub ops: Vec<Op>,
 }
+impl Op {
+    // Exact pooling checks divisibility separately. For an upper bound
+    // its floor still bounds every divisible input in the interval.
+    fn next(self, n: i64) -> Result<Option<i64>, Error> {
+        Ok(Some(match self {
+            Self::Exact(k) => n / k,
+            Self::Ceil(k) => n / k + i64::from(n % k != 0),
+            Self::Window { width, stride, pad } => {
+                let padded = i128::from(n) + 2 * i128::from(pad);
+                if padded < i128::from(width) {
+                    return Ok(None);
+                }
+                let result = (padded - i128::from(width)) / i128::from(stride) + 1;
+                i64::try_from(result).map_err(|_| Error::Question(
+                    "The window result exceeds the machine width. Reduce the length or padding.",
+                ))?
+            }
+        }))
+    }
+}
+
 impl Pipeline {
     pub(super) fn validate(&self) -> Result<(), Error> {
         if self.first < 0 || self.last.is_some_and(|n| n < self.first) || self.step <= 0 {
@@ -35,6 +56,14 @@ impl Pipeline {
                 ));
             }
         }
+        // Each operation is nondecreasing on inputs that pass its guard.
+        // Check every intermediate size, even before a later reduction.
+        let span = self.last.unwrap_or(i64::MAX) - self.first;
+        let mut high = self.first + span / self.step * self.step;
+        for op in &self.ops {
+            let Some(next) = op.next(high)? else { break };
+            high = next;
+        }
         Ok(())
     }
     pub fn violates(&self, n: i64) -> Result<bool, Error> {
@@ -47,23 +76,15 @@ impl Pipeline {
         }
         let mut length = n;
         for op in &self.ops {
-            length = match *op {
-                Op::Exact(k) => {
-                    if length % k != 0 {
-                        return Ok(true);
-                    }
-                    length / k
-                }
-                Op::Ceil(k) => length / k + i64::from(length % k != 0),
-                Op::Window { width, stride, pad } => {
-                    let padded = i128::from(length) + 2 * i128::from(pad);
-                    if padded < i128::from(width) {
-                        return Ok(true);
-                    }
-                    i64::try_from((padded-i128::from(width))/i128::from(stride)+1)
-                        .map_err(|_|Error::Question("The window result exceeds the machine width. Reduce the length or padding."))?
-                }
+            if let Op::Exact(k) = *op
+                && length % k != 0
+            {
+                return Ok(true);
+            }
+            let Some(next) = op.next(length)? else {
+                return Ok(true);
             };
+            length = next;
         }
         Ok(length < 1)
     }

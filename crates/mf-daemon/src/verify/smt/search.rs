@@ -65,6 +65,40 @@ pub(super) fn validate_scope(scope: &Scope) -> Result<(), Error> {
             return Err(Error::Produced(i));
         }
     }
+    // AIR can use an open product for substitution in a conditioned law.
+    // Check those products again with only the unconditional bounds. This
+    // view is for validation alone. Search and replay keep every premise.
+    fn products(laws: &[Constraint], bounds: &Scope) -> Result<(), Error> {
+        for law in laws {
+            if let Constraint::Conditioned {
+                left,
+                right,
+                premises,
+            } = law
+            {
+                for side in [left, right] {
+                    if matches!(side, Dim::Product(..)) {
+                        bounds
+                            .check_shape(std::slice::from_ref(side))
+                            .map_err(Error::Invalid)?;
+                    }
+                }
+                products(premises, bounds)?;
+            }
+        }
+        Ok(())
+    }
+    if scope
+        .constraints
+        .iter()
+        .any(|c| matches!(c, Constraint::Conditioned { .. }))
+    {
+        let mut bounds = scope.clone();
+        bounds
+            .constraints
+            .retain(|c| !matches!(c, Constraint::Conditioned { .. }));
+        products(&scope.constraints, &bounds)?;
+    }
     Ok(())
 }
 

@@ -388,3 +388,108 @@ fn interval_template_preserves_width_only_where_declared() {
     c.domain.0 = 0;
     assert!(Relation::width_template(&c).is_err());
 }
+
+#[test]
+fn an_open_product_stays_out_of_width_and_cost_queries() {
+    let product = Dim::Product(Box::new(Var(1)), Box::new(Var(2)));
+    let mut domain = Scope {
+        lengths: vec![Length::Open(None); 3],
+        constraints: vec![Constraint::Conditioned {
+            left: Var(0),
+            right: product.clone(),
+            premises: vec![],
+        }],
+    };
+    domain.validate(&[]).unwrap();
+    assert!(check_widths(&domain, &[]).is_err());
+    let cost = |domain| CostBound {
+        domain,
+        owners: vec![0],
+        charges: vec![(0, Var(0))],
+        bound: 4,
+    };
+    assert!(check_cost_bound(&cost(domain.clone())).is_err());
+    domain.constraints = vec![Constraint::Conditioned {
+        left: Var(0),
+        right: Num(4),
+        premises: domain.constraints,
+    }];
+    domain.validate(&[]).unwrap();
+    assert!(check_widths(&domain, &[]).is_err());
+    assert!(check_cost_bound(&cost(domain)).is_err());
+}
+
+#[test]
+fn every_window_result_must_fit_before_search() {
+    let mut p = Pipeline {
+        first: i64::MAX,
+        last: Some(i64::MAX),
+        step: 1,
+        ops: vec![Op::Window {
+            width: 1,
+            stride: 1,
+            pad: 1,
+        }],
+    };
+    assert!(p.violates(p.first).is_err());
+    assert!(check_lengths(&p).is_err());
+    p.ops.push(Op::Ceil(2));
+    assert!(check_lengths(&p).is_err());
+    p.first -= 2;
+    p.step = 3;
+    assert!(check_lengths(&p).is_ok());
+    assert!(!p.violates(p.first).unwrap());
+    p.last = None;
+    p.step = 1;
+    assert!(check_lengths(&p).is_err());
+}
+
+#[test]
+fn only_a_cost_above_the_bound_is_a_witness() {
+    let c = CostBound {
+        domain: Scope {
+            lengths: vec![open(4)],
+            constraints: vec![],
+        },
+        owners: vec![0],
+        charges: vec![(0, Var(0))],
+        bound: 3,
+    };
+    let q = check_cost_bound(&c).unwrap();
+    for bad in [b"sat ((d0 2))", b"sat ((d0 3))"] {
+        assert_eq!(q.read(bad, 0), Err(ReplayError::NotWitness));
+    }
+    assert!(q.read(b"sat ((d0 4))", 0).is_ok());
+    for engine in [Engine::Z3, Engine::Cvc5] {
+        let script = q.commands(engine, 4096).unwrap();
+        assert!(script.check.contains("(assert (> (+ 0 0 d0) 3))"));
+    }
+}
+
+#[test]
+fn lengths_ask_for_a_failure_and_contracts_for_an_input_without_a_pair() {
+    let p = pipeline();
+    let r = Relation {
+        inputs: vec![None],
+        outputs: vec![None],
+        pre: vec![],
+        assumptions: vec![],
+        post: vec![Test::Equal(Var(0), Var(1))],
+    };
+    let [_, pair, none] = vacuity(&r).unwrap();
+    for engine in [Engine::Z3, Engine::Cvc5] {
+        let length = check_lengths(&p).unwrap().commands(engine, 4096).unwrap();
+        assert!(
+            length
+                .check
+                .contains("(assert (not (and g0 g1 (>= l1 1))))")
+        );
+        let yes = pair.commands(engine, 4096).unwrap();
+        assert!(yes.check.contains("(assert (and true true (= d0 d1)))"));
+        let no = none.commands(engine, 4096).unwrap();
+        assert!(
+            no.check
+                .contains("(assert (forall ((d1 Int)) (not (and true true (= d0 d1)))))")
+        );
+    }
+}
