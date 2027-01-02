@@ -187,6 +187,7 @@ def small():
               {key: values[1:] for key, values in group.items()}]
     require([len(g['spans']) for g in groups] == [1, 2], 'short non-final group')
     candidate = [dict(whole[0], groups=groups)]
+    require(not check_spans(records, candidate), 'short non-final group')
     yield case('span_short_nonfinal_group', 'validate_spans', dict(records=records, shards=candidate), 'Refused')
 
 

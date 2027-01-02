@@ -323,5 +323,5 @@ fn independent_shard_examples() {
         assert_eq!(row["disposition"], result, "{name}");
         accepted += usize::from(result == "Accepted");
     }
-    assert_eq!((names.len(), accepted, ids.len()), (47, 17, 3));
+    assert_eq!((names.len(), accepted, ids.len()), (48, 17, 3));
 }
