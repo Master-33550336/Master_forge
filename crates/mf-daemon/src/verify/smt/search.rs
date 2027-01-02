@@ -1,7 +1,7 @@
 //! Search questions retain the original subject. No answer here is a proof.
 use super::*;
 use ReplayError as Error;
-use std::{collections::BTreeSet, time::Instant};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy)]
 pub enum SiteKind {
@@ -49,13 +49,7 @@ pub struct Question<'a> {
 pub enum Answer {
     Candidate(Purpose, Vec<i64>),
     Unsat(Purpose, Vec<usize>),
-    Unknown,
-}
-#[derive(Debug, PartialEq, Eq)]
-pub struct Core {
-    pub sites: Vec<usize>,
-    /// Inclusion minimal under the deletion checks, not minimum cost.
-    pub minimal: bool,
+    Unknown(Option<String>),
 }
 
 pub(super) fn validate_scope(scope: &Scope) -> Result<(), Error> {
@@ -214,8 +208,13 @@ impl<'a> Question<'a> {
     }
     /// Replay sat replies, including all output choices for a finite
     /// no-output counterexample. No raw solver result can grant a status.
-    pub fn read(&self, reply: &[u8], output_budget: usize) -> Result<Answer, Error> {
-        let mut input = Model(std::str::from_utf8(reply).map_err(|_| Error::Malformed)?);
+    pub(crate) fn read(
+        &self,
+        reply: &[u8],
+        output_budget: usize,
+        reply_bytes: usize,
+    ) -> Result<Answer, Error> {
+        let mut input = Model::new(reply, reply_bytes)?;
         let part = self.purpose();
         let answer = match input.token() {
             "sat" => {
@@ -247,7 +246,7 @@ impl<'a> Question<'a> {
                 }
                 Answer::Unsat(part, core.into_iter().collect())
             }
-            "unknown" => Answer::Unknown,
+            "unknown" => Answer::Unknown(input.reason()?),
             _ => return Err(Error::Malformed),
         };
         input.expect("")?;
@@ -269,52 +268,5 @@ impl<'a> Question<'a> {
         };
         validate_scope(&q.subset(scope, sites, hard))?;
         Ok(q)
-    }
-    pub fn minimal_core(
-        &self,
-        reply: &[u8],
-        mut calls: usize,
-        deadline: Instant,
-        mut run: impl FnMut(&Self, Instant) -> Result<Vec<u8>, Error>,
-    ) -> Result<Core, Error> {
-        let Answer::Unsat(Purpose::Width, mut sites) = self.read(reply, 0)? else {
-            return Err(Error::Core);
-        };
-        let mut probe = |labels: &[usize]| {
-            let q = self.core_sites(labels)?;
-            if calls == 0 || Instant::now() >= deadline {
-                return Err(Error::Budget);
-            }
-            calls -= 1;
-            let raw = run(&q, deadline)?;
-            let answer = q.read(&raw, 0)?;
-            if Instant::now() >= deadline {
-                return Err(Error::Budget);
-            }
-            Ok(answer)
-        };
-        if !matches!(probe(&sites)?, Answer::Unsat(..)) {
-            return Err(Error::Core);
-        }
-        let mut i = 0;
-        while i < sites.len() {
-            let mut trial = sites.clone();
-            trial.remove(i);
-            match probe(&trial) {
-                Ok(Answer::Unsat(..)) => sites = trial,
-                Ok(Answer::Candidate(..)) => i += 1,
-                Ok(Answer::Unknown) | Err(Error::Budget) => {
-                    return Ok(Core {
-                        sites,
-                        minimal: false,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(Core {
-            sites,
-            minimal: true,
-        })
     }
 }

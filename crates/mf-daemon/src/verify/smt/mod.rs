@@ -11,7 +11,7 @@ mod search;
 pub use emit::{Commands, Engine};
 pub use problems::{Corner, CostBound, Op, Pipeline, Relation, Test};
 pub use search::{
-    Answer, Core, Purpose, Question, RepairClass, Site, SiteKind, check_cost_bound, check_lengths,
+    Answer, Purpose, Question, RepairClass, Site, SiteKind, check_cost_bound, check_lengths,
     check_widths, vacuity,
 };
 
@@ -114,13 +114,17 @@ fn replay_widths(scope: &Scope, values: &[i64]) -> Result<(), ReplayError> {
 /// Read a successful SMT-LIB check followed by the requested get-value
 /// pairs. The caller handles other solver outcomes separately. Each binder
 /// occurs once in declaration order. No solver term is evaluated here.
-pub fn replay_reply<'a>(scope: &'a Scope, reply: &[u8]) -> Result<WidthWitness<'a>, ReplayError> {
+pub fn replay_reply<'a>(
+    scope: &'a Scope,
+    reply: &[u8],
+    reply_bytes: usize,
+) -> Result<WidthWitness<'a>, ReplayError> {
+    let mut input = Model::new(reply, reply_bytes)?;
     // A get-value request requires at least one term. Ground checks go
     // through direct evaluation, without asking for an empty substitution.
     if scope.lengths.is_empty() {
         return Err(ReplayError::Malformed);
     }
-    let mut input = Model(std::str::from_utf8(reply).map_err(|_| ReplayError::Malformed)?);
     input.expect("sat")?;
     let values = input.values(scope.lengths.len(), false)?;
     input.expect("")?;
@@ -131,6 +135,36 @@ pub fn replay_reply<'a>(scope: &'a Scope, reply: &[u8]) -> Result<WidthWitness<'
 struct Model<'a>(&'a str);
 
 impl<'a> Model<'a> {
+    fn new(bytes: &'a [u8], budget: usize) -> Result<Self, ReplayError> {
+        if bytes.len() > budget {
+            return Err(ReplayError::Budget);
+        }
+        Ok(Self(
+            std::str::from_utf8(bytes).map_err(|_| ReplayError::Malformed)?,
+        ))
+    }
+
+    fn reason(&mut self) -> Result<Option<String>, ReplayError> {
+        if self.0.trim_matches([' ', '\t', '\n', '\r']).is_empty() {
+            return Ok(None);
+        }
+        self.expect("(")?;
+        self.expect(":reason-unknown")?;
+        let rest = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
+        let reason = if let Some(rest) = rest.strip_prefix('"') {
+            let (reason, tail) = rest.split_once('"').ok_or(ReplayError::Malformed)?;
+            self.0 = tail;
+            reason
+        } else {
+            self.token()
+        };
+        if matches!(reason, "" | "(" | ")") || reason.chars().any(char::is_control) {
+            return Err(ReplayError::Malformed);
+        }
+        self.expect(")")?;
+        Ok(Some(reason.to_owned()))
+    }
+
     fn values(&mut self, count: usize, signed: bool) -> Result<Vec<i64>, ReplayError> {
         if count == 0 {
             return Ok(Vec::new());

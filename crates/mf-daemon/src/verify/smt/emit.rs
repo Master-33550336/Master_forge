@@ -15,6 +15,20 @@ pub struct Commands {
     pub check: String,
     pub on_sat: String,
     pub on_unsat: &'static str,
+    pub on_unknown: &'static str,
+}
+
+impl Commands {
+    /// Exact staged input for the supervised call, including continuations.
+    pub fn input(&self) -> String {
+        [
+            self.check.as_str(),
+            &self.on_sat,
+            self.on_unsat,
+            self.on_unknown,
+        ]
+        .concat()
+    }
 }
 
 fn int(n: i64) -> String {
@@ -300,13 +314,15 @@ impl Question<'_> {
         } else {
             ""
         };
-        if s.remaining < on_unsat.len() {
+        let on_unknown = "(get-info :reason-unknown)\n";
+        if s.remaining < on_unsat.len() + on_unknown.len() {
             return Err(ReplayError::Budget);
         }
         Ok(Commands {
             check,
             on_sat: s.text,
             on_unsat,
+            on_unknown,
         })
     }
 }

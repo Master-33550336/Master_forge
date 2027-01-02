@@ -3,7 +3,6 @@ use mf_air::v3_types::{
     Dim::{Length as Var, Literal as Num},
     Range,
 };
-use std::time::{Duration, Instant};
 
 fn open(n: i64) -> Length {
     Length::Open(Some(Range {
@@ -46,7 +45,7 @@ fn no_forged_or_partial_site_list() {
         "unknown (s1)",
         "unsat (d0)",
     ] {
-        assert!(q.read(bad.as_bytes(), 0).is_err(), "{bad}");
+        assert!(q.read(bad.as_bytes(), 0, 4096).is_err(), "{bad}");
     }
     for engine in [Engine::Z3, Engine::Cvc5] {
         let script = q.commands(engine, 4096).unwrap();
@@ -61,43 +60,6 @@ fn no_forged_or_partial_site_list() {
     assert!(check_widths(&scope, &sites).is_err());
     sites[0].count = usize::MAX;
     assert!(check_widths(&scope, &sites).is_err());
-}
-#[test]
-fn deletion_rechecks_just_the_core_against_the_laws() {
-    let (scope, sites) = pins();
-    let q = check_widths(&scope, &sites).unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    let raw = b"unsat (s0 s1 s2)";
-    let probe = |trial: &Question<'_>, _: Instant| {
-        let script = trial.commands(Engine::Z3, 4096).unwrap();
-        let s = &script.check;
-        assert!(s.contains("(mod d0 2)"));
-        Ok(if !s.contains(":named s0") {
-            b"sat ((d0 4))".to_vec()
-        } else if s.contains(":named s2") {
-            b"unsat (s0 s2)".to_vec()
-        } else {
-            b"sat ((d0 2))".to_vec()
-        })
-    };
-    assert_eq!(
-        q.minimal_core(raw, 4, until, probe).unwrap(),
-        Core {
-            sites: vec![0, 2],
-            minimal: true
-        }
-    );
-    assert!(!q.minimal_core(raw, 1, until, probe).unwrap().minimal);
-    assert!(q.minimal_core(b"unsat (s1)", 4, until, probe).is_err());
-    assert!(q.minimal_core(raw, 0, until, probe).is_err());
-    assert!(
-        q.minimal_core(raw, 4, Instant::now(), |_, _| panic!())
-            .is_err()
-    );
-    assert!(
-        q.minimal_core(raw, 4, until, |_, _| Ok(b"unknown".to_vec()))
-            .is_err()
-    );
 }
 fn pipeline() -> Pipeline {
     Pipeline {
@@ -120,7 +82,10 @@ fn violating_lengths_must_be_in_the_progression_and_fail_original_guards() {
     let q = check_lengths(&p).unwrap();
     for n in 0..12 {
         let raw = format!("sat ((d0 {n}))");
-        assert_eq!(q.read(raw.as_bytes(), 0).is_ok(), matches!(n, 1 | 5 | 9));
+        assert_eq!(
+            q.read(raw.as_bytes(), 0, 4096).is_ok(),
+            matches!(n, 1 | 5 | 9)
+        );
     }
     for op in [
         Op::Exact(0),
@@ -160,13 +125,23 @@ fn violating_lengths_must_be_in_the_progression_and_fail_original_guards() {
     );
     let mut p = pipeline();
     p.ops[1] = Op::Ceil(2);
-    assert!(check_lengths(&p).unwrap().read(b"sat ((d0 1))", 0).is_err());
+    assert!(
+        check_lengths(&p)
+            .unwrap()
+            .read(b"sat ((d0 1))", 0, 4096)
+            .is_err()
+    );
     p.ops[0] = Op::Window {
         width: 4,
         stride: 1,
         pad: 1,
     };
-    assert!(check_lengths(&p).unwrap().read(b"sat ((d0 1))", 0).is_ok());
+    assert!(
+        check_lengths(&p)
+            .unwrap()
+            .read(b"sat ((d0 1))", 0, 4096)
+            .is_ok()
+    );
 }
 #[test]
 fn a_cost_corner_is_admissible_or_only_an_enclosure() {
@@ -189,7 +164,7 @@ fn a_cost_corner_is_admissible_or_only_an_enclosure() {
     assert!(
         check_cost_bound(&c)
             .unwrap()
-            .read(b"sat ((d0 4)(d1 4))", 0)
+            .read(b"sat ((d0 4)(d1 4))", 0, 4096)
             .is_err()
     );
     c.bound = 8;
@@ -198,7 +173,7 @@ fn a_cost_corner_is_admissible_or_only_an_enclosure() {
     assert!(
         check_cost_bound(&c)
             .unwrap()
-            .read(b"sat ((d0 1)(d1 4))", 0)
+            .read(b"sat ((d0 1)(d1 4))", 0, 4096)
             .is_ok()
     );
     c.charges[0].1 = Dim::Remainder(Box::new(Var(0)), 3);
@@ -218,12 +193,12 @@ fn one_pair_does_not_cover_every_input() {
         post: vec![Test::Equal(Var(0), Dim::Scale(2, Box::new(Var(1))))],
     };
     let [a, b, c] = vacuity(&r).unwrap();
-    assert!(a.read(b"sat ((d0 3))", 0).is_ok());
-    assert!(b.read(b"sat ((d0 2)(d1 1))", 0).is_ok());
-    assert!(b.read(b"sat ((d0 2)(d1 (- 1)))", 0).is_err());
-    assert!(c.read(b"sat ((d0 2))", 5).is_err());
-    assert!(c.read(b"sat ((d0 3))", 4).is_err());
-    assert!(c.read(b"sat ((d0 3))", 5).is_ok());
+    assert!(a.read(b"sat ((d0 3))", 0, 4096).is_ok());
+    assert!(b.read(b"sat ((d0 2)(d1 1))", 0, 4096).is_ok());
+    assert!(b.read(b"sat ((d0 2)(d1 (- 1)))", 0, 4096).is_err());
+    assert!(c.read(b"sat ((d0 2))", 5, 4096).is_err());
+    assert!(c.read(b"sat ((d0 3))", 4, 4096).is_err());
+    assert!(c.read(b"sat ((d0 3))", 5, 4096).is_ok());
     for engine in [Engine::Z3, Engine::Cvc5] {
         assert!(c.commands(engine, 4096).unwrap().check.contains("forall"));
     }
@@ -231,7 +206,7 @@ fn one_pair_does_not_cover_every_input() {
     r.outputs[0] = None;
     assert!(
         vacuity(&r).unwrap()[2]
-            .read(b"sat ((d0 3))", usize::MAX)
+            .read(b"sat ((d0 3))", usize::MAX, 4096)
             .is_err()
     );
     r.assumptions.push(Test::Equal(Var(1), Num(2)));
@@ -295,14 +270,14 @@ fn bounded_signed_outputs_replay_without_making_them_shape_extents() {
     };
     let [a, b, c] = vacuity(&r).unwrap();
     assert_eq!(
-        b.read(b"sat ((d0 1)(d1 (- 1)))", 0).unwrap(),
+        b.read(b"sat ((d0 1)(d1 (- 1)))", 0, 4096).unwrap(),
         Answer::Candidate(Purpose::Pair, vec![1, -1])
     );
-    assert!(a.read(b"sat ((d0 2))", 0).is_err());
-    assert!(a.read(b"sat ((d0 4))", 0).is_err());
-    assert!(b.read(b"sat ((d0 1)(d1 (- 0)))", 0).is_err());
-    assert!(c.read(b"sat ((d0 1))", 6).is_err());
-    assert!(c.read(b"sat ((d0 3))", 6).is_ok());
+    assert!(a.read(b"sat ((d0 2))", 0, 4096).is_err());
+    assert!(a.read(b"sat ((d0 4))", 0, 4096).is_err());
+    assert!(b.read(b"sat ((d0 1)(d1 (- 0)))", 0, 4096).is_err());
+    assert!(c.read(b"sat ((d0 1))", 6, 4096).is_err());
+    assert!(c.read(b"sat ((d0 3))", 6, 4096).is_ok());
     let mut bad = r;
     bad.outputs[0] = None;
     assert!(vacuity(&bad).is_err());
@@ -323,11 +298,14 @@ fn original_width_implications_are_never_dropped() {
     let q = check_widths(&scope, &[]).unwrap();
     for n in 1..=9 {
         let raw = format!("sat ((d0 {n}))");
-        assert_eq!(q.read(raw.as_bytes(), 0).is_ok(), n % 2 != 0 || n == 4);
+        assert_eq!(
+            q.read(raw.as_bytes(), 0, 4096).is_ok(),
+            n % 2 != 0 || n == 4
+        );
     }
-    assert_eq!(q.read(b"unknown", 0).unwrap(), Answer::Unknown);
+    assert_eq!(q.read(b"unknown", 0, 4096).unwrap(), Answer::Unknown(None));
     assert_eq!(
-        q.read(b"unsat ()", 0).unwrap(),
+        q.read(b"unsat ()", 0, 4096).unwrap(),
         Answer::Unsat(Purpose::Width, vec![])
     );
     let unbounded = Scope {
@@ -353,16 +331,19 @@ fn contract_output_enumeration_visits_the_last_tuple_and_does_not_wrap() {
         ],
     };
     let q = &vacuity(&r).unwrap()[2];
-    assert_eq!(q.read(b"sat ((d0 1))", 5).unwrap_err(), ReplayError::Budget);
     assert_eq!(
-        q.read(b"sat ((d0 1))", 6).unwrap_err(),
+        q.read(b"sat ((d0 1))", 5, 4096).unwrap_err(),
+        ReplayError::Budget
+    );
+    assert_eq!(
+        q.read(b"sat ((d0 1))", 6, 4096).unwrap_err(),
         ReplayError::NotWitness
     );
     let mut r = r;
     r.outputs[0] = Some((i64::MIN, i64::MAX));
     assert_eq!(
         vacuity(&r).unwrap()[2]
-            .read(b"sat ((d0 1))", usize::MAX)
+            .read(b"sat ((d0 1))", usize::MAX, 4096)
             .unwrap_err(),
         ReplayError::Budget
     );
@@ -376,13 +357,13 @@ fn interval_template_preserves_width_only_where_declared() {
     c.preserve = true;
     let r = Relation::width_template(&c).unwrap();
     let [a, b, d] = vacuity(&r).unwrap();
-    assert!(a.read(b"sat ((d0 3))", 0).is_ok());
-    assert!(b.read(b"sat ((d0 1)(d1 1))", 0).is_ok());
-    assert!(d.read(b"sat ((d0 3))", 2).is_ok());
+    assert!(a.read(b"sat ((d0 3))", 0, 4096).is_ok());
+    assert!(b.read(b"sat ((d0 1)(d1 1))", 0, 4096).is_ok());
+    assert!(d.read(b"sat ((d0 3))", 2, 4096).is_ok());
     c.preserve = false;
     assert!(
         vacuity(&Relation::width_template(&c).unwrap()).unwrap()[2]
-            .read(b"sat ((d0 3))", 2)
+            .read(b"sat ((d0 3))", 2, 4096)
             .is_err()
     );
     c.domain.0 = 0;
@@ -457,9 +438,9 @@ fn only_a_cost_above_the_bound_is_a_witness() {
     };
     let q = check_cost_bound(&c).unwrap();
     for bad in [b"sat ((d0 2))", b"sat ((d0 3))"] {
-        assert_eq!(q.read(bad, 0), Err(ReplayError::NotWitness));
+        assert_eq!(q.read(bad, 0, 4096), Err(ReplayError::NotWitness));
     }
-    assert!(q.read(b"sat ((d0 4))", 0).is_ok());
+    assert!(q.read(b"sat ((d0 4))", 0, 4096).is_ok());
     for engine in [Engine::Z3, Engine::Cvc5] {
         let script = q.commands(engine, 4096).unwrap();
         assert!(script.check.contains("(assert (> (+ 0 0 d0) 3))"));
@@ -491,5 +472,90 @@ fn lengths_ask_for_a_failure_and_contracts_for_an_input_without_a_pair() {
             no.check
                 .contains("(assert (forall ((d1 Int)) (not (and true true (= d0 d1)))))")
         );
+    }
+}
+
+#[test]
+fn ask_for_the_reason_and_keep_both_solver_spellings() {
+    let p = pipeline();
+    let q = check_lengths(&p).unwrap();
+    for engine in [Engine::Z3, Engine::Cvc5] {
+        let script = q.commands(engine, 4096).unwrap();
+        assert_eq!(script.on_unknown, "(get-info :reason-unknown)\n");
+        let n = script.input().len();
+        assert!(q.commands(engine, n).is_ok());
+        assert!(q.commands(engine, n - 1).is_err());
+    }
+    for raw in [
+        "unknown\n(:reason-unknown timeout)",
+        "unknown\n(:reason-unknown \"timeout\")",
+    ] {
+        assert_eq!(
+            q.read(raw.as_bytes(), 0, 4096).unwrap(),
+            Answer::Unknown(Some("timeout".into()))
+        );
+    }
+    assert_eq!(
+        q.read(b"unknown (:reason-unknown \"incomplete theory\")", 0, 4096)
+            .unwrap(),
+        Answer::Unknown(Some("incomplete theory".into()))
+    );
+    for bad in [
+        "unknown (:reason-unknown)",
+        "unknown (:reason-unknown \"timeout)",
+        "unknown (:reason-unknown (timeout))",
+        "unknown (:reason-unknown timeout) sat",
+    ] {
+        assert_eq!(q.read(bad.as_bytes(), 0, 4096), Err(ReplayError::Malformed));
+    }
+}
+
+#[test]
+fn the_reply_budget_includes_whitespace_and_precedes_decoding() {
+    let scope = Scope {
+        lengths: vec![open(3)],
+        constraints: vec![],
+    };
+    let q = check_widths(&scope, &[]).unwrap();
+    let mut raw = b"sat ((d0 1))".to_vec();
+    let n = raw.len();
+    assert!(replay_reply(&scope, &raw, n).is_ok());
+    assert!(q.read(&raw, 0, n).is_ok());
+    raw.push(b' ');
+    for bytes in [raw.as_slice(), &[0xff; 15]] {
+        assert_eq!(
+            replay_reply(&scope, bytes, n).unwrap_err(),
+            ReplayError::Budget
+        );
+        assert_eq!(q.read(bytes, 0, n), Err(ReplayError::Budget));
+    }
+    raw.resize(16_777_217, b' ');
+    assert_eq!(
+        replay_reply(&scope, &raw, raw.len() - 1).unwrap_err(),
+        ReplayError::Budget
+    );
+    assert_eq!(q.read(&raw, 0, raw.len() - 1), Err(ReplayError::Budget));
+}
+
+#[test]
+fn a_product_cannot_borrow_a_bound_from_a_deleted_site() {
+    let domain = Scope {
+        lengths: vec![open(9), Length::Open(None), open(3)],
+        constraints: vec![
+            Constraint::Conditioned {
+                left: Var(0),
+                right: Dim::Product(Box::new(Var(1)), Box::new(Var(2))),
+                premises: vec![Constraint::Divisible(Var(0), 2)],
+            },
+            Constraint::Equal(Var(1), Num(2)),
+        ],
+    };
+    let (_, sites) = pins();
+    let q = check_widths(&domain, &sites[..1]).unwrap();
+    assert!(q.core_sites(&[]).is_err());
+    for engine in [Engine::Z3, Engine::Cvc5] {
+        let script = q.commands(engine, 4096).unwrap();
+        assert!(script.check.contains("(mod d0 2)"));
+        assert!(script.check.contains("(* d"));
     }
 }

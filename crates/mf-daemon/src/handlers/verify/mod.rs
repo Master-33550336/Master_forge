@@ -4,8 +4,11 @@ use crate::mf_verify::{
     policy::Preset,
     smt::{Answer, Commands, Engine, Pipeline, Purpose, Question, ReplayError},
 };
-use mf_wire::record::Meter;
-use std::{fmt, time::Instant};
+use mf_platform::supervisor::Output;
+use mf_wire::record::{Call, Meter};
+use std::{collections::BTreeSet, fmt, time::Instant};
+
+mod supervised;
 
 #[cfg(test)]
 mod tests;
@@ -14,6 +17,7 @@ mod tests;
 pub struct SearchLimits {
     pub deadline: Instant,
     pub command_bytes: usize,
+    pub reply_bytes: usize,
     pub enumeration_points: usize,
 }
 
@@ -22,7 +26,9 @@ pub enum SearchIssue {
     Timeout,
     Budget(Meter),
     Unavailable,
-    SolverUnknown,
+    SolverUnknown(Option<String>),
+    SolverBudget(String),
+    WrongReply,
     Replay(ReplayError),
 }
 
@@ -39,7 +45,13 @@ impl fmt::Display for SearchIssue {
             Self::Unavailable => f.write_str(
                 "The solver is unavailable. Check the pinned installation and placement.",
             ),
-            Self::SolverUnknown => f.write_str(
+            Self::SolverBudget(_) => f.write_str(
+                "The solver reached its own resource limit. Check the recorded reason before retrying.",
+            ),
+            Self::WrongReply => f.write_str(
+                "The reply does not match this question and attempt. Discard it and start a fresh check.",
+            ),
+            Self::SolverUnknown(_) => f.write_str(
                 "The solver gave no decision. Keep the question open and try another check.",
             ),
             Self::Replay(error) => error.fmt(f),
@@ -69,6 +81,7 @@ pub enum SearchOutcome<'a> {
 pub struct SearchReport<'q, 'a> {
     question: &'q Question<'a>,
     primary: Observation,
+    used: BTreeSet<u64>,
     second: Option<(SecondCheck, Observation)>,
 }
 
@@ -113,37 +126,18 @@ impl SearchReport<'_, '_> {
 }
 
 /// JOIN: the root supplies a fresh supervised run for each command, with
-/// the same outer deadline. Only the trusted question builds the text.
+/// the same outer deadline. It supplies distinct reserved attempt IDs
+/// before dispatch and returns the complete supervisor output.
 pub fn search<'q, 'a>(
     question: &'q Question<'a>,
     preset: Preset,
     limits: SearchLimits,
-    mut run: impl FnMut(Engine, &Commands, Instant) -> Result<Vec<u8>, SearchIssue>,
+    mut attempts: impl Iterator<Item = u64>,
+    mut run: impl FnMut(Engine, &Commands, &[Call; 2], Instant) -> Result<Output, SearchIssue>,
 ) -> SearchReport<'q, 'a> {
-    let mut solve = |q: &Question<'_>, engine| -> Observation {
-        if Instant::now() >= limits.deadline {
-            return Err(SearchIssue::Timeout);
-        }
-        let commands = q
-            .commands(engine, limits.command_bytes)
-            .map_err(SearchIssue::Replay)?;
-        if Instant::now() >= limits.deadline {
-            return Err(SearchIssue::Timeout);
-        }
-        let raw = run(engine, &commands, limits.deadline)?;
-        if Instant::now() >= limits.deadline {
-            return Err(SearchIssue::Timeout);
-        }
-        let answer = q
-            .read(&raw, limits.enumeration_points)
-            .map_err(SearchIssue::Replay)?;
-        if Instant::now() >= limits.deadline {
-            return Err(SearchIssue::Timeout);
-        }
-        match answer {
-            Answer::Unknown => Err(SearchIssue::SolverUnknown),
-            answer => Ok(answer),
-        }
+    let mut used = BTreeSet::new();
+    let mut solve = |q: &Question<'_>, engine| {
+        supervised::solve(q, engine, limits, &mut attempts, &mut used, &mut run)
     };
     let primary = solve(question, Engine::Z3);
     let second = match (&primary, preset) {
@@ -165,6 +159,7 @@ pub fn search<'q, 'a>(
     SearchReport {
         question,
         primary,
+        used,
         second,
     }
 }
@@ -191,4 +186,90 @@ fn enumerate(pipeline: &Pipeline, count: usize, limits: SearchLimits) -> Observa
         Some(n) => Answer::Candidate(Purpose::LengthViolation, vec![n]),
         None => Answer::Unsat(Purpose::LengthViolation, vec![]),
     })
+}
+
+impl SearchLimits {
+    fn check_time(self) -> Result<(), SearchIssue> {
+        if Instant::now() >= self.deadline {
+            Err(SearchIssue::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Core {
+    pub sites: Vec<usize>,
+    /// Inclusion minimal under the deletion checks, not minimum cost.
+    pub minimal: bool,
+    pub stopped: Option<SearchIssue>,
+}
+
+impl SearchReport<'_, '_> {
+    /// Start only from a checked primary reply for this question. Verify
+    /// the proposed sites before any deletion, under a separate budget.
+    pub fn minimal_core(
+        &mut self,
+        mut calls: usize,
+        limits: SearchLimits,
+        mut attempts: impl Iterator<Item = u64>,
+        mut run: impl FnMut(Engine, &Commands, &[Call; 2], Instant) -> Result<Output, SearchIssue>,
+    ) -> Result<Core, SearchIssue> {
+        let Ok(Answer::Unsat(Purpose::Width, labels)) = &self.primary else {
+            return Err(SearchIssue::Replay(ReplayError::Core));
+        };
+        let mut sites = labels.clone();
+        let mut probe = |labels: &[usize]| {
+            limits.check_time()?;
+            calls = calls
+                .checked_sub(1)
+                .ok_or(SearchIssue::Budget(Meter::Fuel))?;
+            let q = self
+                .question
+                .core_sites(labels)
+                .map_err(SearchIssue::Replay)?;
+            supervised::solve(
+                &q,
+                Engine::Z3,
+                limits,
+                &mut attempts,
+                &mut self.used,
+                &mut run,
+            )
+        };
+        if !matches!(probe(&sites)?, Answer::Unsat(..)) {
+            return Err(SearchIssue::Replay(ReplayError::Core));
+        }
+        let mut i = 0;
+        while i < sites.len() {
+            let mut trial = sites.clone();
+            trial.remove(i);
+            match probe(&trial) {
+                Ok(Answer::Unsat(..)) => sites = trial,
+                Ok(Answer::Candidate(..)) => i += 1,
+                Err(
+                    reason @ (SearchIssue::SolverUnknown(_)
+                    | SearchIssue::SolverBudget(_)
+                    | SearchIssue::Timeout
+                    | SearchIssue::Budget(_)
+                    | SearchIssue::Unavailable
+                    | SearchIssue::Replay(ReplayError::Budget)),
+                ) => {
+                    return Ok(Core {
+                        sites,
+                        minimal: false,
+                        stopped: Some(reason),
+                    });
+                }
+                Err(e) => return Err(e),
+                Ok(Answer::Unknown(reason)) => return Err(SearchIssue::SolverUnknown(reason)),
+            }
+        }
+        Ok(Core {
+            sites,
+            minimal: true,
+            stopped: None,
+        })
+    }
 }

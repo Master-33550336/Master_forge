@@ -21,7 +21,7 @@ fn width(width: i64) -> Scope {
 #[test]
 fn a_witness_only_covers_the_original_ground_question() {
     let q = width(64);
-    let witness = replay_reply(&q, b"sat ((d0 8))").unwrap();
+    let witness = replay_reply(&q, b"sat ((d0 8))", 4096).unwrap();
     assert_eq!(witness.values(), &[8]);
     assert_eq!(witness.scope(), &q);
     assert_eq!(replay_widths(&q, &[9]).unwrap_err(), ReplayError::Law(0));
@@ -126,14 +126,14 @@ fn unused_open_lengths_still_have_a_domain() {
 #[test]
 fn read_all_values_in_the_requested_order() {
     let mut q = width(64);
-    let m = replay_reply(&q, b"sat\n((d0 8))\n").unwrap();
+    let m = replay_reply(&q, b"sat\n((d0 8))\n", 4096).unwrap();
     assert_eq!(m.values(), &[8]);
     assert_eq!(
-        replay_reply(&q, b"sat\n((d0 9))").unwrap_err(),
+        replay_reply(&q, b"sat\n((d0 9))", 4096).unwrap_err(),
         ReplayError::Law(0)
     );
     q.lengths.push(Binder::Open(None));
-    let m = replay_reply(&q, b"sat\r\n((d0 8)\n (d1 0))\n").unwrap();
+    let m = replay_reply(&q, b"sat\r\n((d0 8)\n (d1 0))\n", 4096).unwrap();
     assert_eq!(m.values(), &[8, 0]);
     for bad in [
         "((d0 8))",
@@ -142,7 +142,7 @@ fn read_all_values_in_the_requested_order() {
         "((d0 8)(d2 0))",
     ] {
         assert_eq!(
-            replay_reply(&q, format!("sat {bad}").as_bytes()).unwrap_err(),
+            replay_reply(&q, format!("sat {bad}").as_bytes(), 4096).unwrap_err(),
             ReplayError::Malformed
         );
     }
@@ -170,7 +170,7 @@ fn no_width_witness_from_a_status_core_or_damaged_reply() {
         "sat ((d0 8 8))",
     ] {
         assert_eq!(
-            replay_reply(&q, bad.as_bytes()).unwrap_err(),
+            replay_reply(&q, bad.as_bytes(), 4096).unwrap_err(),
             ReplayError::Malformed,
             "{bad:?}"
         );
@@ -178,12 +178,12 @@ fn no_width_witness_from_a_status_core_or_damaged_reply() {
     let answer = b"sat ((d0 8))";
     for i in 0..answer.len() {
         assert_eq!(
-            replay_reply(&q, &answer[..i]).unwrap_err(),
+            replay_reply(&q, &answer[..i], 4096).unwrap_err(),
             ReplayError::Malformed
         );
     }
     assert_eq!(
-        replay_reply(&q, b"sat ((d0 \xff))").unwrap_err(),
+        replay_reply(&q, b"sat ((d0 \xff))", 4096).unwrap_err(),
         ReplayError::Malformed
     );
 }
@@ -191,7 +191,7 @@ fn no_width_witness_from_a_status_core_or_damaged_reply() {
 #[test]
 fn a_missing_assignment_is_not_a_ground_check() {
     assert_eq!(
-        replay_reply(&Scope::default(), b"sat ()").unwrap_err(),
+        replay_reply(&Scope::default(), b"sat ()", 4096).unwrap_err(),
         ReplayError::Malformed
     );
 }
@@ -204,7 +204,7 @@ fn read_no_extra_solver_expression_even_after_a_valid_prefix() {
         let mut raw = answer.to_vec();
         raw.push(byte);
         assert_eq!(
-            replay_reply(&q, &raw).is_ok(),
+            replay_reply(&q, &raw, 4096).is_ok(),
             matches!(byte, b' ' | b'\t' | b'\r' | b'\n'),
             "byte {byte}"
         );
