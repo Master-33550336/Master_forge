@@ -15,7 +15,7 @@ use crate::{
 use access::fresh;
 pub use access::{Disclosed, Listing, Segments};
 use control::Entry;
-pub use control::{Local, Position};
+pub use control::{Local, Position, RecoveryCause};
 use mf_types::{ObjectId, RequestId};
 pub(crate) use operation::Operation;
 use outcome::Answered;
@@ -80,6 +80,7 @@ pub struct Broker {
     store: Store,
     scope: Scope,
     stops: control::LocalStops,
+    recovery_cause: Option<RecoveryCause>,
     cache: Option<(ObjectId, std::ops::Range<u64>, Vec<u8>)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -273,6 +274,7 @@ impl Broker {
             scope.incarnation as i64,
             control.identity,
         ];
+        let mut recovery_cause = None;
         if create {
             let tx = store.db.transaction()?;
             // The first rows go into the pages which each table already has.
@@ -316,8 +318,20 @@ impl Broker {
                 })?
         {
             return Err(Error::MissingProject);
-        } else if control.verify(&store.db).is_ok() {
-            control.clean_staging()?;
+        } else {
+            // A stop-only handle shares the lease. Only the catalog writer
+            // may settle a reservation left by its predecessor.
+            let verified = if store.stop_only {
+                control
+                    .verify(&store.db)
+                    .map_err(|_| RecoveryCause::Authority)
+            } else {
+                control.recover(&store.db)
+            };
+            match verified {
+                Ok(()) => control.clean_staging()?,
+                Err(cause) => recovery_cause = Some(cause),
+            }
         }
         let stops = control.process_stops();
         store.control = Some(control);
@@ -325,8 +339,13 @@ impl Broker {
             store,
             scope,
             stops,
+            recovery_cause,
             cache: None,
         })
+    }
+    /// Why verification on open kept this scope in recovery-only mode.
+    pub fn recovery_cause(&self) -> Option<RecoveryCause> {
+        self.recovery_cause
     }
     fn local_stops(&self) -> std::sync::MutexGuard<'_, control::Fences> {
         self.stops.lock().unwrap_or_else(|e| e.into_inner())
