@@ -249,7 +249,6 @@ impl Output {
                         // An invalid length gives no count of bytes to drain.
                         self.pending.clear();
                         self.fence();
-                        return;
                     }
                 }
                 continue;
@@ -629,13 +628,27 @@ mod tests {
             reason: Some("stopped".into()),
             outputs: vec![],
         }));
-        for word in b"\nrunning 1 test\n".chunks(4) {
+        let banner = b"\nrunning 1 test\n";
+        for word in banner.chunks(4) {
             out.append(word);
         }
         assert!(out.fenced);
         out.append(&stopped);
         assert_eq!(out.raw(), stopped);
         assert!(!out.accepted(1));
+
+        for prefix in [banner.as_slice(), &[0; 4], &u32::MAX.to_le_bytes()] {
+            let stream = [prefix, &stopped].concat();
+            for size in 1..=stream.len() {
+                let mut combined = Output::default();
+                for part in stream.chunks(size) {
+                    combined.append(part);
+                }
+                assert_eq!(combined.raw(), out.raw(), "read size {size}");
+                assert!(combined.fenced);
+                assert!(!combined.accepted(1));
+            }
+        }
     }
 
     #[test]
