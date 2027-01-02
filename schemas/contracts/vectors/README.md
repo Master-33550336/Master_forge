@@ -56,6 +56,35 @@ and the single change. It does not run a dispatcher or recipient.
   settlement behind it. In `retry_new_draw` the replacement keys point
   to the state after another draw. Keep unresolved work pending.
 
+## rust-template.jsonl
+
+Run `python3 -I -B tools/contract-vectors/rust_template.py` to check this
+file separately. Add `--write` to regenerate it. The check recomputes the
+grammar digest and support pin, checks the summaries and counts coverage.
+These are parse expectations only. They confer no authority to run code.
+
+Each `name` identifies one case. Use the UTF-8 bytes of `source` as lib.rs
+with the exact grammar version, schema digest, package fields and pinned
+support.rs. Apply only the overrides in `package`. Additional files are
+empty. For `support_patch`, replace byte `before` at zero-based `offset`
+with `after`. The resulting SHA-256 must equal `sha256`. Keep the original
+pin for the comparison.
+
+`disposition` is `accepted` or a name from the reject table. Only accepted
+rows have a non-null `summary`. Parameter types in `params` start at v0.
+`types` and `values` are the two result tuples. Each `body` row gives the
+production followed by its operands in source order. A call is
+`[callee, arguments, required_try]`. The last value says whether the call
+ends in `?`. A loop gives its slot, start and bound. `else` switches arms
+and `end` closes a block, loop or branch.
+
+* `W_mul32` covers form 0. Form 1 expands a multiply and add with a carry.
+  Form 2 squares matching flat elements of a vector. Form 3 checks for a
+  nonempty vector and emits once with a one-element view at offset zero
+  and its input length converted to i32.
+* For the standalone read and write cases use a one-element slice and
+  index zero. In `foreign_call`, getpid names a foreign C function.
+
 ## policy-id.jsonl
 
 `definition_hex` holds raw bytes captured from `Policy::definition()`.
