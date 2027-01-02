@@ -7,4 +7,5 @@ pub mod policy;
 
 // Solver and proof routes.
 pub mod cache;
+pub mod proof;
 pub mod smt;
