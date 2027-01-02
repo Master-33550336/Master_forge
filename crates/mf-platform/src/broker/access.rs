@@ -303,19 +303,11 @@ fn staged_restricted_read() {
     b.decide(c, RequestId::from_raw(1), &review, Action::Accept)
         .unwrap();
     assert_eq!(b.read(c, id, 0..len).unwrap(), bytes);
-    // JOIN: the installer sets the classification in its own transaction.
-    let entry = Entry::new(Operation::Effect, Some(c), id.as_bytes());
-    b.write(c, Right::WriteNew, &entry, |db| {
-        assert_eq!(
-            db.execute(
-                "UPDATE artifact SET classification='restricted' WHERE digest=?",
-                [id.as_bytes()]
-            )?,
-            1
-        );
-        Ok(())
-    })
-    .unwrap();
+    let (mut out, item) = crate::store::staged_output("result", bytes);
+    assert_eq!(
+        b.install_output(c, &mut out, &item, true, "fixture"),
+        Ok(id)
+    );
     assert_eq!(b.read(c, id, 0..len), Err(Error::NotFound));
     assert_eq!(b.read(c, id, 1..len), Err(Error::NotFound));
     assert_eq!(b.list(c).unwrap().entries, vec![id]);

@@ -534,3 +534,20 @@ fn a_seal_after_a_kill_leaves_no_bytes_in_a_full_catalog() {
     assert!(why.contains("larger catalog limit"), "{why}");
     assert_eq!(staged(&catalog), files);
 }
+
+#[test]
+fn install_takes_back_unregistered_bytes_when_the_catalog_is_full() {
+    require_local_store!();
+    let root = Fixture::new();
+    granted(&root.0);
+    let catalog = root.0.join("catalog");
+    let files = staged(&catalog);
+    kill_at(&root.0, "install output", "after directory sync");
+    let (mut out, item) = install::staged_output("result", b"abc");
+    let mut b = broker(&root.0, size(&catalog).1 + CLOSING);
+    assert_eq!(
+        b.install_output(caller(), &mut out, &item, false, "fixture"),
+        Err(FULL)
+    );
+    assert_eq!(staged(&catalog), files);
+}

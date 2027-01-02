@@ -13,7 +13,7 @@ mod segment;
 pub(crate) use catalog::project_key;
 pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
-pub(crate) use commit::{check_license, next_event, register_artifact};
+pub(crate) use commit::{check_license, next_event, register_artifact, register_output};
 use files::Files;
 pub(crate) use files::{is_upload, upload_uuid};
 pub(crate) use growth::{CLOSING_ROW, Growth};
@@ -28,6 +28,8 @@ use std::io;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use tests::install::staged_output;
 
 pub type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -166,6 +168,35 @@ impl Store {
         }
         let staged: Result<_> = parts.map(|part| self.stage(part)).collect();
         staged.map(Ok)
+    }
+    /// The supervisor supplies a bounded stream. An earlier stop may have
+    /// published this file without registering it. Verify it before reuse.
+    pub(crate) fn stage_output(
+        &mut self,
+        spec: ObjectSpec,
+        input: impl io::Read,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
+    ) -> Result<std::result::Result<VerifiedObject, Purpose>> {
+        if let Some(full) = self.admit(1, rest)? {
+            self.drop_object(spec.expected)?;
+            return Ok(Err(full));
+        }
+        if self.registered(spec.expected)?
+            || self
+                .files
+                .path(spec.expected)
+                .try_exists()
+                .map_err(io_error)?
+        {
+            let object = VerifiedObject {
+                domain: self.files.domain,
+                spec,
+            };
+            self.files.durable(object)?;
+            return Ok(Ok(object));
+        }
+        self.put_bytes(spec, input, self.config.segment_limit)
+            .map(Ok)
     }
     pub(super) fn admit(
         &self,

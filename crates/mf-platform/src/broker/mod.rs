@@ -1,6 +1,7 @@
 //! The only way to the catalog and the store for a caller.
 mod access;
 pub(crate) mod control;
+mod install;
 mod intent;
 mod operation;
 mod views;
@@ -35,6 +36,8 @@ pub enum Error {
     MissingProject,
     InvalidLicense,
     Unstaged,
+    OutputMismatch,
+    UnrestrictedQuarantine,
     ProjectMismatch,
 }
 impl std::fmt::Display for Error {
@@ -52,6 +55,12 @@ impl std::fmt::Display for Error {
             Self::InvalidLicense => "Invalid license ID. Supply the artifact license ID.",
             Self::ProjectMismatch => {
                 "A different project is already here. Use the original domain and project."
+            }
+            Self::OutputMismatch => {
+                "Wrong output ID or length. Check the verified output declaration."
+            }
+            Self::UnrestrictedQuarantine => {
+                "Quarantine@1 requires restricted access. Mark the output restricted."
             }
             Self::Unstaged => "Object missing or unverified. Stage the verified object first.",
             Self::CatalogFull(purpose) => return f.write_str(&catalog_full(*purpose).message),
@@ -646,7 +655,7 @@ impl Broker {
 mod campaign;
 impl Broker {
     fn write<T: Outcome>(
-        &mut self,
+        &self,
         c: Call,
         right: Right,
         entry: &Entry,
