@@ -522,10 +522,10 @@ fn cancel_only_marker_is_outside_the_request_but_authenticated() {
             |r| r.get(0),
         )
         .unwrap();
-    // The original grant link covers the whole prefix, request, body and state.
+    // The new link covers the whole prefix, request, body and state.
     assert_eq!(
         blake3::Hash::from_bytes(link).to_hex().as_str(),
-        "14d0b1d7bf36fa76c802008e0fc3c08a2aea618a860f33b345d3bd1ff833a6aa"
+        "b78ae1dfd033b67c835e4f7c48bc7e1006bda5f7773b6d52a732464b08672e4c"
     );
     assert_eq!(
         blake3::hash(schema.as_bytes()).to_hex().as_str(),

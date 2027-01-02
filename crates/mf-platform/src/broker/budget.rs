@@ -234,7 +234,7 @@ impl Broker {
             self.store.stop_only || self.store.verify_pins().is_err() || !local.answered.is_empty();
         let entry = Entry::new(Operation::Stop, Some(c), &node.to_le_bytes());
         self.authorized_update(c, Right::Cancel, &entry, |db| {
-            if let Some(kept) = repeated(db, c, &entry, "Stopped")? {
+            if let Some(kept) = self.repeated(db, c, &entry, "Stopped")? {
                 return Ok(kept);
             }
             // The node is stopped already, and a stop never ends.
@@ -261,7 +261,7 @@ impl Broker {
         let entry =
             Entry::new(Operation::Fund, Some(c), &ROOT.to_le_bytes()).with(amount_bytes(&limit));
         self.write(c, Right::Execute, &entry, |db| {
-            if repeated::<()>(db, c, &entry, "Done")?.is_some() {
+            if self.repeated::<()>(db, c, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             if db.query_row("SELECT EXISTS(SELECT 1 FROM ledger_node)", [], |r| {
@@ -280,7 +280,7 @@ impl Broker {
             .with(parent.to_le_bytes())
             .with(amount_bytes(&limit));
         self.write(c, Right::Execute, &entry, |db| {
-            if let Some(opened) = repeated(db, c, &entry, "Opened")? {
+            if let Some(opened) = self.repeated(db, c, &entry, "Opened")? {
                 return Ok(opened);
             }
             let mut l = live_ledger(db, c.now)?;
@@ -423,7 +423,7 @@ impl Broker {
         let entry = Entry::new(Operation::Close, Some(c), &id);
         let given = if verified { "Closed" } else { "Held" };
         self.write(c, Right::Execute, &entry, |db| {
-            if let Some(kept) = repeated(db, c, &entry, given)? {
+            if let Some(kept) = self.repeated(db, c, &entry, given)? {
                 return Ok(kept);
             }
             // Another caller closed this node.
@@ -517,7 +517,7 @@ impl Broker {
         let result = self.authorized_update(c, right, &entry, |db| {
             let attempt = attempt?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
-            match repeated(db, c, &entry, "Done") {
+            match self.repeated(db, c, &entry, "Done") {
                 Ok(None) => (),
                 // Another body under this ID is a dispute and judged below.
                 Err(Error::Conflict) => (),

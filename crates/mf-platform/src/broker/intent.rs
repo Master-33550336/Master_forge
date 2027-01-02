@@ -99,7 +99,7 @@ impl Broker {
             .with(kind.name())
             .with(license);
         let mut objects = vec![];
-        if control::staged(db, id)?.is_none() {
+        if self.control()?.staged(db, id)?.is_none() {
             let legacy = self.project(db)?.is_none();
             let row = entry.row(&Answered::of("Done", &proposed));
             objects = self
@@ -116,7 +116,7 @@ impl Broker {
         }
         let result = self.control()?.update(&self.store.db, &entry, |db| {
             check(db, c, Right::WriteNew)?;
-            if let Some(prior) = control::staged(db, id)? {
+            if let Some(prior) = self.control()?.staged(db, id)? {
                 return if prior == proposed {
                     Ok(prior)
                 } else {
@@ -153,7 +153,7 @@ impl Broker {
         .with(i.if_match.raw().to_le_bytes())
         .with(i.object.as_bytes())
         .with(amount);
-        let staged = control::staged(db, i.object)?;
+        let staged = self.control()?.staged(db, i.object)?;
         let prior = Head {
             generation: i.if_match.raw(),
             revision: (i.if_match.raw() != 0).then_some(i.if_match),
@@ -209,7 +209,7 @@ impl Broker {
                 check(tx, c, Right::Read)?;
             }
             let prepared = prepared.ok_or(Error::Unstaged)?;
-            if key != Some(project) || control::staged(tx, i.object)? != staged {
+            if key != Some(project) || self.control()?.staged(tx, i.object)? != staged {
                 return Err(Error::Conflict);
             }
             self.store

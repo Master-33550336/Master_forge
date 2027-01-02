@@ -1,6 +1,12 @@
 //! Local authority assumes the installation key and record survived.
 //! Rolling both storage and authority back together can go undetected.
+mod index;
 mod recovery;
+mod state;
+pub(super) use state::track;
+use std::cell::RefCell;
+#[cfg(test)]
+pub(crate) mod work;
 use super::*;
 use crate::store::Room;
 pub use recovery::RecoveryCause;
@@ -65,6 +71,10 @@ pub(crate) struct Control {
     room: Room,
     confirmed: Slot<Option<Position>>,
     blocked: Slot<bool>,
+    pub(super) cause: Slot<Option<RecoveryCause>>,
+    stamp: Slot<Option<(i64, u64)>>,
+    tree: RefCell<state::Tree>,
+    index: RefCell<index::Index>,
 }
 impl From<std::io::Error> for Error {
     fn from(_: std::io::Error) -> Self {
@@ -143,87 +153,24 @@ impl Entry {
         let answer = answered.outcome.len().max(32) + answered.result.len();
         (self.request.len() + self.body.len() + answer + 128) as u64
     }
-    /// The first receipt of this request, if it has one. A receipt is an answer
-    /// which had an effect, and `given` names that answer. Only the time of a
-    /// retry may differ, the first field of the body of a caller. If only other
-    /// bodies have a receipt under this ID, it is a conflict.
-    pub(super) fn receipt<T: Outcome>(&self, db: &Connection, given: &str) -> Result<Option<T>> {
-        let name = operation(&self.request).ok_or(Error::RecoveryOnly)?;
-        let time = match self.request.get(8 + name.len()) {
-            Some(1) => 16,
-            _ => 0,
-        };
-        let kept = db.query_row(
-            "SELECT outcome,result,coalesce(substr(body,?3),x'')=?4 AS same FROM chain
-            WHERE request=?1 AND outcome=?2 ORDER BY same DESC,seq LIMIT 1",
-            params![self.request, given, time as i64 + 1, &self.body[time..]],
-            |row| Ok((answered(row, 0)?, row.get::<_, bool>(2)?)),
-        );
-        let Some((answered, same)) = kept.optional()? else {
-            return Ok(None);
-        };
-        if !same {
-            return Err(Error::Conflict);
-        }
-        let read = answered.recover(name);
-        read.and_then(std::result::Result::ok)
-            .map(Some)
-            .ok_or(Error::RecoveryOnly)
-    }
 }
+#[cfg(test)]
 fn snapshot(db: &Connection) -> Result<Digest> {
-    let mut h = blake3::Hasher::new();
-    let mut tables = db.prepare(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN
-            ('prefix','chain') AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )?;
-    for table in tables.query_map([], |r| r.get::<_, String>(0))? {
-        let name = table?;
-        h.update(b"T");
-        part(&mut h, name.as_bytes());
-        let mut query = db.prepare(&format!(
-            "SELECT * FROM \"{}\" ORDER BY rowid",
-            name.replace('"', "\"\"")
-        ))?;
-        let columns = query.column_count();
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            h.update(b"R");
-            for i in 0..columns {
-                match row.get_ref(i)? {
-                    ValueRef::Null => {
-                        h.update(b"N");
-                    }
-                    ValueRef::Integer(x) => {
-                        h.update(b"I").update(&x.to_le_bytes());
-                    }
-                    ValueRef::Real(x) => {
-                        h.update(b"F").update(&x.to_le_bytes());
-                    }
-                    ValueRef::Text(x) => {
-                        h.update(b"T");
-                        part(&mut h, x);
-                    }
-                    ValueRef::Blob(x) => {
-                        h.update(b"B");
-                        part(&mut h, x);
-                    }
-                }
-            }
-        }
-    }
-    Ok(*h.finalize().as_bytes())
+    Ok(state::scan(db)?.flat)
 }
 /// The first form of a link. Catalogs of the first version keep their entries
 /// in it. No new entry uses it.
 fn first_link(previous: Digest, sequence: i64, command: &[u8], state: Digest) -> Digest {
     let mut h = blake3::Hasher::new();
+    #[cfg(test)]
+    work::count(0);
     h.update(&previous).update(&sequence.to_le_bytes());
     part(&mut h, command);
     h.update(&state);
     *h.finalize().as_bytes()
 }
 fn link(
+    context: &str,
     previous: Digest,
     sequence: i64,
     request: &[u8],
@@ -231,7 +178,9 @@ fn link(
     answered: &Answered,
     state: Digest,
 ) -> Digest {
-    let mut h = blake3::Hasher::new_derive_key("mf-platform control link 2");
+    #[cfg(test)]
+    work::count(0);
+    let mut h = blake3::Hasher::new_derive_key(context);
     h.update(&previous).update(&sequence.to_le_bytes());
     part(&mut h, request);
     h.update(blake3::hash(body).as_bytes());
@@ -240,6 +189,54 @@ fn link(
     h.update(&state);
     *h.finalize().as_bytes()
 }
+struct Tip {
+    state: Digest,
+    current: bool,
+}
+
+// SQLite changes data_version for commits by other connections and
+// total_changes for this connection. Read both inside the catalog cut.
+fn stamp(db: &Connection) -> rusqlite::Result<(i64, u64)> {
+    Ok((
+        db.query_row("PRAGMA main.data_version", [], |r| r.get(0))?,
+        db.total_changes(),
+    ))
+}
+fn stored_head(db: &Connection) -> rusqlite::Result<Option<Position>> {
+    for table in ["chain", "prefix"] {
+        if let Some(pos) = db
+            .query_row(
+                &format!("SELECT seq,digest FROM {table} ORDER BY seq DESC LIMIT 1"),
+                [],
+                |row| {
+                    Ok(Position {
+                        sequence: row.get(0)?,
+                        digest: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            return Ok(Some(pos));
+        }
+    }
+    Ok(None)
+}
+
+fn verify_link(
+    current: bool,
+    digest: Digest,
+    compute: impl Fn(&str) -> Digest,
+) -> std::result::Result<bool, RecoveryCause> {
+    if compute(state::LINK) == digest {
+        return Ok(true);
+    }
+    if !current && compute("mf-platform control link 2") == digest {
+        return Ok(false);
+    }
+    Err(RecoveryCause::LinkDigest)
+}
+
 const CANCEL_ONLY: u8 = 0x01;
 
 /// Local reservation format (§56.17, line 11401). The settled position
@@ -289,6 +286,10 @@ impl Control {
             room,
             confirmed: Slot::new(None),
             blocked: Slot::new(false),
+            cause: Slot::new(None),
+            stamp: Slot::new(None),
+            tree: RefCell::default(),
+            index: RefCell::default(),
         })
     }
     // The catalog lock follows the directory. Process fences follow the
@@ -408,7 +409,9 @@ impl Control {
             return Err(Error::Conflict);
         }
         let entry = Entry::new(Operation::Create, None, &self.identity);
-        let digest = append(&tx, 0, self.identity, &entry, &Answered::of("Done", &()))?;
+        state::track(&tx)?;
+        self.tree.replace(state::scan(&tx)?.tree);
+        let digest = self.append(&tx, 0, self.identity, &entry, &Answered::of("Done", &()))?;
         tx.commit()?;
         self.save(
             Position {
@@ -420,13 +423,15 @@ impl Control {
         )
     }
     pub(super) fn verify(&self, db: &Connection) -> Result<()> {
+        let tx = db.unchecked_transaction()?;
         let _guard = self.lock()?;
-        self.verify_locked(db)
+        self.verify_locked(&tx)
     }
     pub(super) fn deliveries(&self, db: &Connection) -> Result<Vec<u64>> {
+        let tx = db.unchecked_transaction()?;
         let _guard = self.lock()?;
-        self.verify_locked(db)?;
-        Ok(db
+        self.verify_locked(&tx)?;
+        Ok(tx
             .prepare("SELECT node FROM stop_delivery WHERE outcome='Pending'")?
             .query_map([], |row| row.get::<_, i64>(0).map(|n| n as u64))?
             .collect::<rusqlite::Result<_>>()?)
@@ -436,27 +441,40 @@ impl Control {
             return Err(Error::RecoveryOnly);
         }
         self.blocked.set(true);
-        let (pos, pending) = self.read()?;
-        // Another broker can have extended our tip. Accept that extension
-        // only if our exact prior position is still on the verified chain.
-        let prior = self.confirmed.get();
-        if prior.is_some_and(|p| p.sequence > pos.sequence) {
+        if let Err(cause) = self.check_head(db) {
+            self.cause.set(Some(cause));
             return Err(Error::RecoveryOnly);
         }
+        self.blocked.set(false);
+        Ok(())
+    }
+
+    fn check_head(&self, db: &Connection) -> std::result::Result<(), RecoveryCause> {
+        let (pos, pending) = self.read().map_err(|_| RecoveryCause::Authority)?;
+        let prior = self.confirmed.get();
         if prior.is_none() {
             self.confirmed.set(Some(pos));
         }
         if pending {
-            return Err(Error::RecoveryOnly);
+            return Err(RecoveryCause::Reservation);
         }
-        let state = self
-            .verify_prefix(db, pos, prior, false)
-            .map_err(|_| Error::RecoveryOnly)?;
-        if state != snapshot(db)? {
-            return Err(Error::RecoveryOnly);
+        let stamp = stamp(db)?;
+        if prior == Some(pos) && self.stamp.get() == Some(stamp) && stored_head(db)? == Some(pos) {
+            return Ok(());
         }
+        // The fast check refused. A valid extension must include our exact
+        // predecessor; a changed earlier row also forces this full walk.
+        let tip = self.verify_prefix(db, pos, prior, false)?;
+        if prior.is_some_and(|p| p.sequence > pos.sequence) {
+            return Err(RecoveryCause::Predecessor);
+        }
+        let snapshot = state::scan(db)?;
+        if tip.state != snapshot.digest(tip.current) {
+            return Err(RecoveryCause::LedgerDigest);
+        }
+        self.tree.replace(snapshot.tree);
         self.confirmed.set(Some(pos));
-        self.blocked.set(false);
+        self.stamp.set(Some(stamp));
         Ok(())
     }
     fn verify_prefix(
@@ -465,17 +483,16 @@ impl Control {
         pos: Position,
         prior: Option<Position>,
         pending: bool,
-    ) -> std::result::Result<Digest, RecoveryCause> {
+    ) -> std::result::Result<Tip, RecoveryCause> {
         let mut previous = self.identity;
         let mut state = None;
+        let mut current = false;
+        let mut index = index::Index::default();
         let mut i = 0;
-        // The entries of a catalog made by the first version come first. The
-        // present chain continues their digest and position.
         for (table, columns) in [
             ("prefix", "command"),
             ("chain", "request,body,outcome,result"),
         ] {
-            // Only a pending reservation can account for later chain rows.
             let through = if pending && table == "chain" {
                 pos.sequence
             } else {
@@ -486,22 +503,28 @@ impl Control {
             ))?;
             let mut rows = query.query([through])?;
             while let Some(row) = rows.next()? {
-                let next: Digest = row.get(2)?;
-                previous = if table == "prefix" {
-                    first_link(previous, i, &row.get::<_, Vec<u8>>(3)?, next)
-                } else {
-                    let (request, body): (Vec<u8>, Vec<u8>) = (row.get(3)?, row.get(4)?);
-                    link(previous, i, &request, &body, &answered(row, 5)?, next)
-                };
                 if row.get::<_, i64>(0)? != i {
                     return Err(RecoveryCause::Position);
                 }
-                if previous != row.get::<_, Digest>(1)? {
-                    return Err(RecoveryCause::LinkDigest);
+                let digest: Digest = row.get(1)?;
+                let next: Digest = row.get(2)?;
+                if table == "prefix" {
+                    if first_link(previous, i, &row.get::<_, Vec<u8>>(3)?, next) != digest {
+                        return Err(RecoveryCause::LinkDigest);
+                    }
+                } else {
+                    let request: Vec<u8> = row.get(3)?;
+                    let body: Vec<u8> = row.get(4)?;
+                    let answer = answered(row, 5)?;
+                    current = verify_link(current, digest, |context| {
+                        link(context, previous, i, &request, &body, &answer, next)
+                    })?;
+                    index.add(i, &request, &body, &answer);
                 }
-                if prior.is_some_and(|p| p.sequence == i && p.digest != previous) {
+                if prior.is_some_and(|p| p.sequence == i && p.digest != digest) {
                     return Err(RecoveryCause::Predecessor);
                 }
+                previous = digest;
                 state = Some(next);
                 i += 1;
             }
@@ -512,7 +535,11 @@ impl Control {
         if previous != pos.digest {
             return Err(RecoveryCause::Predecessor);
         }
-        state.ok_or(RecoveryCause::Position)
+        self.index.replace(index);
+        Ok(Tip {
+            state: state.ok_or(RecoveryCause::Position)?,
+            current,
+        })
     }
     pub(super) fn position(&self) -> Option<Position> {
         self.confirmed.get()
@@ -591,6 +618,9 @@ impl Control {
         if !entry.operation.closes() && !self.room.is_open(before)
             || !self.fits(&tx, before, sequence, entry, &abort)?
         {
+            // total_changes counts the rolled-back size probe as well.
+            // No effect has run and the verified rows are unchanged.
+            self.stamp.set(Some(stamp(&tx)?));
             return Err(Error::CatalogFull(entry.operation.purpose()));
         }
         // Every way out before the settlement leaves the position unresolved.
@@ -640,7 +670,7 @@ impl Control {
             tx.execute_batch("ROLLBACK TO effect")?;
         }
         tx.execute_batch("RELEASE effect")?;
-        let digest = append(&tx, sequence, previous.digest, entry, answered)?;
+        let digest = self.append(&tx, sequence, previous.digest, entry, answered)?;
         crate::store::cut("before settlement");
         tx.commit()?;
         crate::store::cut("before position");
@@ -701,24 +731,55 @@ fn answered(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Answered> {
         result: row.get(at + 1)?,
     })
 }
-fn append(
-    tx: &Connection,
-    sequence: i64,
-    previous: Digest,
-    entry: &Entry,
-    answered: &Answered,
-) -> Result<Digest> {
-    let state = snapshot(tx)?;
-    let digest = link(
-        previous,
-        sequence,
-        &entry.request,
-        &entry.body,
-        answered,
-        state,
-    );
-    insert(tx, sequence, entry, answered, state, digest)?;
-    Ok(digest)
+impl Control {
+    fn append(
+        &self,
+        tx: &Connection,
+        sequence: i64,
+        previous: Digest,
+        entry: &Entry,
+        answer: &Answered,
+    ) -> Result<Digest> {
+        // The handle stays blocked throughout. If commit or publication
+        // fails, no caller can use the tentative tree or index.
+        let state = self.tree.borrow_mut().apply(tx)?;
+        let digest = link(
+            state::LINK,
+            previous,
+            sequence,
+            &entry.request,
+            &entry.body,
+            answer,
+            state,
+        );
+        insert(tx, sequence, entry, answer, state, digest)?;
+        let mut query =
+            tx.prepare("SELECT request,body,outcome,result,state,digest FROM chain WHERE seq=?")?;
+        let mut rows = query.query([sequence])?;
+        let row = rows.next()?.ok_or(Error::RecoveryOnly)?;
+        let request: Vec<u8> = row.get(0)?;
+        let body: Vec<u8> = row.get(1)?;
+        let saved = answered(row, 2)?;
+        if row.get::<_, Digest>(5)? != digest
+            || link(
+                state::LINK,
+                previous,
+                sequence,
+                &request,
+                &body,
+                &saved,
+                row.get(4)?,
+            ) != digest
+        {
+            self.cause.set(Some(RecoveryCause::LinkDigest));
+            return Err(Error::RecoveryOnly);
+        }
+        self.index
+            .borrow_mut()
+            .add(sequence, &request, &body, &saved);
+        self.stamp.set(Some(stamp(tx)?));
+        Ok(digest)
+    }
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -746,6 +807,10 @@ fn a_reservation_precedes_every_effect() {
             room,
             confirmed: Slot::new(None),
             blocked: Slot::new(false),
+            cause: Slot::new(None),
+            stamp: Slot::new(None),
+            tree: RefCell::default(),
+            index: RefCell::default(),
         };
         let mut db = Connection::open(&catalog).unwrap();
         db.execute_batch(concat!(
@@ -791,7 +856,9 @@ fn a_reservation_precedes_every_effect() {
             let (reserved, _guard) = record.reserve(&db, &entry).unwrap();
             write(&reserved.tx).unwrap();
             let done = Answered::of("Done", &());
-            append(&reserved.tx, 1, initial.digest, &entry, &done).unwrap();
+            record
+                .append(&reserved.tx, 1, initial.digest, &entry, &done)
+                .unwrap();
             reserved.tx.commit().unwrap();
         } else {
             let run = std::panic::AssertUnwindSafe(|| record.update(&db, &entry, write));
@@ -814,26 +881,6 @@ fn a_reservation_precedes_every_effect() {
         );
     }
     fs::remove_dir_all(root).unwrap();
-}
-
-/// Find the original verified stage across callers and grant renewals.
-pub(super) fn staged(db: &Connection, id: ObjectId) -> Result<Option<StagedIntent>> {
-    let mut query = db.prepare(
-        "SELECT request,outcome,result FROM chain
-        WHERE outcome='Done' AND substr(result,1,32)=? ORDER BY seq",
-    )?;
-    let mut rows = query.query([id.as_bytes()])?;
-    while let Some(row) = rows.next()? {
-        let name = Operation::StageIntent.name();
-        if operation(&row.get::<_, Vec<u8>>(0)?) == Some(name) {
-            return answered(row, 1)?
-                .recover(name)
-                .and_then(|r| r.ok())
-                .map(Some)
-                .ok_or(Error::RecoveryOnly);
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

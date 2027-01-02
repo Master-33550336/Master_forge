@@ -213,14 +213,22 @@ fn validate(db: &Connection, p: &Review, c: Call) -> Result<()> {
     }
     Ok(())
 }
-/// Give back the receipt of an identical request. It issues nothing again, and
-/// only a caller who may read today gets it.
-fn repeated<T: Outcome>(db: &Connection, c: Call, entry: &Entry, given: &str) -> Result<Option<T>> {
-    let kept = entry.receipt(db, given)?;
-    if kept.is_some() {
-        check(db, c, Right::Read)?;
+impl Broker {
+    /// Give back the receipt of an identical request. It issues nothing again, and
+    /// only a caller who may read today gets it.
+    fn repeated<T: Outcome>(
+        &self,
+        db: &Connection,
+        c: Call,
+        entry: &Entry,
+        given: &str,
+    ) -> Result<Option<T>> {
+        let kept = self.control()?.receipt(db, entry, given)?;
+        if kept.is_some() {
+            check(db, c, Right::Read)?;
+        }
+        Ok(kept)
     }
-    Ok(kept)
 }
 /// Whether this caller already registered exactly this proposal.
 fn reviewed(db: &Connection, p: &Review, c: Call) -> Result<bool> {
@@ -268,6 +276,9 @@ impl Broker {
         let room = config.room;
         let control = control::Control::new(root, scope, local, room)?;
         let mut store = Store::managed(root, scope.domain, config)?;
+        if !create {
+            control::track(&store.db)?;
+        }
         let ids = params![
             scope.domain.raw() as i64,
             scope.project.raw() as i64,
@@ -324,7 +335,7 @@ impl Broker {
             let verified = if store.stop_only {
                 control
                     .verify(&store.db)
-                    .map_err(|_| RecoveryCause::Authority)
+                    .map_err(|_| control.cause.get().unwrap_or(RecoveryCause::Authority))
             } else {
                 control.recover(&store.db)
             };
@@ -343,9 +354,10 @@ impl Broker {
             cache: None,
         })
     }
-    /// Why verification on open kept this scope in recovery-only mode.
+    /// Why verification on open or during use held this scope.
     pub fn recovery_cause(&self) -> Option<RecoveryCause> {
         self.recovery_cause
+            .or_else(|| self.store.control.as_ref()?.cause.get())
     }
     fn local_stops(&self) -> std::sync::MutexGuard<'_, control::Fences> {
         self.stops.lock().unwrap_or_else(|e| e.into_inner())
@@ -410,7 +422,7 @@ impl Broker {
             self.ready()?;
         }
         self.control()?.update(&self.store.db, &entry, |db| {
-            if entry.receipt::<()>(db, "Done")?.is_some() {
+            if self.control()?.receipt::<()>(db, &entry, "Done")?.is_some() {
                 return standing(db, c);
             }
             permit.issue(db, c)
@@ -423,7 +435,7 @@ impl Broker {
         self.ready()?;
         let entry = Entry::new(Operation::Revoke, None, &id.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
-            if entry.receipt::<()>(db, "Done")?.is_some() {
+            if self.control()?.receipt::<()>(db, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             if !db.query_row(
@@ -646,7 +658,7 @@ impl Broker {
 mod campaign;
 impl Broker {
     fn write<T: Outcome>(
-        &mut self,
+        &self,
         c: Call,
         right: Right,
         entry: &Entry,
@@ -691,7 +703,7 @@ impl Broker {
         self.ready()?;
         let entry = Entry::new(Operation::ExpireReviews, None, &now.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
-            if entry.receipt::<()>(db, "Done")?.is_some() {
+            if self.control()?.receipt::<()>(db, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             db.execute(
@@ -704,7 +716,7 @@ impl Broker {
     pub fn advance_evidence(&mut self, c: Call, next: u64) -> Result<()> {
         let entry = Entry::new(Operation::AdvanceEvidence, Some(c), &next.to_le_bytes());
         self.write(c, Right::Promote, &entry, |db| {
-            if repeated::<()>(db, c, &entry, "Done")?.is_some() {
+            if self.repeated::<()>(db, c, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             if db.execute(
