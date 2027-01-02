@@ -151,9 +151,13 @@ pub(super) fn check<'a>(
     for (i, d) in nodes.iter().enumerate() {
         let k = (Tag::Node, *d);
         let node = entries[&k];
-        let m = op(entries, *d);
+        let id = digest(field(node, 1));
+        if !registry::registered(&id) {
+            return Err(at(unsupported(), node));
+        }
+        let m = entries[&(Tag::Meaning, id)];
         let name = text(field(m, 2));
-        let sig = &sigs[&digest(field(node, 1))];
+        let sig = &sigs[&id];
         let children = items(field(node, 4))
             .enumerate()
             .map(|(j, r)| checked(Some((i, j)), &digest(r)))
@@ -332,4 +336,54 @@ pub(super) fn check<'a>(
         numbering.check(b)?;
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+pub(super) fn replay_uses(keys: usize, tokens: usize, input: &[Type], lane: &[Type]) -> Result<()> {
+    // Local comparison after the rows, before element choices. A whole
+    // child with an unused token would be refused before reaching this site.
+    let mut values = Values::default();
+    for (i, (ty, uses)) in [(input[2].clone(), keys), (input[3].clone(), tokens)]
+        .into_iter()
+        .enumerate()
+    {
+        let key = ((Tag::Parameter, [i as u8; 32]), 0);
+        values.put(
+            key,
+            &Port {
+                ty,
+                role: Role::Value,
+                name: None,
+            },
+            None,
+        );
+        for _ in 0..uses {
+            values.get(&key, true)?;
+        }
+    }
+    let scope = Scope::default();
+    let mut rows = scope.rows()?;
+    let child = Boundary {
+        parameters: lane.to_vec(),
+        yields: lane[..1].to_vec(),
+        ..Default::default()
+    };
+    let scan = Control::Scan {
+        carries: 0,
+        sequences: 1,
+        axis: 0,
+        reverse: false,
+    };
+    let checks = scan.check_row(&input[..2], &input[..1], &[child], None, &scope)?;
+    rows.admit(&input[..2], &input[..1], &[], &checks)?;
+    values.check(&rows)
+}
+
+#[cfg(test)]
+pub(super) fn replay_reference(p: Port, index: u64) -> Result<()> {
+    let mut values = Values::default();
+    let node = (Tag::Node, [1; 32]);
+    values.put((node, 0), &p, None);
+    values.get(&(node, index), true)?;
+    Ok(())
 }
