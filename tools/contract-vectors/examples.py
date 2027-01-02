@@ -5,7 +5,7 @@ from itertools import cycle
 import struct
 
 from policy import DEFINITIONS
-from schema import FAMILY, FIELDS, KINDS, LITERALS, version, cases, digest, frame, parquet_id
+from schema import FAMILY, FIELDS, KINDS, LITERALS, PIN_REQUESTS, blob_id, version, cases, digest, frame, parquet_id
 
 
 def encode(t, value, path='', replace=None):
@@ -89,12 +89,28 @@ def comparison_requests(hashes):
             dict(base, cases=[first, dict(first, repeat=256), last])]
 
 
+def pin_requests(t):
+    # All three baselines name the same pin.
+    campaign = 0x00112233445566778899aabbccddeeff
+    base = dict(project=0x0102030405060708, campaign='0x' + campaign.to_bytes(16, 'little').hex())
+    if t == 'MakePinRequest':
+        base.update(cell=42, expected_object='0x' + blob_id(b'current'), expected_generation=7)
+    rows = [base, dict(base, project=base['project'] + 1),
+            dict(base, campaign='0x' + (campaign - 1).to_bytes(16, 'little').hex())]
+    if t == 'MakePinRequest':
+        rows.extend([dict(base, cell=43), dict(base, expected_object='0x' + blob_id(b'prior')),
+                     dict(base, expected_generation=6)])
+    return rows
+
+
 def plan(kind, limit):
     return dict(representation=[kind], max_elements=limit,
                 parquet_profile=parquet_id() if kind == 'Parquet' else None)
 
 
 def samples(t, hashes, path):
+    if t in PIN_REQUESTS:
+        return pin_requests(t)
     if t == 'ShardPlan':
         return [plan('U16', 4), plan('U32', 7), plan('Parquet', 7)]
     if FAMILY.get(t) == 'recipe.toml':

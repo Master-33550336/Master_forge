@@ -27,6 +27,9 @@ for filename, data in FILES.items():
                 FIELDS[name] = [part.partition(':')[::2] for part in spec.split()]
 
 
+PIN_REQUESTS = ('MakePinRequest', 'ShowPinRequest', 'InvalidatePinRequest')
+
+
 def version(t):
     aliases = {'PreviewRecord': 'Preview', 'ConsentRecord': 'Consent',
                'QuarantineShard': 'Quarantine'}
