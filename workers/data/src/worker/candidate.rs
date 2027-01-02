@@ -316,3 +316,6 @@ fn a_shard_that_does_not_fit_cannot_grow_the_pending_list() {
     assert_eq!(shards.capacity(), 0);
     assert_eq!(answer.blobs.capacity(), 0);
 }
+
+#[cfg(test)]
+mod tests;

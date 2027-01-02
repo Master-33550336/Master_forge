@@ -126,3 +126,56 @@ fn check_multiple_pages_and_long_group_lists() {
         layout::check(data, &footer[..n], count).unwrap();
     }
 }
+
+// Keep the two advertised rows and all page and footer sizes consistent.
+// Only the plain binary body is wrong. All lengths here fit one compact byte.
+fn refuse_body(body: &[u8], reason: &'static str) {
+    let mut file = write_parquet(&[b"x", b"x"], 4096).unwrap();
+    let tail = FooterTail::try_new(file.last_chunk().unwrap()).unwrap();
+    let end = file.len() - FOOTER_SIZE - tail.metadata_length();
+    let start = end - 10;
+    assert_eq!(&file[start..end], b"\x01\0\0\0x\x01\0\0\0x");
+    for i in [7, 9] {
+        assert_eq!(file[i], 20);
+        file[i] = (body.len() * 2) as u8;
+    }
+    let old_size = 2 * (end - 4) as u8;
+    let new_size = 2 * (start + body.len() - 4) as u8;
+    let mut changed = 0;
+    for i in end..file.len() - FOOTER_SIZE - 1 {
+        if file[i..=i + 1] == [0x16, old_size] {
+            file[i + 1] = new_size;
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 4);
+    file.splice(start..end, body.iter().copied());
+    for free in [1 << 20, 0] {
+        let mut out = Vec::with_capacity(2);
+        assert_eq!(
+            read_into(file.clone(), 2, free, &mut out),
+            Err(Error::Invalid(reason))
+        );
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn refuse_a_short_final_length() {
+    refuse_body(b"\x01\0\0\0x\x01\0\0", "the Parquet row length");
+}
+
+#[test]
+fn refuse_a_payload_past_the_page_end() {
+    refuse_body(b"\x01\0\0\0x\x02\0\0\0x", "the Parquet row payload");
+}
+
+#[test]
+fn refuse_bytes_after_the_last_row() {
+    refuse_body(b"\x01\0\0\0x\x01\0\0\0xy", "the end of the Parquet page");
+}
+
+#[test]
+fn refuse_an_empty_page_body() {
+    refuse_body(b"", "the Parquet row length");
+}

@@ -1,4 +1,4 @@
-//! Allocation-free check of the compact headers emitted by ParquetProfile@1.
+//! Allocation-free check of the headers and rows emitted by ParquetProfile@1.
 //! The library reserves lists from their declared counts before it returns
 //! any metadata. Match the fixed fields and bound the variable ones first.
 use super::{Error, GROUP, Result, require};
@@ -115,7 +115,19 @@ fn check_pages(data: &[u8], mut rows: usize, mut pages: usize) -> Result<()> {
             "the Parquet page counts",
         )?;
         p.fixed(&[0x15, 0, 0x15, 6, 0x15, 6, 0, 0])?;
-        p.0 = p.0.get(size..).ok_or(SHAPE)?;
+        // Each plain binary row must fit entirely in this page. The decoder
+        // assumes that every advertised row has a four-byte length.
+        let (mut body, rest) = p.0.split_at_checked(size).ok_or(SHAPE)?;
+        for _ in 0..count {
+            let (length, payload) = body
+                .split_first_chunk::<4>()
+                .ok_or(Error::Invalid("the Parquet row length"))?;
+            body = payload
+                .get(u32::from_le_bytes(*length) as usize..)
+                .ok_or(Error::Invalid("the Parquet row payload"))?;
+        }
+        require(body.is_empty(), "the end of the Parquet page")?;
+        p.0 = rest;
         rows -= count;
         pages -= 1;
     }
