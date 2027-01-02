@@ -5,12 +5,10 @@ use crate::{
     records::{Decoder, Error, FieldSchema, Number, NumericSchema, scan_with_budget},
 };
 use mf_types::{ObjectId, ObjectType, records::*};
-use mf_worker::{Answer, Call, Worker};
+use mf_worker::{Answer, BudgetRead, Call, Worker};
 use std::io;
 
 type ReadInput<'a> = dyn Fn(&str, ObjectId) -> io::Result<Vec<u8>> + 'a;
-
-type BudgetRead<'a> = dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>> + 'a;
 
 fn charge(free: &mut usize, bytes: usize) -> Result<(), String> {
     *free = free

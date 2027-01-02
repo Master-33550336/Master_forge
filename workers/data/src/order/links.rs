@@ -168,11 +168,9 @@ impl Prefix {
             .iter()
             .enumerate()
             .map(|(n, (component, count))| {
-                let units = component.units;
-                let (pass, slot) = if units == 0 {
-                    (0, 0)
-                } else {
-                    (count / units, count % units)
+                let (pass, slot) = match std::num::NonZeroU64::new(component.units) {
+                    Some(units) => (*count / units, *count % units),
+                    None => (0, 0),
                 };
                 (n as u64, pass, slot)
             });

@@ -728,7 +728,7 @@ fn remaining_bytes_are_checked_before_opening_a_named_input() {
             &mut self,
             _: &Call,
             _: u32,
-            read: &dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>>,
+            read: &BudgetRead<'_>,
         ) -> Result<Answer, String> {
             let id = ObjectType::BLOB.id_of(b"body");
             // No file exists. A filesystem lookup would give NotFound.

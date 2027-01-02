@@ -38,6 +38,9 @@ pub struct Backend {
     pub device: String,
     pub version: String,
 }
+/// A verified assignment input with an optional remaining byte allowance.
+pub type BudgetRead<'a> = dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>> + 'a;
+
 /// Load returns the exact input names for the design. Run receives one
 /// repeat at a time. An operation error belongs to that capture.
 pub trait Worker {
@@ -67,7 +70,7 @@ pub trait Worker {
         &mut self,
         call: &Call,
         repeat: u32,
-        read: &dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>>,
+        read: &BudgetRead<'_>,
     ) -> Result<Answer, String> {
         self.run_with_inputs(call, repeat, &|name, id| read(name, id, None))
     }
