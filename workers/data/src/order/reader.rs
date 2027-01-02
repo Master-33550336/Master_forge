@@ -1,5 +1,6 @@
 //! Trusted reader over authorized, verified shard ranges.
 mod manifest;
+mod parquet;
 use super::{
     Boundary, Draw, Error, OrderCursor, OrderProgram, OrderRecord, Replay, Reset, Result, Tail,
     Unit, VerifiedOrder, require,
@@ -123,6 +124,7 @@ struct Row {
 /// permissions. Each range must come from the authorized immutable object.
 pub trait StreamAccess {
     fn authorize(&mut self, request: &OpenStream) -> Result<()>;
+    fn verified_len(&mut self, key: ObjectId) -> Result<usize>;
     fn read_verified(&mut self, key: ObjectId, range: Range<usize>) -> Result<Vec<u8>>;
 }
 

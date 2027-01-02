@@ -19,6 +19,10 @@ impl StreamAccess for Files<'_> {
         require(request.authority == [3; 16], "the test grant")
     }
 
+    fn verified_len(&mut self, key: ObjectId) -> Result<usize> {
+        usize::try_from(fs::metadata(self.0.join(key.to_hex())).unwrap().len())
+            .map_err(|_| Error::Limit)
+    }
     fn read_verified(&mut self, key: ObjectId, range: Range<usize>) -> Result<Vec<u8>> {
         let data = fs::read(self.0.join(key.to_hex())).unwrap();
         require(ObjectType::BLOB.id_of(&data) == key, "the shard bytes")?;

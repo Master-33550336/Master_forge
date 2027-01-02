@@ -35,9 +35,7 @@ impl<'a> ReaderManifest<'a> {
         let width = match manifest.shard_plan.representation {
             Representation::U16 => 2,
             Representation::U32 => 4,
-            Representation::Parquet => {
-                return Err(Error::Invalid("a decoded Parquet payload source"));
-            }
+            Representation::Parquet => 1,
         };
         Ok(Self {
             id,
@@ -91,7 +89,8 @@ impl ReaderManifest<'_> {
         free: &mut usize,
     ) -> Result<()> {
         let cap = self.manifest.shard_plan.max_elements;
-        while remaining > 0 {
+        // Even an empty row has one present value in its shard.
+        loop {
             let shard = self
                 .manifest
                 .shards
@@ -99,26 +98,54 @@ impl ReaderManifest<'_> {
                 .ok_or(Error::Invalid("a covering shard"))?;
             let start = offset % cap;
             let take = remaining.min(shard.elements.checked_sub(start).ok_or(Error::Limit)?);
-            require(take != 0, "contiguous shard spans")?;
-            let mut at = word_offset(start, self.width)?;
-            let end = word_offset(start + take, self.width)?;
-            while at < end {
-                let n = (end - at).min(mf_wire::MAX_PART_BYTES).min(*free);
-                if n == 0 {
-                    return Err(Error::Limit);
-                }
-                let bytes =
-                    access.read_verified(ObjectId::from_bytes(shard.content), at..at + n)?;
+            require(take != 0 || remaining == 0, "contiguous shard spans")?;
+            let key = ObjectId::from_bytes(shard.content);
+            let len = access.verified_len(key)?;
+            if shard.representation == Representation::Parquet {
+                let mut scratch = *free;
+                let mut file = reserve(&mut scratch, len)?;
+                read_into(access, key, 0..len, &mut file, scratch)?;
                 require(
-                    bytes.len() == n && bytes.capacity() <= *free,
-                    "a complete bounded verified range",
+                    ObjectType::BLOB.id_of(&file) == key,
+                    "the complete Parquet shard",
                 )?;
-                out.extend_from_slice(&bytes);
-                at += n;
+                parquet::copy(file, shard, start..start + take, out, scratch)?;
+            } else {
+                require(
+                    len == word_offset(shard.elements, self.width)?,
+                    "the declared token file length",
+                )?;
+                let range = word_offset(start, self.width)?..word_offset(start + take, self.width)?;
+                read_into(access, key, range, out, *free)?;
             }
             remaining -= take;
+            if remaining == 0 {
+                return Ok(());
+            }
             offset += take;
         }
-        Ok(())
     }
+}
+
+fn read_into(
+    access: &mut dyn StreamAccess,
+    key: ObjectId,
+    mut range: Range<usize>,
+    out: &mut Vec<u8>,
+    free: usize,
+) -> Result<()> {
+    while !range.is_empty() {
+        let n = range.len().min(mf_wire::MAX_PART_BYTES).min(free);
+        if n == 0 {
+            return Err(Error::Limit);
+        }
+        let bytes = access.read_verified(key, range.start..range.start + n)?;
+        require(
+            bytes.len() == n && bytes.capacity() <= free,
+            "a complete bounded verified range",
+        )?;
+        out.extend_from_slice(&bytes);
+        range.start += n;
+    }
+    Ok(())
 }

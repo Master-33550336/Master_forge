@@ -21,7 +21,8 @@ use std::{
     io::{self, Write},
 };
 
-const GROUP: usize = 65_536;
+pub(crate) const GROUP: usize = 65_536;
+pub(crate) const SCHEMA: &str = "message schema { REQUIRED BYTE_ARRAY fragment; }";
 const PAGE: usize = 1_048_576;
 const BATCH: usize = 1024;
 
@@ -104,7 +105,7 @@ fn write_groups<'a>(
     groups: impl Iterator<Item = &'a [&'a [u8]]>,
     limit: usize,
 ) -> Result<Vec<u8>, ShardError> {
-    let schema = parse_message_type("message schema { REQUIRED BYTE_ARRAY fragment; }")?;
+    let schema = parse_message_type(SCHEMA)?;
     let properties = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_1_0)
         .set_created_by("ParquetProfile@1".into())

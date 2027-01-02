@@ -35,6 +35,9 @@ impl StreamAccess for Access<'_> {
         )
     }
 
+    fn verified_len(&mut self, key: ObjectId) -> Result<usize> {
+        Ok(blob(self.x, key).len())
+    }
     fn read_verified(&mut self, key: ObjectId, range: Range<usize>) -> Result<Vec<u8>> {
         assert!(!self.blocked);
         self.reads += 1;

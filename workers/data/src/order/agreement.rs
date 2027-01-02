@@ -2,6 +2,7 @@
 //! from the independent vectors. The fixture cut IDs stay opaque.
 mod checks;
 mod input;
+mod parquet;
 mod recovery;
 mod refusals;
 mod stream;
