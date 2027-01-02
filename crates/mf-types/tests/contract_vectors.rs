@@ -72,7 +72,7 @@ fn every_record_round_trips_with_independent_identities() {
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (74, 305, 25, 27)
+        (75, 306, 25, 27)
     );
     let fields = [
         "candidate",
@@ -197,7 +197,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1455);
+    assert_eq!(ids.len(), 1493);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
