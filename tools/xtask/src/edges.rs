@@ -64,6 +64,17 @@ impl Table {
                 .unwrap_or_default(),
             ..Table::default()
         };
+        for entry in strings(table.build.get("package_imports"), "package_imports")? {
+            let mut parts = entry.split(':');
+            if entry.contains('*')
+                || !(0..3).all(|_| parts.next().is_some_and(|part| !part.trim().is_empty()))
+                || parts.next().is_some()
+            {
+                return Err(format!(
+                    "Invalid package_imports entry {entry:?}. Use target:package:library without wildcards."
+                ));
+            }
+        }
         let rows = doc
             .get("row")
             .and_then(toml::Value::as_table)

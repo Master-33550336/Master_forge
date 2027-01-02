@@ -86,3 +86,22 @@ fn group_boundary_counts_empty_fragments() {
         }
     }
 }
+
+#[test]
+fn pinned_file_is_identical_across_time_zones() {
+    // Separate processes keep the time zone of other tests untouched.
+    // Both writes must match the entire same pinned byte array.
+    for zone in ["UTC", "Asia/Kolkata"] {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "same_fragments_same_file_and_identity"])
+            .env("TZ", zone)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{zone}: {stdout} {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}

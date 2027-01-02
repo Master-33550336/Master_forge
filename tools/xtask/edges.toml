@@ -173,6 +173,9 @@ macros = ["const-random-macro", "paste", "prost-derive", "rustversion", "seq-mac
 links = ["blake3:static=blake3_neon", "libsqlite3-sys:static=sqlite3"]
 imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 
+# parquet 57.3.3 requires chrono "clock" → iana-time-zone → core-foundation-sys.
+package_imports = ["aarch64-apple-darwin:mf-data:/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"]
+
 [build.generated]
 "crates/mf-wire/contract.proto" = "5f629b71fe2a48c563fc0dab46f67f3837b4edf38e4622e4fde6f799b95d77e6"
 "crates/mf-wire/generated/forge.v1.rs" = "c2392d23efa09c0d9db7553e84f895d259b226ff9cd040b3c3381028476ae511"

@@ -78,6 +78,70 @@ fn wrapper_survives_workspace_relink() {
     assert_eq!(after.unwrap(), b"running");
 }
 
+fn permits_import(table: &Table, package: &str, library: &str) -> bool {
+    table.permits("imports", library)
+        || table
+            .build
+            .get("target")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|target| {
+                table.permits("package_imports", &format!("{target}:{package}:{library}"))
+            })
+}
+
+#[test]
+fn package_imports_require_the_exact_target_package_and_library() {
+    let mut table = Table::parse(include_str!("../edges.toml")).unwrap();
+    let library = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+    assert!(permits_import(&table, "mf-data", library));
+    assert!(!permits_import(&table, "mf-daemon", library));
+    assert!(!permits_import(
+        &table,
+        "mf-data",
+        &library.replace("/A/", "/B/")
+    ));
+    assert!(!permits_import(
+        &table,
+        "mf-data",
+        &library.replace("CoreFoundation", "Foundation")
+    ));
+    assert!(permits_import(
+        &table,
+        "mf-daemon",
+        "/usr/lib/libSystem.B.dylib"
+    ));
+    for other in ["x86_64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        table
+            .build
+            .insert("target".into(), toml::Value::String(other.into()));
+        assert!(!permits_import(&table, "mf-data", library));
+    }
+}
+
+#[test]
+fn malformed_package_imports_are_named_at_read_time() {
+    for entry in [
+        "pkg:/lib",
+        "target:pkg",
+        ":pkg:/lib",
+        "target::/lib",
+        "target:pkg:",
+        "target:pkg:/lib:extra",
+        "*:pkg:/lib",
+        "target:p*g:/lib",
+        "target:pkg:/lib*",
+    ] {
+        let text = format!(
+            "[row.example]\n[licences]\nrefused_words=['GPL']\n[build]\npackage_imports=['{entry}']\n"
+        );
+        let error = Table::parse(&text).unwrap_err();
+        assert!(
+            error.contains("package_imports") && error.contains(entry),
+            "{error}"
+        );
+    }
+}
+
 fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<Artifacts, String> {
     let out = cargo(root)
         .env(
@@ -159,7 +223,7 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
             }
             for item in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
                 let library = item.split_whitespace().next().unwrap_or_default();
-                if !table.permits("imports", library) {
+                if !permits_import(table, name, library) {
                     return Err(format!(
                         "{name} imports unapproved native library {library}"
                     ));
