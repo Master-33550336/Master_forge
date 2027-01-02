@@ -1,6 +1,6 @@
 //! Per-request compilation. No component may supply its own readback verdict.
 use super::{
-    Facts, RecordLimits, analyse, current_support,
+    Bindings, OrderMode, RecordLimits, compile_schedule, current_support, plan_order,
     search::{Block, Gate, Limits, Pathway, Space},
 };
 use mf_air::se3::{self, Digest};
@@ -8,8 +8,8 @@ use mf_types::{
     ObjectType, Reason,
     records::{
         Compilation, CompilePlan, CompileRequest, CompileResult, CompiledArtifact, Fallback,
-        NonEmpty, NotLowerable, PlanFailure, Program, QueryRegion, QueryScope, RegionChoice,
-        RegionSupport, SearchStop,
+        NonEmpty, NotLowerable, Placement, PlanFailure, Program, QueryRegion, QueryScope,
+        RegionChoice, RegionSupport, SearchStop,
     },
 };
 use std::collections::BTreeSet;
@@ -17,18 +17,18 @@ use std::collections::BTreeSet;
 /// Trusted, request-scoped services. Each method checks the original
 /// bindings under the producing lock. Fail closed on an absent dependency.
 /// The inventory is pinned for this search, never for subsequent issue.
-pub trait CompileChecks {
+pub trait CompileChecks: Bindings {
     /// Node, connected region, transfer, fork, reset and joint placement
     /// checks, including reservations, certificates and external budgets.
     fn gate(&mut self, gate: Gate, choices: &[Option<usize>]) -> Result<(), Block>;
     /// The exact registered choice at this submitted domain position.
     fn region(&self, region: usize, choice: usize) -> &RegionChoice;
-    /// Generate the candidate and resolve arithmetic, placement and maps.
-    fn lower(
+    /// Reopen the proposed plan and its physical placement.
+    fn candidate(
         &mut self,
         request: &CompileRequest,
         choices: &[Option<usize>],
-    ) -> Result<(CompilePlan, Program), Block>;
+    ) -> Result<(CompilePlan, Placement), Block>;
     /// Reopen the response and its evidence. Return the independent live
     /// inventory epoch and driver for this device alongside the response.
     fn support(&self, id: Digest, device: Digest) -> Result<(&RegionSupport, u64, Digest), Block>;
@@ -49,7 +49,7 @@ fn blob(bytes: &[u8]) -> Digest {
     *ObjectType::BLOB.id_of(bytes).as_bytes()
 }
 
-fn encoding(e: Reason) -> Block {
+pub(super) fn encoding(e: Reason) -> Block {
     match e {
         Reason::Size | Reason::Depth | Reason::Quota => Block::Budget,
         _ => Block::Excluded("Reopen a well-formed canonical record."),
@@ -248,10 +248,10 @@ pub fn compile(
     checks: &mut impl CompileChecks,
 ) -> Result<(CompileResult, Option<CompilePlan>), Reason> {
     let RecordLimits { bytes, depth } = records;
-    let facts = analyse::<Facts>(design).map_err(|_| Reason::Malformed)?;
+    let order = plan_order(design, OrderMode::Serial).map_err(|_| Reason::Malformed)?;
     if request.root.profile != se3::PROFILE
         || request.root.schema != *se3::schema()
-        || request.root.root != facts.root
+        || request.root.root != order.root()
     {
         return Err(Reason::Digest);
     }
@@ -284,7 +284,15 @@ pub fn compile(
             }
             Gate::Whole => {
                 let indices: Vec<_> = choices.iter().copied().flatten().collect();
-                let (plan, p) = checks.lower(request, choices)?;
+                let (plan, placement) = checks.candidate(request, choices)?;
+                let p = compile_schedule(
+                    &order,
+                    plan.variant,
+                    plan.selection_rule,
+                    placement,
+                    checks,
+                    records,
+                )?;
                 ctx.assemble(checks, &indices, &plan, &p)?;
                 checks.gate(gate, choices)?;
                 pending = Some((indices, plan, p));

@@ -352,3 +352,81 @@ fn r2_onnx_retained_storage_fits_the_budget() {
     assert!(Target::Onnx.emit(&p, retained - 1).is_err());
     assert!(Target::Onnx.emit(&p, retained).is_ok());
 }
+
+#[test]
+fn scan_schedule_keeps_the_body_operand_order_and_yields() {
+    use crate::compiler::{
+        Binding, Bindings, OrderMode, RecordLimits, compile_schedule, plan_order, search::Block,
+    };
+    use mf_types::records::{CutKind, Instruction, OperationForm, Placement};
+    struct Pins;
+    impl Bindings for Pins {
+        fn resolve(
+            &self,
+            _: se3::Digest,
+            _: se3::Digest,
+            part: Binding<'_>,
+        ) -> std::result::Result<se3::Digest, Block> {
+            match part {
+                Binding::LoopBody(_, range, inputs, results) => {
+                    assert_eq!(range, 1..6);
+                    assert_eq!(inputs.len(), 2);
+                    assert_eq!(results[0], inputs[1]);
+                    assert_ne!(results[1], inputs[1]);
+                }
+                Binding::Settings(_, _, n) if n.operation == "core.ctrl/scan@1" => {
+                    let Some(Setting::Number(_, direction)) = &n.attributes.settings[3] else {
+                        panic!()
+                    };
+                    return Ok([direction[0]; 32]);
+                }
+                _ => (),
+            }
+            Ok([1; 32])
+        }
+    }
+    let lower = |d: &se3::Program| {
+        let order = plan_order(d, OrderMode::Serial).unwrap();
+        let placement = Placement {
+            buffers: vec![],
+            transfers: vec![],
+            fences: vec![],
+            tasks: vec![],
+            target: [2; 32],
+            support: vec![],
+            providers: vec![],
+        };
+        compile_schedule(
+            &order,
+            [3; 32],
+            [4; 32],
+            placement,
+            &Pins,
+            RecordLimits {
+                bytes: 100_000,
+                depth: 64,
+            },
+        )
+        .unwrap()
+    };
+    let mut d = two_tap(3, 2);
+    let p = lower(&d);
+    assert_eq!(p, lower(&d));
+    assert_eq!(p.maps.sites.len(), 7);
+    assert_eq!(p.maps.cuts.len(), p.maps.live_maps.len());
+    assert!(p.maps.cuts.iter().any(|c| c.kind == CutKind::LoopHead));
+    let Instruction::Interpreted(scan) = p.arithmetic.instructions.last().unwrap() else {
+        panic!()
+    };
+    assert_eq!(scan.form, OperationForm::Scan);
+    assert_eq!(scan.results, p.arithmetic.results);
+    d.regions[0].rows[1].inputs.reverse();
+    assert_ne!(p.schedule_id, lower(&d).schedule_id);
+    d.regions[0].rows[1].inputs.reverse();
+    d.regions[1].rows[1].attributes.settings[3] = Some(Setting::Number(DType::Bool, vec![1]));
+    assert_ne!(p.schedule_id, lower(&d).schedule_id);
+    d.regions[1].rows[1].attributes.settings[3] = Some(Setting::Number(DType::Bool, vec![0]));
+    d.regions[0].rows[0].attributes.settings[0] =
+        Some(Setting::Literal(2f32.to_le_bytes().repeat(2)));
+    assert_ne!(p.schedule_id, lower(&d).schedule_id);
+}

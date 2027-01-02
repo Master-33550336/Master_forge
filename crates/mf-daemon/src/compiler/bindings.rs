@@ -19,7 +19,7 @@ pub struct RecordLimits {
 
 /// Inputs are the resolved arithmetic, placement and source maps in order.
 /// Issue neither ID for an unencodable or overflowing placement.
-pub fn compile_schedule(
+pub(super) fn assemble_program(
     (arithmetic, placement, maps): (Arithmetic, Placement, ProgramMaps),
     limits: RecordLimits,
 ) -> Result<Program, Reason> {

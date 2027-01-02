@@ -1,7 +1,7 @@
 use super::{
     super::{
-        CompileChecks, Facts, OrderMode, PoolLimits, RecordLimits, analyse, compile,
-        compile_schedule, current_support, plan_order, plan_state, search,
+        Binding, Bindings, CompileChecks, Facts, OrderMode, PoolLimits, RecordLimits, analyse,
+        compile, compile_schedule, current_support, plan_order, plan_state, search,
     },
     chain, se3,
 };
@@ -13,21 +13,31 @@ const LIMIT: RecordLimits = RecordLimits {
     bytes: 100_000,
     depth: 64,
 };
-fn resolved() -> (r::Arithmetic, r::Placement, r::ProgramMaps) {
-    let ar = r::Arithmetic {
-        domain: D,
-        inputs: vec![],
-        results: vec![],
-        instructions: vec![],
-        selection_rule: D,
-        fault_order: D,
-        effect_order: D,
-        commit_order: D,
-        stop_order: D,
-        implementation_modes: vec![],
-        options: D,
-    };
-    let place = r::Placement {
+struct Pins {
+    fault_order: se3::Digest,
+}
+impl Bindings for Pins {
+    fn resolve(
+        &self,
+        _: se3::Digest,
+        _: se3::Digest,
+        part: Binding<'_>,
+    ) -> Result<se3::Digest, Block> {
+        Ok(match part {
+            Binding::FaultOrder => self.fault_order,
+            Binding::Site(_, i) => [i as u8; 32],
+            Binding::SourceCut(_, i, _) => [i as u8; 32],
+            Binding::TargetCut(i, _) => [(i + 1) as u8; 32],
+            Binding::Settings(_, _, n) => match n.attributes.settings.last() {
+                Some(Some(mf_air::v3_types::Setting::Number(_, v))) => blob(v),
+                _ => D,
+            },
+            _ => D,
+        })
+    }
+}
+fn placement() -> r::Placement {
+    r::Placement {
         buffers: vec![],
         transfers: vec![],
         fences: vec![],
@@ -35,36 +45,34 @@ fn resolved() -> (r::Arithmetic, r::Placement, r::ProgramMaps) {
         target: D,
         support: vec![],
         providers: vec![],
-    };
-    let maps = r::ProgramMaps {
-        source_closure: r::NonEmpty(vec![D]),
-        entry: D,
-        variant: D,
-        observer: D,
-        sites: vec![],
-        cuts: vec![],
-        live_maps: vec![],
-        transfer_maps: vec![],
-        invariants: vec![],
-        premises: vec![],
-        measures: vec![],
-        construction_rules: vec![],
-    };
-    (ar, place, maps)
+    }
 }
 #[test]
 fn schedule_and_program_use_different_preimages() {
-    let mut parts = resolved();
-    let a = compile_schedule(parts.clone(), LIMIT).unwrap();
+    let d = chain(DType::F32, Dim::Literal(2));
+    let order = plan_order(&d, OrderMode::Serial).unwrap();
+    let mut pins = Pins { fault_order: D };
+    let mut place = placement();
+    let a = compile_schedule(&order, D, D, place.clone(), &pins, LIMIT).unwrap();
     let a_id = a.program_id(LIMIT.bytes, LIMIT.depth).unwrap();
-    parts.1.providers.push(D);
-    let b = compile_schedule(parts.clone(), LIMIT).unwrap();
+    place.providers.push(D);
+    let b = compile_schedule(&order, D, D, place.clone(), &pins, LIMIT).unwrap();
     assert_eq!(a.schedule_id, b.schedule_id);
     assert_ne!(a_id, b.program_id(LIMIT.bytes, LIMIT.depth).unwrap());
-    parts.0.fault_order = [2; 32];
-    let c = compile_schedule(parts.clone(), LIMIT).unwrap();
+    pins.fault_order = [2; 32];
+    let c = compile_schedule(&order, D, D, place.clone(), &pins, LIMIT).unwrap();
     assert_ne!(a.schedule_id, c.schedule_id);
-    assert!(compile_schedule(parts, RecordLimits { bytes: 1, ..LIMIT }).is_err());
+    assert!(
+        compile_schedule(
+            &order,
+            D,
+            D,
+            place,
+            &pins,
+            RecordLimits { bytes: 1, ..LIMIT }
+        )
+        .is_err()
+    );
 }
 #[test]
 fn single_pool_binding_uses_planned_offsets_and_rejects_an_old_grant() {
@@ -152,11 +160,21 @@ fn blob(bytes: &[u8]) -> [u8; 32] {
 struct Trial {
     observed: Option<r::Program>,
     plan: r::CompilePlan,
-    program: r::Program,
+    placement: r::Placement,
     support: Vec<r::RegionSupport>,
     check: Result<(), Block>,
 }
 
+impl Bindings for Trial {
+    fn resolve(
+        &self,
+        root: se3::Digest,
+        variant: se3::Digest,
+        part: Binding<'_>,
+    ) -> Result<se3::Digest, Block> {
+        Pins { fault_order: D }.resolve(root, variant, part)
+    }
+}
 impl CompileChecks for Trial {
     fn gate(&mut self, _: Gate, _: &[Option<usize>]) -> Result<(), Block> {
         Ok(())
@@ -164,12 +182,12 @@ impl CompileChecks for Trial {
     fn region(&self, _: usize, _: usize) -> &r::RegionChoice {
         &self.plan.regions.0[0]
     }
-    fn lower(
+    fn candidate(
         &mut self,
         _: &r::CompileRequest,
         _: &[Option<usize>],
-    ) -> Result<(r::CompilePlan, r::Program), Block> {
-        Ok((self.plan.clone(), self.program.clone()))
+    ) -> Result<(r::CompilePlan, r::Placement), Block> {
+        Ok((self.plan.clone(), self.placement.clone()))
     }
     fn support(
         &self,
@@ -227,10 +245,9 @@ fn fixture(d: &se3::Program) -> (r::CompileRequest, Trial) {
         policy: D,
         budget: D,
     };
-    let mut parts = resolved();
-    parts.2.source_closure = r::NonEmpty(vec![root]);
-    parts.2.entry = root;
-    let program = compile_schedule(parts, LIMIT).unwrap();
+    let order = plan_order(d, OrderMode::Serial).unwrap();
+    let program =
+        compile_schedule(&order, D, D, placement(), &Pins { fault_order: D }, LIMIT).unwrap();
     let query = r::QueryRegion {
         scope: r::QueryScope::Region(D),
         shapes: vec![],
@@ -296,7 +313,7 @@ fn fixture(d: &se3::Program) -> (r::CompileRequest, Trial) {
         Trial {
             observed: None,
             plan,
-            program,
+            placement: program.placement,
             support,
             check: Ok(()),
         },
@@ -366,7 +383,7 @@ fn request_result_requires_full_scope_and_checked_program() {
             1 => bad.plan.support = bad.plan.regions.0[0].support,
             2 => bad.plan.request = [0; 32],
             3 => bad.support[0].inventory_epoch = 2,
-            4 => bad.program.placement.target = [0; 32],
+            4 => bad.placement.target = [0; 32],
             5 => bad.plan.whole_plan.memory.push(r::Capacity {
                 device: D,
                 pool: "host".into(),
@@ -473,4 +490,38 @@ fn r2_refusals_stop_before_record_overflow() {
     let r::SearchStop::Budget(why) = *stop;
     assert!(!why.is_empty() && why.len() < 64);
     assert!(why.iter().all(|f| f.reason.contains("support")));
+}
+
+#[test]
+fn r2_program_reaches_readback_with_real_sites_and_cuts() {
+    let d = chain(DType::F32, Dim::Literal(2));
+    let (req, mut trial) = fixture(&d);
+    let (_, plan) = compile(
+        &d,
+        &req,
+        &candidates(1),
+        Limits {
+            steps: 100,
+            kernels: 1,
+            record_slots: 10,
+        },
+        LIMIT,
+        &mut trial,
+    )
+    .unwrap();
+    let p = trial.observed.unwrap();
+    assert_eq!(p.arithmetic.instructions.len(), 2);
+    assert_eq!(p.maps.sites.len(), 2);
+    assert_eq!(p.maps.cuts.first().unwrap().kind, r::CutKind::Entry);
+    assert_eq!(p.maps.cuts.last().unwrap().kind, r::CutKind::Exit);
+    assert_eq!(
+        p.program_id(LIMIT.bytes, LIMIT.depth).unwrap(),
+        plan.unwrap().program.program_id
+    );
+    let r::Instruction::Interpreted(mul) = &p.arithmetic.instructions[1] else {
+        panic!()
+    };
+    assert_eq!(mul.inputs[0].slot, 1);
+    assert_eq!(mul.inputs[1].slot, 1);
+    assert_eq!(mul.results[0].slot, 2);
 }
