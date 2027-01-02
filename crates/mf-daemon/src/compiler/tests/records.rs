@@ -428,3 +428,49 @@ fn r2_binding_checks_pool_base_even_at_offset_zero() {
     p.bind_pool(&mut buffers, &mut cap).unwrap();
     assert_eq!(cap.required_bytes, 32);
 }
+
+fn candidates(n: usize) -> Space<'static> {
+    let v = Variant {
+        path: Pathway::Primary(0),
+        family: Family::Stock,
+        preference: 0,
+        key: b"cpu",
+    };
+    Space {
+        domains: vec![vec![v; n]],
+        edges: vec![],
+        fork: false,
+        reset: false,
+    }
+}
+
+#[test]
+fn r2_refusals_stop_before_record_overflow() {
+    let d = chain(DType::F32, Dim::Literal(2));
+    let (req, mut trial) = fixture(&d);
+    trial.support.clear();
+    let (answer, plan) = compile(
+        &d,
+        &req,
+        &candidates(64),
+        Limits {
+            steps: 4096,
+            kernels: 64,
+            record_slots: 64,
+        },
+        RecordLimits {
+            bytes: 4096,
+            ..LIMIT
+        },
+        &mut trial,
+    )
+    .unwrap();
+    assert!(plan.is_none());
+    answer.encode(4096, 64).unwrap();
+    let r::Compilation::Inconclusive(stop) = answer.result else {
+        panic!()
+    };
+    let r::SearchStop::Budget(why) = *stop;
+    assert!(!why.is_empty() && why.len() < 64);
+    assert!(why.iter().all(|f| f.reason.contains("support")));
+}

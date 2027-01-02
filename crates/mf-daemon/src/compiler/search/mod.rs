@@ -85,7 +85,7 @@ pub struct Report {
 
 struct Stop;
 type Step<T> = Result<T, Stop>;
-type Checks<'a> = dyn FnMut(Gate, &[Option<usize>]) -> Result<(), Block> + 'a;
+type Checks<'a> = dyn FnMut(Gate, &[Option<usize>]) -> Option<Result<(), Block>> + 'a;
 
 struct Run<'a> {
     left: Limits,
@@ -121,7 +121,7 @@ impl Run<'_> {
         if self.left.record_slots < self.choices.len().max(1) {
             return Err(Stop);
         }
-        if let Err(reason) = (self.check)(gate, &self.choices) {
+        if let Err(reason) = (self.check)(gate, &self.choices).ok_or(Stop)? {
             self.record(gate, reason)?;
             return Ok(false);
         }
@@ -142,6 +142,15 @@ impl Space<'_> {
         &self,
         limits: Limits,
         mut check: impl FnMut(Gate, &[Option<usize>]) -> Result<(), Block>,
+    ) -> Report {
+        self.search_bounded(limits, |gate, choices| Some(check(gate, choices)))
+    }
+
+    /// None stops before attempting a check whose refusal would not fit.
+    pub(super) fn search_bounded(
+        &self,
+        limits: Limits,
+        mut check: impl FnMut(Gate, &[Option<usize>]) -> Option<Result<(), Block>>,
     ) -> Report {
         let mut run = Run {
             left: limits,

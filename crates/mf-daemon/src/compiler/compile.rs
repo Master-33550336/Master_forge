@@ -185,6 +185,57 @@ fn failure(reason: String) -> PlanFailure {
     }
 }
 
+fn stopped(reasons: Vec<PlanFailure>) -> CompileResult {
+    CompileResult {
+        result: Compilation::Inconclusive(Box::new(SearchStop::Budget(reasons))),
+    }
+}
+
+fn unfinished() -> PlanFailure {
+    failure("Budget exhausted. Search unfinished.".into())
+}
+
+fn reason(gate: Gate, choices: &[Option<usize>], cause: &Block) -> PlanFailure {
+    let why = match cause {
+        Block::Unsupported(name) => name.as_str(),
+        Block::Budget => "Budget exhausted.",
+        Block::Excluded(s) => s,
+    };
+    failure(format!("{gate:?} for {choices:?}. {why}"))
+}
+
+// The list uses fixed-width lengths. Measure a single entry with the
+// contract encoder, including its framing, and charge each one once.
+struct RefusalSpace {
+    limits: RecordLimits,
+    empty: usize,
+    used: usize,
+    ceiling: usize,
+}
+
+impl RefusalSpace {
+    fn entry(&self, f: PlanFailure) -> Option<usize> {
+        stopped(vec![f])
+            .encode(self.limits.bytes, self.limits.depth)
+            .ok()?
+            .len()
+            .checked_sub(self.empty)
+    }
+    fn remaining(&self) -> usize {
+        self.ceiling.saturating_sub(self.used)
+    }
+    fn plan_room(&self, plan: &mut CompilePlan) -> Result<usize, Block> {
+        plan.refused.push(unfinished());
+        let encoded = plan.encode(self.limits.bytes, self.limits.depth);
+        plan.refused.pop();
+        let room = self.limits.bytes - encoded.map_err(encoding)?.len();
+        if room < self.used {
+            return Err(Block::Budget);
+        }
+        Ok(room)
+    }
+}
+
 /// Compile against a finite registered space and the budgets resolved for
 /// this request. Retain only a fully checked incumbent and the failures.
 /// Input binding errors are separate from search and program outcomes.
@@ -213,96 +264,130 @@ pub fn compile(
     let mut pending = None;
     let mut checked = None;
     let mut best: Option<(Vec<usize>, CompilePlan, CompiledArtifact)> = None;
-    let report = space.search(limits, |gate, choices| match gate {
-        Gate::Region(r) => {
-            let i = choices[r].ok_or(Block::Excluded("Choose a region candidate."))?;
-            ctx.region(checks, r, i)?;
-            checks.gate(gate, choices)
+    let empty = stopped(vec![]).encode(bytes, depth)?.len();
+    let mut room = RefusalSpace {
+        limits: records,
+        empty,
+        used: 0,
+        ceiling: bytes - empty,
+    };
+    let report = space.search_bounded(limits, |gate, choices| {
+        let reserve = room.entry(reason(gate, choices, &Block::Budget))?;
+        if reserve > room.remaining() {
+            return None;
         }
-        Gate::Whole => {
-            let indices: Vec<_> = choices.iter().copied().flatten().collect();
-            let (plan, p) = checks.lower(request, choices)?;
-            ctx.assemble(checks, &indices, &plan, &p)?;
-            checks.gate(gate, choices)?;
-            pending = Some((indices, plan, p));
-            Ok(())
-        }
-        Gate::Program => {
-            let (indices, plan, p) = pending
-                .take()
-                .ok_or(Block::Excluded("Resolve the whole plan first."))?;
-            let artifact = checks.readback(request, &plan, &p)?;
-            if artifact.schedule_id != plan.program.schedule_id
-                || artifact.program_id != plan.program.program_id
-                || artifact.device != request.target
+        let outcome = (|| match gate {
+            Gate::Region(r) => {
+                let i = choices[r].ok_or(Block::Excluded("Choose a region candidate."))?;
+                ctx.region(checks, r, i)?;
+                checks.gate(gate, choices)
+            }
+            Gate::Whole => {
+                let indices: Vec<_> = choices.iter().copied().flatten().collect();
+                let (plan, p) = checks.lower(request, choices)?;
+                ctx.assemble(checks, &indices, &plan, &p)?;
+                checks.gate(gate, choices)?;
+                pending = Some((indices, plan, p));
+                Ok(())
+            }
+            Gate::Program => {
+                let (indices, plan, p) = pending
+                    .take()
+                    .ok_or(Block::Excluded("Resolve the whole plan first."))?;
+                let artifact = checks.readback(request, &plan, &p)?;
+                if artifact.schedule_id != plan.program.schedule_id
+                    || artifact.program_id != plan.program.program_id
+                    || artifact.device != request.target
+                {
+                    return Err(Block::Excluded(
+                        "Bind the checked artifact to this program and device.",
+                    ));
+                }
+                checked = Some((indices, plan, artifact));
+                Ok(())
+            }
+            Gate::Fallbacks => {
+                let (indices, mut plan, artifact) = checked
+                    .take()
+                    .ok_or(Block::Excluded("Check the program first."))?;
+                for f in &plan.fallbacks.0 {
+                    checks.fallback(&plan, f)?;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|(old, ..)| space.better(&indices, old))
+                {
+                    CompileResult {
+                        result: Compilation::Compiled(Box::new(artifact.clone())),
+                    }
+                    .encode(bytes, depth)
+                    .map_err(encoding)?;
+                    room.ceiling = room.plan_room(&mut plan)?;
+                    best = Some((indices, plan, artifact));
+                }
+                Ok(())
+            }
+            _ => checks.gate(gate, choices),
+        })();
+        if let Err(cause) = &outcome {
+            let charge = room.entry(reason(gate, choices, cause));
+            if let Some(cost) = charge
+                && cost <= room.remaining()
             {
-                return Err(Block::Excluded(
-                    "Bind the checked artifact to this program and device.",
-                ));
+                room.used += cost;
+            } else {
+                // A variable-length diagnostic exceeded its reservation.
+                // Keep the gate and choice under the reserved budget reason.
+                room.used = room.ceiling;
+                return Some(Err(Block::Budget));
             }
-            checked = Some((indices, plan, artifact));
-            Ok(())
         }
-        Gate::Fallbacks => {
-            let (indices, plan, artifact) = checked
-                .take()
-                .ok_or(Block::Excluded("Check the program first."))?;
-            for f in &plan.fallbacks.0 {
-                checks.fallback(&plan, f)?;
-            }
-            if best
-                .as_ref()
-                .is_none_or(|(old, ..)| space.better(&indices, old))
-            {
-                best = Some((indices, plan, artifact));
-            }
-            Ok(())
-        }
-        _ => checks.gate(gate, choices),
+        Some(outcome)
     });
-    let mut failures = Vec::new();
-    for refusal in report.refused {
-        let why = match &refusal.cause {
-            Block::Unsupported(name) => name.as_str(),
-            Block::Budget => "Budget exhausted.",
-            Block::Excluded(s) => s,
-        };
-        failures.push(failure(format!(
-            "{:?} for {:?}. {why}",
-            refusal.gate, refusal.choices
-        )));
-    }
-    let (result, plan) = if let Some((indices, mut plan, artifact)) = best {
+    let failures: Vec<_> = report
+        .refused
+        .into_iter()
+        .map(|r| reason(r.gate, &r.choices, &r.cause))
+        .collect();
+    if let Some((indices, mut plan, artifact)) = best {
         if report.chosen != Some(indices) {
             return Err(Reason::Malformed);
         }
         plan.refused.extend(failures);
         if report.unfinished {
-            plan.refused
-                .push(failure("Budget exhausted. Search unfinished.".into()));
+            plan.refused.push(unfinished());
         }
         plan.encode(bytes, depth)?;
-        (Compilation::Compiled(Box::new(artifact)), Some(plan))
-    } else if report.unfinished {
-        (
-            Compilation::Inconclusive(Box::new(SearchStop::Budget(failures))),
-            None,
-        )
-    } else {
+        return Ok((
+            CompileResult {
+                result: Compilation::Compiled(Box::new(artifact)),
+            },
+            Some(plan),
+        ));
+    }
+    if !report.unfinished {
         let pathway = request
             .pathway_preference
             .first()
             .cloned()
             .unwrap_or_default();
-        (
-            Compilation::NotLowerable(Box::new(NotLowerable {
+        let answer = CompileResult {
+            result: Compilation::NotLowerable(Box::new(NotLowerable {
                 pathway,
-                reasons: NonEmpty(failures),
+                reasons: NonEmpty(failures.clone()),
             })),
-            None,
-        )
-    };
-    let answer = CompileResult { result };
-    answer.encode(bytes, depth)?;
-    Ok((answer, plan))
+        };
+        match answer.encode(bytes, depth) {
+            Ok(_) => return Ok((answer, None)),
+            Err(Reason::Size | Reason::Depth) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    // A domain-level refusal may occur before any search gate.
+    let answer = stopped(failures);
+    match answer.encode(bytes, depth) {
+        Ok(_) => Ok((answer, None)),
+        Err(Reason::Size | Reason::Depth) if room.used == 0 => Ok((stopped(vec![]), None)),
+        Err(e) => Err(e),
+    }
 }
