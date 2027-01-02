@@ -204,6 +204,9 @@ const POINTS: [&str; 5] = [
     "after position",
 ];
 pub(super) fn broker(root: &Path, limit: u64) -> Broker {
+    broker_for(root, limit, PROJECT)
+}
+pub(super) fn broker_for(root: &Path, limit: u64, project: ProjectId) -> Broker {
     for name in ["control", "catalog", "project", "backup"] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
@@ -213,7 +216,7 @@ pub(super) fn broker(root: &Path, limit: u64) -> Broker {
     };
     let scope = Scope {
         domain: DOMAIN,
-        project: PROJECT,
+        project,
         incarnation: 1,
     };
     let local = Local {
@@ -254,7 +257,7 @@ pub(super) fn wide(id: u64, byte: u8) -> Proposal {
         evidence: vec![1],
     }
 }
-fn permit(rights: &[Right]) -> Permit {
+pub(super) fn permit(rights: &[Right]) -> Permit {
     let factors = Factor::ALL.map(|f| (f, Constraint::Rights(rights.iter().copied().collect())));
     Permit {
         policy: Policy {
@@ -282,7 +285,7 @@ pub(super) fn granted(root: &Path) {
 }
 /// A grant with one row for each object, which takes several pages. It stages
 /// nothing.
-fn wide_grant(b: &mut Broker) -> crate::broker::Result<()> {
+pub(super) fn wide_grant(b: &mut Broker) -> crate::broker::Result<()> {
     let mut permit = permit(&[Right::Read]);
     let objects = (0..200u64).map(|n| (ObjectType::BLOB.id_of(&n.to_le_bytes()), 0..1));
     permit.objects = Some(objects.collect());
@@ -330,17 +333,17 @@ fn a_kill_around_a_refusal_changes_nothing_else() {
         assert!(size(&catalog).0 <= limit);
 
         let mut b = broker(&root.0, limit);
-        if !matches!(point, "row probe" | "after position") {
-            // A position which was reserved and not settled holds the scope, as
-            // for every other request.
-            assert_eq!(wide_grant(&mut b), Err(Error::RecoveryOnly), "{point}");
-            continue;
+        let pending = !matches!(point, "row probe" | "after position");
+        if pending {
+            assert_eq!(b.recorded::<()>(chain + settled), Ok(Ok(())), "{point}");
+            assert_eq!(rows("chain"), chain + settled + 1);
+            assert_eq!(rows("permission") + rows("grant_range"), 1);
         }
-        if point == "row probe" {
+        if settled == 0 {
             assert_eq!(wide_grant(&mut b), Err(FULL));
-            assert_eq!(rows("chain"), chain + 1);
+            assert_eq!(rows("chain"), chain + 1 + i64::from(pending));
         }
-        let at = b.position().unwrap().sequence;
+        let at = chain + i64::from(pending && settled == 0);
         let refused = Ok(Err(Refusal::Broker(FULL)));
         assert_eq!(b.recorded::<()>(at), refused);
         drop(b);

@@ -1,7 +1,9 @@
 //! Local authority assumes the installation key and record survived.
 //! Rolling both storage and authority back together can go undetected.
+mod recovery;
 use super::*;
 use crate::store::Room;
+pub use recovery::RecoveryCause;
 use rusqlite::{Transaction, types::ValueRef};
 use std::{
     cell::Cell as Slot,
@@ -243,11 +245,14 @@ fn link(
 // not known yet, so the reservation cannot hold a link.
 fn reservation(sequence: i64, entry: &Entry) -> Vec<u8> {
     let mut out = sequence.to_le_bytes().to_vec();
-    let mut bodies = blake3::Hasher::new();
-    part(&mut bodies, &entry.body);
-    out.extend(bodies.finalize().as_bytes());
+    out.extend(body_digest(&entry.body));
     field(&mut out, &entry.request);
     out
+}
+fn body_digest(body: &[u8]) -> Digest {
+    let mut bodies = blake3::Hasher::new();
+    part(&mut bodies, body);
+    *bodies.finalize().as_bytes()
 }
 impl Control {
     pub(super) fn new(root: &Path, scope: Scope, l: Local, room: Room) -> Result<Self> {
@@ -286,6 +291,10 @@ impl Control {
         scopes.entry(self.identity).or_default().clone()
     }
     fn read(&self) -> Result<(Position, bool)> {
+        self.authority()
+            .map(|(pos, bytes)| (pos, !bytes.is_empty()))
+    }
+    fn authority(&self) -> Result<(Position, Vec<u8>)> {
         const FIXED: usize = 32 + 8 + 32;
         // The first form ends in a flag and the reserved digest. A present
         // reservation is always longer.
@@ -309,10 +318,10 @@ impl Control {
                 sequence: i64::from_le_bytes(body[32..40].try_into().unwrap()),
                 digest: body[40..FIXED].try_into().unwrap(),
             },
-            match body.len() {
-                FIXED => false,
-                FIRST => body[FIXED] != 0,
-                _ => true,
+            if body.len() == FIRST && body[FIXED] == 0 {
+                Vec::new()
+            } else {
+                body[FIXED..].to_vec()
             },
         ))
     }
@@ -428,6 +437,23 @@ impl Control {
         if pending {
             return Err(Error::RecoveryOnly);
         }
+        let state = self
+            .verify_prefix(db, pos, prior, false)
+            .map_err(|_| Error::RecoveryOnly)?;
+        if state != snapshot(db)? {
+            return Err(Error::RecoveryOnly);
+        }
+        self.confirmed.set(Some(pos));
+        self.blocked.set(false);
+        Ok(())
+    }
+    fn verify_prefix(
+        &self,
+        db: &Connection,
+        pos: Position,
+        prior: Option<Position>,
+        pending: bool,
+    ) -> std::result::Result<Digest, RecoveryCause> {
         let mut previous = self.identity;
         let mut state = None;
         let mut i = 0;
@@ -437,10 +463,16 @@ impl Control {
             ("prefix", "command"),
             ("chain", "request,body,outcome,result"),
         ] {
+            // Only a pending reservation can account for later chain rows.
+            let through = if pending && table == "chain" {
+                pos.sequence
+            } else {
+                i64::MAX
+            };
             let mut query = db.prepare(&format!(
-                "SELECT seq,digest,state,{columns} FROM {table} ORDER BY seq"
+                "SELECT seq,digest,state,{columns} FROM {table} WHERE seq<=? ORDER BY seq"
             ))?;
-            let mut rows = query.query([])?;
+            let mut rows = query.query([through])?;
             while let Some(row) = rows.next()? {
                 let next: Digest = row.get(2)?;
                 previous = if table == "prefix" {
@@ -449,22 +481,26 @@ impl Control {
                     let (request, body): (Vec<u8>, Vec<u8>) = (row.get(3)?, row.get(4)?);
                     link(previous, i, &request, &body, &answered(row, 5)?, next)
                 };
-                if row.get::<_, i64>(0)? != i
-                    || previous != row.get::<_, Digest>(1)?
-                    || prior.is_some_and(|p| p.sequence == i && p.digest != previous)
-                {
-                    return Err(Error::RecoveryOnly);
+                if row.get::<_, i64>(0)? != i {
+                    return Err(RecoveryCause::Position);
+                }
+                if previous != row.get::<_, Digest>(1)? {
+                    return Err(RecoveryCause::LinkDigest);
+                }
+                if prior.is_some_and(|p| p.sequence == i && p.digest != previous) {
+                    return Err(RecoveryCause::Predecessor);
                 }
                 state = Some(next);
                 i += 1;
             }
         }
-        if previous != pos.digest || i - 1 != pos.sequence || state != Some(snapshot(db)?) {
-            return Err(Error::RecoveryOnly);
+        if i - 1 != pos.sequence {
+            return Err(RecoveryCause::Position);
         }
-        self.confirmed.set(Some(pos));
-        self.blocked.set(false);
-        Ok(())
+        if previous != pos.digest {
+            return Err(RecoveryCause::Predecessor);
+        }
+        state.ok_or(RecoveryCause::Position)
     }
     pub(super) fn position(&self) -> Option<Position> {
         self.confirmed.get()
