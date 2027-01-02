@@ -30,6 +30,12 @@ for filename, data in FILES.items():
 PIN_REQUESTS = ('MakePinRequest', 'ShowPinRequest', 'InvalidatePinRequest')
 
 
+def version(t):
+    aliases = {'PreviewRecord': 'Preview', 'ConsentRecord': 'Consent',
+               'QuarantineShard': 'Quarantine'}
+    return (aliases.get(t, t) + '@1').encode()
+
+
 def cases(t):
     return [('Absent', ''), ('Present', t[1:])] if t.startswith('?') else FIELDS[t]
 

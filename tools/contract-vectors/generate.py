@@ -8,11 +8,13 @@ from pathlib import Path
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from adoption import adoptions
 from audit import audit, check_refusals, fields, require
 from delivery import admission
 from examples import encode, identity, samples
 from negatives import refusals
 from policy import policies
+from recipe import recipes
 from schema import BASE, FIELDS, KINDS, PIN_REQUESTS, blob_id, digest, fingerprints
 
 
@@ -93,10 +95,16 @@ def main():
     args = parser.parse_args()
     hashes = fingerprints()
     check_digests(BASE, hashes)
+    recipe = digest('w1 contracts/1 schema', (BASE / 'recipe/README.md').read_bytes())
+    require(f'# README digest = {recipe.hex()}' in (BASE / 'recipe.toml').read_text().splitlines(),
+            'recipe README digest')
     policy = BASE / 'policy'
     definition = (policy / 'definition.toml').read_bytes()
     schema = digest('w1 contracts/1 schema', (BASE / 'README.md').read_bytes(), definition)
     check_digests(policy, {'definition.toml': schema})
+    pin = digest('w1 contracts/1 schema', (BASE / 'adoption/README.md').read_bytes())
+    require(f'# README digest = {pin.hex()}' in (BASE / 'adoption.toml').read_text().splitlines(),
+            'adoption README digest')
     ids = policies(schema)
     positive, negative = generate(hashes)
     require(len({r['id'] for r in positive + negative}) == len(positive + negative), 'duplicate id')
@@ -106,11 +114,16 @@ def main():
     check_requests(positive)
     audit(positive, negative, encode)
     check_refusals(negative)
+    adoption = list(adoptions(positive))
+    require(len({r['case'] for r in adoption}) == len(adoption) == 29, 'adoption cases')
     delivery = list(admission(hashes))
     require(len(delivery) == len({r['case'] for r in delivery}) == 18, 'delivery cases')
+    cases = list(recipes())
+    require(len({r['case'] for r in cases}) == len(cases) == 72, 'recipe cases')
+    require(sum(r['check'] == 'pair' for r in cases) == 26, 'recipe pairing matrix')
     directory = BASE / 'vectors'
-    for name, rows in [('positive', positive), ('negative', negative),
-                       ('delivery-admission', delivery), ('policy-id', ids)]:
+    for name, rows in [('adoption-admission', adoption), ('positive', positive), ('negative', negative),
+                       ('recipe-admission', cases), ('delivery-admission', delivery), ('policy-id', ids)]:
         path = directory / (name + '.jsonl')
         data = ''.join(json.dumps(r, separators=(',', ':'), allow_nan=False) + '\n' for r in rows)
         if args.write:
@@ -119,8 +132,8 @@ def main():
         if not path.exists() or path.read_bytes() != data.encode():
             raise SystemExit(f'Check {path.name} against regenerated vectors.')
     print(f'{len(hashes)} family digests + 1 policy digest, {len({r["record"] for r in positive})} records, '
-          f'{len(positive)} positive, {len(negative)} negative, '
-          f'{len(delivery)} delivery cases, {len(ids)} policy IDs')
+          f'{len(positive)} positive, {len(negative)} negative, {len(adoption)} adoption cases, '
+          f'{len(cases)} recipe cases, {len(delivery)} delivery cases, {len(ids)} policy IDs')
 
 
 if __name__ == '__main__':

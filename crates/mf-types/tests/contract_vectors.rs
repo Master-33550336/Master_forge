@@ -33,7 +33,13 @@ fn every_record_round_trips_with_independent_identities() {
         let expected = named::record(name, row.get("value").unwrap());
         let n = bytes.len();
         let record = Record::decode(&bytes, n, DEPTH).unwrap_or_else(|e| panic!("{id}: {e}"));
-        assert_eq!(record.name(), format!("{name}@1"), "{id}");
+        let wire = match name {
+            "PreviewRecord" => "Preview",
+            "ConsentRecord" => "Consent",
+            "QuarantineShard" => "Quarantine",
+            _ => name,
+        };
+        assert_eq!(record.name(), format!("{wire}@1"), "{id}");
         assert_eq!(record, expected, "{id}");
         assert_eq!(expected.encode(n, DEPTH).unwrap(), bytes, "{id}");
         assert_eq!(record.encode(n, DEPTH).unwrap(), bytes, "{id}");
@@ -70,7 +76,7 @@ fn every_record_round_trips_with_independent_identities() {
     }
     assert_eq!(
         (names.len(), ids.len(), schedules, programs),
-        (63, 286, 25, 27)
+        (77, 317, 25, 27)
     );
     check_changes(
         &requests["ComparisonRequest"],
@@ -140,19 +146,55 @@ fn comparison_writer_rejects_invalid_metadata_and_order() {
     assert!(failures.is_empty(), "expected malformed for {failures:?}");
 }
 
-fn matches_reason(reason: &str, actual: Reason) -> bool {
+fn matches_reason(reason: &str, path: &str, actual: Reason) -> bool {
     match reason {
         "version" => actual == Reason::Version,
-        "unknown tag" => actual == Reason::UnknownEnum,
+        "unknown purpose text" => {
+            actual == Reason::UnknownPurposeText
+                && actual.to_string().contains("Unknown purpose text")
+        }
+        "unknown purpose id" => {
+            actual == Reason::UnknownPurposeId && actual.to_string().contains("Unknown purpose ID")
+        }
+        "purpose mismatch" => {
+            actual == Reason::PurposeMismatch
+                && actual
+                    .to_string()
+                    .contains("Purpose ID differs from its text")
+        }
+        "unknown normalization" => {
+            actual == Reason::UnknownNormalization
+                && actual.to_string().contains("Unknown normalization")
+        }
+        "empty required list" if path == "OrderedSchema.kind.Fields" => {
+            actual == Reason::EmptyFields && actual.to_string().contains("Empty field list")
+        }
+        "unknown tag" | "reason pair" => actual == Reason::UnknownEnum,
         "excessive count" | "field count" | "empty required list" => actual == Reason::Count,
         // An option checks arity up front. A sum consumes its named fields,
         // so an arity mismatch gives a missing field or one left over.
         "payload count" => matches!(actual, Reason::Count | Reason::Missing | Reason::Surplus),
         "trailing byte" => actual == Reason::Surplus,
-        "repeated reason" => actual == Reason::Duplicate,
-        "width" | "short length" | "impossible length" | "utf8" | "duplicate" | "descending"
-        | "finite" | "bool" | "range" | "total" | "fraction" | "slice" | "literal"
-        | "disposition" | "quarantine" => actual == Reason::Malformed,
+        "repeated reason" | "duplicate occurrence" => actual == Reason::Duplicate,
+        "width"
+        | "short length"
+        | "impossible length"
+        | "utf8"
+        | "duplicate"
+        | "descending"
+        | "finite"
+        | "bool"
+        | "range"
+        | "total"
+        | "fraction"
+        | "slice"
+        | "literal"
+        | "disposition"
+        | "quarantine"
+        | "raw span"
+        | "dedup total"
+        | "quarantine reason"
+        | "quarantine disposition" => actual == Reason::Malformed,
         "case order" | "population order" | "zero generator version" => actual == Reason::Malformed,
         _ => panic!("unrecognized refusal class {reason}"),
     }
@@ -170,7 +212,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
         let reason = row["reason"].as_str().unwrap();
         let bytes = unhex(row["hex"].as_str().unwrap());
         match Record::decode(&bytes, bytes.len(), DEPTH) {
-            Err(e) if matches_reason(reason, e) => (),
+            Err(e) if matches_reason(reason, row["path"].as_str().unwrap(), e) => (),
             Err(e) => failures.push(format!("{id}: expected {reason}, got {e:?}")),
             Ok(record) => failures.push(format!(
                 "{id}: expected {reason}, accepted {}",
@@ -178,7 +220,7 @@ fn every_mutation_is_refused_for_its_expected_reason() {
             )),
         }
     }
-    assert_eq!(ids.len(), 1273);
+    assert_eq!(ids.len(), 1494);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

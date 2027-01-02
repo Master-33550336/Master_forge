@@ -16,6 +16,11 @@ pub enum Reason {
     Negative,
     Inexact,
     InvalidReceipt,
+    UnknownPurposeText,
+    UnknownPurposeId,
+    PurposeMismatch,
+    UnknownNormalization,
+    EmptyFields,
     Version = 100,
     Size,
     Depth,
@@ -43,7 +48,13 @@ impl Reason {
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::records::RecipeError;
         let why = match self {
+            Self::UnknownPurposeText => RecipeError::UnknownPurposeText.message(),
+            Self::UnknownPurposeId => RecipeError::UnknownPurposeId.message(),
+            Self::PurposeMismatch => RecipeError::PurposeMismatch.message(),
+            Self::UnknownNormalization => RecipeError::UnknownNormalization.message(),
+            Self::EmptyFields => RecipeError::EmptyFields.message(),
             Self::Digest => "use the expected digest kind and exactly 32 bytes",
             Self::Unit => "specify bytes, tokens, joules or seconds",
             Self::Negative => "use a nonnegative amount",
