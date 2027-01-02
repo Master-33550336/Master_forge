@@ -216,6 +216,9 @@ impl SearchReport<'_, '_> {
         mut attempts: impl Iterator<Item = u64>,
         mut run: impl FnMut(Engine, &Commands, &[Call; 2], Instant) -> Result<Output, SearchIssue>,
     ) -> Result<Core, SearchIssue> {
+        if self.outcome() == SearchOutcome::SolverDisagreement {
+            return Err(SearchIssue::Replay(ReplayError::Core));
+        }
         let Ok(Answer::Unsat(Purpose::Width, labels)) = &self.primary else {
             return Err(SearchIssue::Replay(ReplayError::Core));
         };

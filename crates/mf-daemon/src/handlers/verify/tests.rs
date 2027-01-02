@@ -324,13 +324,9 @@ fn check_cost_and_width_candidates_against_the_full_question() {
     );
 }
 
-#[test]
-fn the_question_and_attempt_must_match_the_supervised_output() {
+fn one_site() -> (Scope, [Site; 1]) {
     let scope = Scope {
-        lengths: vec![Length::Open(Some(mf_air::v3_types::Range {
-            low: Dim::Literal(1),
-            high: Some(Dim::Literal(3)),
-        }))],
+        lengths: vec![open(3)],
         constraints: vec![Constraint::Equal(Dim::Length(0), Dim::Literal(1))],
     };
     let sites = [Site {
@@ -340,6 +336,33 @@ fn the_question_and_attempt_must_match_the_supervised_output() {
         repair: RepairClass::Architecture,
         count: 1,
     }];
+    (scope, sites)
+}
+
+#[test]
+fn a_disagreement_stops_core_checks_before_the_first_probe() {
+    let (scope, sites) = one_site();
+    let q = check_widths(&scope, &sites).unwrap();
+    let mut report = search(&q, Preset::Strict, limits(), |engine, _, _| {
+        Ok(match engine {
+            Engine::Z3 => b"unsat (s0)".to_vec(),
+            Engine::Cvc5 => b"sat ((d0 1))".to_vec(),
+        })
+    });
+    assert_eq!(report.outcome(), SearchOutcome::SolverDisagreement);
+    let mut replies = [b"unsat (s0)".as_slice(), b"sat ((d0 2))"].into_iter();
+    let core = report.minimal_core(2, limits(), 3.., |_, _, calls, _| {
+        Ok(output(calls, replies.next().unwrap()))
+    });
+    assert!(core.is_err(), "{core:?}");
+    assert_eq!(replies.len(), 2);
+    assert_eq!(report.outcome(), SearchOutcome::SolverDisagreement);
+    assert!(report.alert().is_some());
+}
+
+#[test]
+fn the_question_and_attempt_must_match_the_supervised_output() {
+    let (scope, sites) = one_site();
     let q = check_widths(&scope, &sites).unwrap();
     for change_input in [true, false] {
         let report = super::search(
