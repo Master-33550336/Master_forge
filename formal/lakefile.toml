@@ -1,0 +1,9 @@
+name = "archcalc"
+version = "0.1.0"
+defaultTargets = ["ArchCalc", "ArchCalcTests"]
+
+[[lean_lib]]
+name = "ArchCalc"
+
+[[lean_lib]]
+name = "ArchCalcTests"
