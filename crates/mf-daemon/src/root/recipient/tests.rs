@@ -95,6 +95,28 @@ fn private_log_commits_once_and_does_not_trust_worker_evidence() {
         ..binding
     };
     assert_eq!(reopened.deliver(&effect).unwrap(), first);
+    // Once confirmed, the same event cannot move to a new position.
+    assert_eq!(gap.deliver(&later), Err(RecipientResult::Conflict));
+    let mut future = later.clone();
+    future.intent.position = 2;
+    let moved = Dispatcher {
+        pending: &future.intent,
+        ..binding
+    };
+    assert_eq!(moved.deliver(&future), Err(RecipientResult::Conflict));
+    future.intent.occurrence[0] ^= 1;
+    let new_event = Dispatcher {
+        pending: &future.intent,
+        ..binding
+    };
+    assert_eq!(new_event.deliver(&future), Err(RecipientResult::Gap));
+    future.intent.position = 0;
+    let occupied = Dispatcher {
+        pending: &future.intent,
+        ..binding
+    };
+    assert_eq!(occupied.deliver(&future), Err(RecipientResult::Conflict));
+    assert_eq!(reopened.deliver(&effect).unwrap(), first);
     let mut changed = effect.clone();
     changed.intent.payload[0] ^= 1;
     let conflict = Dispatcher {

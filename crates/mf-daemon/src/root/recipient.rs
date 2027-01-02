@@ -45,10 +45,6 @@ impl Dispatcher<'_> {
         {
             return Err(RecipientResult::Conflict);
         }
-        // Both token positions start at zero in the single-emit fixture.
-        if self.pending.position != 0 {
-            return Err(RecipientResult::Gap);
-        }
         let bytes = a
             .encode(MAX_BYTES, MAX_DEPTH)
             .map_err(|_| RecipientResult::Conflict)?;
@@ -83,19 +79,32 @@ impl Dispatcher<'_> {
                 if evidence.authority != id
                     || evidence.recipient != self.authority.recipient
                     || evidence.fence != self.authority.fence
-                    || &evidence.intent != self.pending
                 {
                     return Ok(Err(RecipientResult::Conflict));
                 }
-                if !matches!(&evidence.result,RecipientResult::Confirmed(c) if c.contiguous_position==self.pending.position)
+                // This log holds one confirmed event at position zero.
+                if evidence.intent.position != 0
+                    || !matches!(&evidence.result, RecipientResult::Confirmed(c) if c.contiguous_position == 0)
                 {
                     return Ok(Err(RecipientResult::Uncertain));
+                }
+                // Only a different event can be waiting for a later position.
+                if evidence.intent.occurrence != self.pending.occurrence
+                    && self.pending.position != 0
+                {
+                    return Ok(Err(RecipientResult::Gap));
+                }
+                if &evidence.intent != self.pending {
+                    return Ok(Err(RecipientResult::Conflict));
                 }
                 dir.sync_all()?;
                 return Ok(Ok(evidence));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+        if self.pending.position != 0 {
+            return Ok(Err(RecipientResult::Gap));
         }
         let evidence = RecipientEvidence {
             authority: id,
