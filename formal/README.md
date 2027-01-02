@@ -34,3 +34,30 @@ It follows dependencies of every library declaration and allows only
 the library modules in the kernel. These checks issue no proof receipt.
 Keep outside proof submissions out of this workspace. They require the
 isolated judge and a separate comparison with the trusted challenge.
+
+## Loop proofs
+
+Import `ArchCalc.Loops`. Supply the independently read source and target
+rounds at the same loop head. Use the actual index limit, cells, incoming
+versions, ordered visible events and complete reader joins on the release
+order. A join position records completed work. A clock sample cannot
+establish a join.
+
+Use `fits` to check the round facts. Apply the matching theorem with a
+proof of that check. The Boolean alone leaves the cut open.
+
+- `headBounds` covers zero trips, the shorter last round and progress.
+- `loopOrder` requires a sequence of independent swaps. Each swap needs a
+  proof that it commutes on the full state, including faults and effects.
+- `split` proves the inverse map on the guarded domain. Apply `lane` before
+  any access. The index arithmetic uses naturals. Check machine arithmetic
+  against the actual widths before use.
+- `unroll` composes a block with any suffix and stops at the first stop.
+- `bufferReuse` takes an initializer for every byte and a proof of capacity,
+  alignment, live alias separation and writer exclusion on every path.
+
+These lemmas concern the stated round. At a program cut the caller still
+owes the connection to both programs, the entry relation, all path and
+dependency checks, the step and exit proofs and the actual resource bounds.
+Keep the expansion limit of 2²⁴ inner steps on either side until the
+corresponding induction is checked. Extra cuts do not reset that count.

@@ -20,6 +20,10 @@ def auditTarget (mod target : Name) : CoreM Bool := do
 -- Check the trusted library as a whole, including private definitions.
 run_cmd do
   for (mod, target) in [
+      (`ArchCalc.Loops, `ArchCalc.Loops.loopOrder),
+      (`ArchCalc.Loops, `ArchCalc.Loops.split),
+      (`ArchCalc.Loops, `ArchCalc.Loops.unroll),
+      (`ArchCalc.Loops, `ArchCalc.Loops.bufferReuse),
       (`ArchCalc.Basic, `ArchCalc.Arch.causal_of_isCausal),
       (`ArchCalc.Shapes, `ArchCalc.infer_sound),
       (`ArchCalc.Certificates, `ArchCalc.observed_prefix)] do

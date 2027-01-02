@@ -204,3 +204,93 @@ example (p : HParams Float 8 16 4) (n : Nat) (x : Seq Float 8) :
   Arch.denoteA_eq n _ rfl x
 
 end ArchCalc.Checks
+namespace ArchCalc.Loops.Tests
+
+private def a : Visit := ⟨4, 0, some 2, [14]⟩
+private def b : Visit := ⟨5, 1, some 3, []⟩
+private def c : Visit := ⟨6, 0, some 4, [16]⟩
+private def last : Round := ⟨7, 4, 4, 255, [a,b,c], [2,5], 5⟩
+private def wrongTail := { last with visits := [a,b] }
+private def wrongPrev := { last with visits := [a,b,{ c with predecessor := some 2 }] }
+private def late := { last with readers := [2,6] }
+example : fits .order last last = true := by decide
+example : fits .order last wrongTail = false := by decide
+example : fits .order last wrongPrev = false := by decide
+example : fits .order last late = false := by decide
+example : fits .split last last = true := by decide
+example : fits .split last wrongTail = false := by decide
+example : fits .split last wrongPrev = false := by decide
+example : fits .split last late = false := by decide
+example : fits .unroll last last = true := by decide
+example : fits .unroll last wrongTail = false := by decide
+example : fits .unroll last wrongPrev = false := by decide
+example : fits .unroll last late = false := by decide
+example : fits .reuse last last = true := by decide
+example : fits .reuse last wrongTail = false := by decide
+example : fits .reuse last wrongPrev = false := by decide
+example : fits .reuse last late = false := by decide
+
+private def empty : Round := ⟨0,4,0,255,[],[],0⟩
+private def swapped := { last with visits := [b,a,c] }
+private def backwards := { last with visits := [c,b,a] }
+private def visible := { last with visits := [a,{ b with events := [15] },c] }
+private def narrowed := { last with limit := 6 }
+private def noWidth := { empty with width := 0 }
+
+example : fits .order empty empty = true := by decide
+example : fits .split empty empty = true := by decide
+example : fits .unroll empty empty = true := by decide
+example : fits .reuse empty empty = true := by decide
+example : fits .order last backwards = false := by decide
+example : fits .order last visible = false := by decide
+example : fits .order wrongPrev wrongPrev = false := by decide
+example : fits .split narrowed narrowed = false := by decide
+example : fits .split noWidth noWidth = false := by decide
+example : fits .unroll last swapped = false := by decide
+example : fits .reuse late late = false := by decide
+
+private def emit (log : List Nat) (v : Visit) := log ++ v.events
+private def separate (x y : Visit) := x.cell ≠ y.cell ∧ y.events = []
+
+example (log : List Nat) : last.visits.foldl emit log = swapped.visits.foldl emit log := by
+  have moves : Reorder emit separate last.visits swapped.visits :=
+    .swap (by decide) ⟨by decide, rfl⟩ (fun l => by simp [emit, b])
+  exact (loopOrder (s := last) (t := swapped) (by decide) moves).2.2.1 log
+
+private def issue (i : Nat) (xs : List Nat) := xs ++ [i]
+example (xs : List Nat) : lane issue 7 4 1 3 xs = xs :=
+  (Loops.split (s := last) (t := last) (by decide) issue).2.2 1 3 (by decide) xs
+example (xs : List Nat) : lane issue 7 4 1 2 xs = xs ++ [6] :=
+  ((Loops.split (s := last) (t := last) (by decide) issue).1 6 (by decide)).2.2 xs
+
+private def stopAtFive (xs : List Nat) (v : Visit) := (xs ++ [v.index], v.index == 5)
+private def start : Cursor (List Nat) := ⟨[],4,false⟩
+example (rest : List Visit) :
+    run stopAtFive (last.visits ++ rest) start = run stopAtFive rest ⟨[4,5],6,true⟩ :=
+  (unroll (s := last) (t := last) (by decide) stopAtFive rest start rfl).1
+example : (run stopAtFive last.visits start).value = [4,5] := rfl
+example : (run stopAtFive last.visits start).next = 6 := rfl
+
+private def store : Storage Nat Nat :=
+  ⟨16,4,⟨4,4⟩,fun _ _ span => span = ⟨0,4⟩,fun _ span => span = ⟨8,4⟩⟩
+private theorem safe : Safe store where
+  capacity := by decide
+  alignment := by decide
+  preserved := by intro _ _ span h; change span = _ at h; subst span; exact Or.inr (by decide)
+  exclusive := by intro _ span h; change span = _ at h; subst span; exact Or.inl (by decide)
+example (old : Nat → Nat) (p v : Nat) :
+    write store.dest old (fun _ => 42) 3 = old 3 :=
+  (bufferReuse (s := last) (t := last) (by decide) safe old (fun _ => 42)).2.2
+    p v ⟨0,4⟩ rfl ⟨3,by decide⟩
+example : ¬ Safe { store with dest := ⟨3,4⟩ } := fun h => (by decide : 3 % 4 ≠ 0) h.alignment.2
+example : ¬ Safe { store with dest := ⟨16,1⟩ } := fun h => (by decide : ¬ (16+1 ≤ 16)) h.capacity
+example : ¬ Safe { store with dest := ⟨0,4⟩ } := by
+  intro h
+  have bad := h.preserved 0 0 ⟨0,4⟩ rfl
+  rcases bad with h | h <;> exact (by decide : ¬ (0 + 4 ≤ 0)) h
+example : ¬ Safe { store with dest := ⟨8,4⟩ } := by
+  intro h
+  have bad := h.exclusive 0 ⟨8,4⟩ rfl
+  rcases bad with h | h <;> exact (by decide : ¬ (8 + 4 ≤ 8)) h
+
+end ArchCalc.Loops.Tests
