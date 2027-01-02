@@ -49,9 +49,10 @@ def main():
     parser.add_argument('air_tests', type=Path)
     parser.add_argument('platform_tests', type=Path)
     args = parser.parse_args()
+    subprocess.run([sys.executable, '-B', HERE.parent / 'air-se3-vectors/check.py'], check=True)
     air = args.examples / 'air_replay'
     with TemporaryFile() as direct, TemporaryFile() as local, TemporaryFile() as mixed:
-        for name in ('inputs', 'cross', 'whole', 'registration', 'views', 'generated'):
+        for name in ('inputs', 'cross', 'whole', 'registration', 'orders', 'views', 'generated'):
             generate(direct, name)
         for name in ('counts', 'binders', 'boundaries', 'stages', 'local_rows', 'uses',
                      'scenario_checks', 'expressions'):

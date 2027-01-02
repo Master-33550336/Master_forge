@@ -1,13 +1,14 @@
 """Publish and cold-read both private records, then check the reference trace."""
+from argparse import ArgumentParser
 import os
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
 
 from direct import rows
 from inputs import raw
+from ordered_proof import fixture, prove
 from records import exchange, worked
 from storage import Store, n, oid, t
 from verify import table_check
@@ -99,14 +100,13 @@ def reference(binary, order, record):
     print(record, *expected, sep='\n')
 
 
-def main(platform, worker):
+def main(platform, worker, proof, lean):
     pool = {r['id']: [r['kind'], r['hex']] for r in rows('objects')}
-    seen = set()
+    checked = {}
     for r in rows('graphs'):
         if r['id'] not in ('emit-first', 'emit-last'):
             continue
-        assert r['id'] not in seen
-        seen.add(r['id'])
+        assert r['id'] not in checked
         g = worked(r['id'] == 'emit-first')
         assert g.root == r['root'] and raw('exchange', exchange(g)) == r['exchange']
         assert table_check(bytes.fromhex(r['exchange'])) is None
@@ -122,8 +122,19 @@ def main(platform, worker):
         order = [names[line.split()[2]] for line in actual[start:start + 4]]
         print(r['id'], g.root, *order, len(expected), 'regions')
         reference(worker, order, head.hex())
-    assert seen == {'emit-first', 'emit-last'}
+        checked[r['id']] = fixture(actual, names, r['stored']), r
+    assert checked.keys() == {'emit-first', 'emit-last'}
+    if proof:
+        prove(checked, proof, lean)
 
 
 if __name__ == '__main__':
-    main(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    if not __debug__:
+        raise SystemExit('Run Python with assertions enabled')
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('platform', type=Path)
+    parser.add_argument('worker', type=Path)
+    parser.add_argument('--proof', type=Path, help='create or verify this Lean source, then prove it')
+    parser.add_argument('--lean', default='lean')
+    args = parser.parse_args()
+    main(args.platform.resolve(), args.worker.resolve(), args.proof, args.lean)

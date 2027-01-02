@@ -1,8 +1,9 @@
 """Materialize local row comparisons, keeping separate checks separate.
 
 An unregistered test definition cannot be used by a v1 program. Exercise
-each reachable function with both faults where it owns both. When two
-different functions own the faults, report two independent answers.
+each reachable function with both faults where it owns both. Where two
+different functions own the faults, report two independent answers here.
+orders.py checks their order on compatible operations in a single exchange.
 """
 from direct import rows, case
 from audit_stages import staged
