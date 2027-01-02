@@ -206,6 +206,21 @@ fn assignment_bounds_quarantine_even_if_the_launcher_limit_is_higher() {
     assignment("rows");
 }
 
+#[test]
+fn assignment_counts_source_frame_and_retained_row_together() {
+    assignment("overlap");
+}
+
+#[test]
+fn assignment_counts_a_clean_frame_while_its_source_is_live() {
+    assignment("frame");
+}
+
+#[test]
+fn assignment_counts_the_serialized_output_while_rows_are_live() {
+    assignment("output");
+}
+
 fn assignment(mode: &str) {
     use mf_types::RequestId;
     use mf_wire::{
@@ -223,6 +238,41 @@ fn assignment(mode: &str) {
         let source = b"\r\r\n".repeat(20);
         spec.sources.0[0].content = id(&source);
         files.insert("source.0".into(), source);
+    }
+    if matches!(mode, "overlap" | "frame" | "output") {
+        let (data, rows) = match mode {
+            "overlap" => {
+                let mut source = b"valid\n".to_vec();
+                source.extend(std::iter::repeat_n(b'x', 24 * 1024));
+                source.push(b'\r');
+                (source, 2)
+            }
+            "frame" => (vec![b'x'; 34 * 1024], 1),
+            _ => {
+                spec.sources.0[0].split = "s".repeat(60);
+                (b"\xff\n".repeat(180), 180)
+            }
+        };
+        let source = &mut spec.sources.0[0];
+        source.content = id(&data);
+        files.insert("source.0".into(), data);
+        let order = SuppliedOrder {
+            occurrences: (0..rows)
+                .map(|ordinal| Occurrence {
+                    ordinal,
+                    revision: source.revision,
+                    split: source.split.clone(),
+                })
+                .collect(),
+        }
+        .encode(65536, 32)
+        .unwrap();
+        spec.supplied_order = id(&order);
+        files.insert("supplied_order".into(), order);
+        spec.tolerance = Fraction {
+            numerator: 1,
+            denominator: 1,
+        };
     }
     let design = spec.encode(65536, 32).unwrap();
     let artifact = id(&design);
@@ -304,7 +354,7 @@ fn assignment(mode: &str) {
     )
     .unwrap();
     let mut stream = output.as_slice();
-    if mode == "rows" {
+    if matches!(mode, "rows" | "overlap" | "frame" | "output") {
         std::fs::remove_dir_all(dir).unwrap();
         let Message::Capture(c) = codec.receive(&mut stream).unwrap().unwrap().body else {
             panic!("expected refusal of quarantine allocation");

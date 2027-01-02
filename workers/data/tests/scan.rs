@@ -251,3 +251,42 @@ fn lone_cr_is_quarantined_but_crlf_remains_a_delimiter() {
     assert_eq!(result.totals.quarantined, 2);
     assert_eq!(result.totals.accepted, 1);
 }
+
+#[test]
+fn numeric_temporaries_share_the_frame_allowance() {
+    let layout = NumericSchema {
+        dtype: Number::F64,
+        shape: &[64],
+    };
+    let numeric = Decoder::Numeric {
+        dtype: layout.dtype,
+        shape: layout.shape,
+        finite_only: true,
+        expected: layout,
+    };
+    let data = [0; 512];
+    assert!(matches!(
+        scan(data.as_slice(), numeric, 900, |_| Ok(())),
+        Err(Error::Limit)
+    ));
+    scan(data.as_slice(), numeric, 2048, |_| Ok(())).unwrap();
+}
+#[test]
+fn csv_temporaries_share_the_frame_allowance() {
+    let layout = NumericSchema {
+        dtype: Number::F64,
+        shape: &[64],
+    };
+    let names: Vec<_> = (0..64).map(|i| format!("x{i}")).collect();
+    let refs: Vec<_> = names.iter().map(String::as_str).collect();
+    let wine = Decoder::Wine {
+        names: &refs,
+        expected: layout,
+    };
+    let csv = format!("{}\n{}", names.join(";"), ["1"; 64].join(";"));
+    assert!(matches!(
+        scan(csv.as_bytes(), wine, 1000, |_| Ok(())),
+        Err(Error::Limit)
+    ));
+    scan(csv.as_bytes(), wine, 2048, |_| Ok(())).unwrap();
+}

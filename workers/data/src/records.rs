@@ -66,6 +66,7 @@ pub struct Frame<'a> {
     pub span: Range<u64>,
     pub raw: &'a [u8],
     payload: &'a [u8],
+    reserved: usize,
 }
 
 impl<'a> Frame<'a> {
@@ -78,6 +79,22 @@ impl<'a> Frame<'a> {
         std::str::from_utf8(self.payload).map_err(|_| Error::MalformedText)?;
         Ok(self.payload)
     }
+}
+
+// Cap geometric growth at the available space. Even a short next row
+// retains the preceding frame's allocation until the scan ends.
+fn reserve(bytes: &mut Vec<u8>, extra: usize, limit: usize) -> Result<(), Error> {
+    let need = bytes.len().checked_add(extra).ok_or(Error::Limit)?;
+    if need > limit {
+        return Err(Error::Limit);
+    }
+    if need > bytes.capacity() {
+        let target = need.max(bytes.capacity().saturating_mul(2).min(limit));
+        bytes
+            .try_reserve_exact(target - bytes.len())
+            .map_err(|_| Error::Limit)?;
+    }
+    Ok(())
 }
 
 pub struct Frames<R> {
@@ -116,7 +133,7 @@ impl<R: BufRead> Frames<R> {
                 return Err(Error::Incomplete);
             }
             let n = need.min(buf.len());
-            self.raw.try_reserve(n).map_err(|_| Error::Limit)?;
+            reserve(&mut self.raw, n, self.limit)?;
             self.raw.extend_from_slice(&buf[..n]);
             self.input.consume(n);
             need -= n;
@@ -178,7 +195,7 @@ impl<R: BufRead> Frames<R> {
                     (need.min(buf.len()), need <= buf.len())
                 }
             };
-            self.raw.try_reserve(n).map_err(|_| Error::Limit)?;
+            reserve(&mut self.raw, n, self.limit)?;
             self.raw.extend_from_slice(&buf[..n]);
             self.input.consume(n);
             if complete {
@@ -222,6 +239,7 @@ impl<R: BufRead> Frames<R> {
             span: start..end,
             raw,
             payload,
+            reserved: self.raw.capacity(),
         }))
     }
 }
@@ -251,9 +269,7 @@ impl Tuple {
         if bytes.len() > self.limit - self.bytes.len() {
             return Err(Error::Limit);
         }
-        self.bytes
-            .try_reserve(bytes.len())
-            .map_err(|_| Error::Limit)?;
+        reserve(&mut self.bytes, bytes.len(), self.limit)?;
         self.bytes.extend_from_slice(bytes);
         Ok(())
     }
@@ -501,7 +517,12 @@ impl WineCsv {
         if values.next().is_some() {
             return Err(Error::FieldCount);
         }
-        Number::F64.encode(&[self.columns as u64], &words, true, limit)
+        Number::F64.encode(
+            &[self.columns as u64],
+            &words,
+            true,
+            limit - words.capacity(),
+        )
     }
 }
 
@@ -564,6 +585,17 @@ pub fn scan(
     limit: usize,
     mut emit: impl FnMut(Prepared<'_>) -> Result<(), Error>,
 ) -> Result<Scan, Error> {
+    scan_with_budget(input, decoder, &mut { limit }, |row, _| emit(row))
+}
+
+/// The sink deducts retained allocations from the space left while the
+/// frame and any encoded row are live. Return temporary storage after use.
+pub(crate) fn scan_with_budget(
+    input: impl BufRead,
+    decoder: Decoder<'_>,
+    remaining: &mut usize,
+    mut emit: impl FnMut(Prepared<'_>, &mut usize) -> Result<(), Error>,
+) -> Result<Scan, Error> {
     let framing = match decoder {
         Decoder::Utf8 | Decoder::Wine { .. } => Framing::Lines,
         Decoder::Structured(_) => Framing::Fields,
@@ -578,7 +610,7 @@ pub fn scan(
             Framing::Fixed(usize::try_from(width).map_err(|_| Error::Width)?)
         }
     };
-    let mut frames = Frames::new(input, framing, limit);
+    let mut frames = Frames::new(input, framing, *remaining);
     let csv = if let Decoder::Wine { names, .. } = decoder {
         let header = frames.next_frame()?.ok_or(Error::Header)?;
         let csv = WineCsv::from_header(header.payload, names).map_err(|_| Error::Header)?;
@@ -590,12 +622,15 @@ pub fn scan(
     };
     let mut counts = Counts::default();
     let completeness = loop {
+        frames.limit = *remaining;
         let frame = match frames.next_frame() {
             Ok(Some(frame)) => frame,
             Ok(None) => break Completeness::Complete,
             Err(Error::Incomplete) => break Completeness::Incomplete,
             Err(e) => return Err(e),
         };
+        let limit = remaining.checked_sub(frame.reserved).ok_or(Error::Limit)?;
+        let mut allocated = 0;
         let encoded;
         let normalized = match decoder {
             Decoder::Utf8 => frame.text(),
@@ -606,6 +641,7 @@ pub fn scan(
                 ..
             } => {
                 encoded = dtype.encode(shape, frame.raw, finite_only, limit);
+                allocated = encoded.as_ref().map_or(0, Vec::capacity);
                 encoded.as_deref().map_err(|e| *e)
             }
             Decoder::Structured(schema) => schema.validate(frame.raw).map(|()| frame.raw),
@@ -616,6 +652,7 @@ pub fn scan(
                     expected.check(Number::F64, &[names.len() as u64])?;
                     Ok(bytes)
                 });
+                allocated = encoded.as_ref().map_or(0, Vec::capacity);
                 encoded.as_deref().map_err(|e| *e)
             }
         };
@@ -636,13 +673,19 @@ pub fn scan(
             Err(e) => return Err(e),
         };
         counts.record(row).map_err(|_| Error::Limit)?;
-        emit(Prepared {
-            ordinal: frame.ordinal,
-            span: frame.span,
-            raw: frame.raw,
-            normalized,
-            disposition: row,
-        })?;
+        let free = limit.checked_sub(allocated).ok_or(Error::Limit)?;
+        let mut available = free;
+        emit(
+            Prepared {
+                ordinal: frame.ordinal,
+                span: frame.span,
+                raw: frame.raw,
+                normalized,
+                disposition: row,
+            },
+            &mut available,
+        )?;
+        *remaining -= free - available;
     };
     Ok(Scan {
         totals: counts.finish(),

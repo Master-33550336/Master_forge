@@ -2,13 +2,46 @@
 //! rows leave the worker as a separate object, never in the report.
 use crate::{
     counts::{Counts, Row},
-    records::{Decoder, Error, FieldSchema, Number, NumericSchema, scan},
+    records::{Decoder, Error, FieldSchema, Number, NumericSchema, scan_with_budget},
 };
 use mf_types::{ObjectId, ObjectType, records::*};
 use mf_worker::{Answer, Call, Worker};
 use std::io;
 
 type ReadInput<'a> = dyn Fn(&str, ObjectId) -> io::Result<Vec<u8>> + 'a;
+
+type BudgetRead<'a> = dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>> + 'a;
+
+fn charge(free: &mut usize, bytes: usize) -> Result<(), String> {
+    *free = free
+        .checked_sub(bytes)
+        .ok_or_else(|| Error::Limit.to_string())?;
+    Ok(())
+}
+
+fn strings(values: &Vec<String>) -> usize {
+    values.capacity() * size_of::<String>() + values.iter().map(String::capacity).sum::<usize>()
+}
+
+fn layout_bytes(value: &NumericLayout) -> usize {
+    size_of::<NumericLayout>() + value.dtype.capacity() + value.shape.capacity() * size_of::<u64>()
+}
+
+fn spec_bytes(spec: &ManifestSpec) -> usize {
+    spec.sources.0.capacity() * size_of::<DataSource>()
+        + spec
+            .sources
+            .0
+            .iter()
+            .map(|s| s.split.capacity() + strings(&s.purposes.0))
+            .sum::<usize>()
+        + spec.transforms.capacity() * size_of::<Transform>()
+        + spec
+            .transforms
+            .iter()
+            .map(|t| t.version.capacity())
+            .sum::<usize>()
+}
 
 pub struct DataWorker {
     spec: Option<ManifestSpec>,
@@ -28,46 +61,86 @@ impl DataWorker {
         }
     }
 
-    fn validate(&self, spec: &ManifestSpec, read: &ReadInput<'_>) -> Result<Answer, String> {
-        let input = |name: &str, id| {
-            read(name, ObjectId::from_bytes(id)).map_err(|_| {
+    fn validate(&self, spec: &ManifestSpec, read: &BudgetRead<'_>) -> Result<Answer, String> {
+        let mut remaining = self.limit;
+        charge(&mut remaining, spec_bytes(spec))?;
+        let input = |name: &str, id, free: usize| {
+            let bytes = read(name, ObjectId::from_bytes(id), Some(free)).map_err(|e| {
+                if e.kind() == io::ErrorKind::FileTooLarge {
+                    return format!(
+                        "Input {name} exceeds the remaining memory limit. Check the assignment."
+                    );
+                }
                 format!("Missing or changed {name}. Check the assigned input and quota.")
-            })
+            })?;
+            if bytes.capacity() > free {
+                return Err(Error::Limit.to_string());
+            }
+            Ok(bytes)
         };
-        let framing = Framing::decode(&input("framing", spec.framing)?, self.limit, self.depth)
-            .map_err(|_| "Invalid framing. Check the declared record format.")?;
-        let schema_bytes = input("ordered_schema", spec.ordered_schema)?;
-        let schema = OrderedSchema::decode(&schema_bytes, self.limit, self.depth)
-            .map_err(|_| "Invalid ordered schema. Check the type and non-empty field list.")?;
-        Normalization::decode(
-            &input("normalization", spec.normalization)?,
-            self.limit,
+        // The reader's bytes and the decoder's owned fields coexist until
+        // decoding finishes. Only the latter survive the call.
+        let framing = {
+            let bytes = input("framing", spec.framing, remaining)?;
+            let value = Framing::decode(&bytes, remaining - bytes.capacity(), self.depth).map_err(
+                |_| "Invalid framing or memory limit. Check the declared record format.",
+            )?;
+            let size = match &value.kind {
+                FrameKind::TextLines(Some(header)) => strings(&header.0),
+                FrameKind::Numeric(layout) => layout_bytes(layout),
+                _ => 0,
+            };
+            charge(&mut remaining, size)?;
+            if bytes.capacity() > remaining {
+                return Err(Error::Limit.to_string());
+            }
+            value
+        };
+        let schema_bytes = input("ordered_schema", spec.ordered_schema, remaining)?;
+        let schema = OrderedSchema::decode(
+            &schema_bytes,
+            remaining - schema_bytes.capacity(),
             self.depth,
         )
-        .map_err(|_| "Invalid normalization. Use identity.")?;
-        let order = SuppliedOrder::decode(
-            &input("supplied_order", spec.supplied_order)?,
-            self.limit,
-            self.depth,
-        )
-        .map_err(|_| "Invalid supplied order. Include each framed occurrence once.")?;
-
+        .map_err(|_| "Invalid ordered schema or memory limit. Check the type and field list.")?;
+        let size = match &schema.kind {
+            SchemaKind::Fields(names) => strings(&names.0),
+            SchemaKind::Numeric(layout) => layout_bytes(layout),
+            SchemaKind::Text => 0,
+        };
+        charge(&mut remaining, size)?;
+        if schema_bytes.capacity() > remaining {
+            return Err(Error::Limit.to_string());
+        }
+        let field_schema = if let SchemaKind::Fields(columns) = &schema.kind {
+            Some(FieldSchema::new(&schema_bytes, columns.0.len()))
+        } else {
+            None
+        };
+        drop(schema_bytes);
+        {
+            let bytes = input("normalization", spec.normalization, remaining)?;
+            Normalization::decode(&bytes, remaining - bytes.capacity(), self.depth)
+                .map_err(|_| "Invalid normalization or memory limit. Use identity.")?;
+        }
         // Other versioned steps describe preparation already performed.
-        let decoding: Vec<_> = spec
+        let mut steps = spec
             .transforms
             .iter()
-            .filter(|t| t.version == Transform::CSV_NUMERIC)
-            .cloned()
-            .collect();
+            .filter(|t| t.version == Transform::CSV_NUMERIC);
+        let decoding = steps.next().map_or(&[][..], std::slice::from_ref);
+        if steps.next().is_some() {
+            return Err(RecipeError::WrongPairing.to_string());
+        }
         framing
             .kind
-            .check_pairing(&decoding, &schema.kind)
+            .check_pairing(decoding, &schema.kind)
             .map_err(|e| e.to_string())?;
         let names;
-        let fields;
         let decoder = match (&framing.kind, &schema.kind) {
             (FrameKind::TextLines(None), SchemaKind::Text) => Decoder::Utf8,
             (FrameKind::TextLines(Some(header)), SchemaKind::Numeric(layout)) => {
+                charge(&mut remaining, header.0.len() * size_of::<&str>())?;
                 names = header.0.iter().map(String::as_str).collect::<Vec<_>>();
                 Decoder::Wine {
                     names: &names,
@@ -83,33 +156,40 @@ impl DataWorker {
                     expected,
                 }
             }
-            (FrameKind::Structured(reference), SchemaKind::Fields(columns)) => {
+            (FrameKind::Structured(reference), SchemaKind::Fields(_)) => {
                 if reference != &spec.ordered_schema {
                     return Err(Error::Schema.to_string());
                 }
-                fields = FieldSchema::new(&schema_bytes, columns.0.len());
-                Decoder::Structured(&fields)
+                Decoder::Structured(
+                    field_schema
+                        .as_ref()
+                        .ok_or_else(|| Error::Schema.to_string())?,
+                )
             }
             _ => return Err(RecipeError::WrongPairing.to_string()),
         };
         let mut totals = Counts::default();
         let mut quarantine = QuarantineShard { rows: vec![] };
-        let mut remaining = self.limit;
         let mut complete = true;
-        let mut inventory = Vec::new();
+        charge(
+            &mut remaining,
+            spec.sources.0.len() * size_of::<(&DataSource, u64)>(),
+        )?;
+        let mut inventory = Vec::with_capacity(spec.sources.0.len());
         for (index, source) in spec.sources.0.iter().enumerate() {
-            let data = input(&format!("source.{index}"), source.content)?;
-            let result = scan(data.as_slice(), decoder, self.limit, |row| {
+            let data = input(&format!("source.{index}"), source.content, remaining)?;
+            charge(&mut remaining, data.capacity())?;
+            let result = scan_with_budget(data.as_slice(), decoder, &mut remaining, |row, free| {
                 totals.record(row.disposition).map_err(|_| Error::Limit)?;
                 if let Row::Quarantined(reason) = row.disposition {
                     // The slot contains the occurrence and fixed fields. Charge
                     // owned payloads separately before copying any of them.
                     for bytes in [source.split.len(), row.raw.len(), reason.len()] {
-                        remaining = remaining.checked_sub(bytes).ok_or(Error::Limit)?;
+                        *free = free.checked_sub(bytes).ok_or(Error::Limit)?;
                     }
                     let rows = &mut quarantine.rows;
                     if rows.len() == rows.capacity() {
-                        let slots = remaining / size_of::<QuarantineRow>();
+                        let slots = *free / size_of::<QuarantineRow>();
                         let growth = rows.capacity().max(1).min(slots);
                         if growth == 0 {
                             return Err(Error::Limit);
@@ -117,7 +197,7 @@ impl DataWorker {
                         let before = rows.capacity();
                         rows.try_reserve_exact(growth).map_err(|_| Error::Limit)?;
                         let reserved = (rows.capacity() - before) * size_of::<QuarantineRow>();
-                        remaining = remaining.checked_sub(reserved).ok_or(Error::Limit)?;
+                        *free = free.checked_sub(reserved).ok_or(Error::Limit)?;
                     }
                     rows.push(QuarantineRow {
                         occurrence: Occurrence {
@@ -135,10 +215,26 @@ impl DataWorker {
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
+            remaining += data.capacity();
+            drop(data);
             complete &= result.completeness == Completeness::Complete;
             inventory.push((source, result.totals.framed));
         }
-        order.check_coverage(inventory).map_err(|e| e.to_string())?;
+        {
+            let bytes = input("supplied_order", spec.supplied_order, remaining)?;
+            let order = SuppliedOrder::decode(&bytes, remaining - bytes.capacity(), self.depth)
+                .map_err(|_| "Invalid supplied order or memory limit. Include each framed occurrence once.")?;
+            let mut free = remaining - bytes.capacity();
+            charge(
+                &mut free,
+                order.occurrences.capacity() * size_of::<Occurrence>(),
+            )?;
+            for row in &order.occurrences {
+                charge(&mut free, row.split.capacity())?;
+            }
+            drop(bytes);
+            order.check_coverage(inventory).map_err(|e| e.to_string())?;
+        }
         let counts = totals.finish();
         let report = ValidationReport {
             ordered_schema: spec.ordered_schema,
@@ -150,20 +246,21 @@ impl DataWorker {
             input_complete: complete,
         };
         let mut answer = Answer::default();
-        answer.blobs.push((
-            ValidationReport::NAME.into(),
-            report
-                .encode(self.limit, self.depth)
-                .map_err(|_| "Invalid validation report. Check counts and quota.")?,
-        ));
+        // The contract writer grows its Vec geometrically. Reserve space for
+        // doubling and charge the actual capacity retained by the answer.
+        let bytes = report
+            .encode(remaining / 2, self.depth)
+            .map_err(|_| "Invalid validation report or memory limit. Check counts and quota.")?;
+        charge(&mut remaining, bytes.capacity())?;
+        answer.blobs.push((ValidationReport::NAME.into(), bytes));
         // JOIN: mark the quarantine object restricted at supervisor staging.
         // Only its object ID belongs in the manifest.
         if !quarantine.rows.is_empty() {
             answer.blobs.push((
                 QuarantineShard::NAME.into(),
-                quarantine
-                    .encode(self.limit, self.depth)
-                    .map_err(|_| "Cannot stage quarantine. Check row spans and quota.")?,
+                quarantine.encode(remaining / 2, self.depth).map_err(
+                    |_| "Cannot stage quarantine within the memory limit. Check spans and quota.",
+                )?,
             ));
         }
         Ok(answer)
@@ -197,8 +294,15 @@ impl Worker for DataWorker {
         if self.spec.is_some() {
             return Err("AlreadyLoaded".into());
         }
-        let spec = ManifestSpec::decode(bytes, self.limit, self.depth)
-            .map_err(|_| "Invalid manifest specification. Check the input fields and limits.")?;
+        let available = self
+            .limit
+            .checked_sub(bytes.len())
+            .ok_or("Manifest exceeds the memory limit. Check the assignment.")?;
+        let spec = ManifestSpec::decode(bytes, available, self.depth)
+            .map_err(|_| "Invalid manifest specification or memory limit. Check the input fields and limits.")?;
+        if spec_bytes(&spec) > available {
+            return Err("Manifest fields exceed the memory limit. Check the assignment.".into());
+        }
         if spec.transforms.iter().any(|t| t.version.is_empty()) {
             return Err("Missing transform version. Record each supplied version.".into());
         }
@@ -223,7 +327,15 @@ impl Worker for DataWorker {
         read: &ReadInput<'_>,
     ) -> Result<Answer, String> {
         let spec = self.spec.as_ref().ok_or("NotLoaded")?;
-        self.validate(spec, read)
+        self.validate(spec, &|name, id, _| read(name, id))
+    }
+    fn run_with_budget(
+        &mut self,
+        _: &Call,
+        _: u32,
+        read: &BudgetRead<'_>,
+    ) -> Result<Answer, String> {
+        self.validate(self.spec.as_ref().ok_or("NotLoaded")?, read)
     }
     fn unload(&mut self) {
         self.spec = None;
