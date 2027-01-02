@@ -4,7 +4,7 @@ from struct import pack
 
 from audit import read, require
 from recipe import blob, case, occurrence, wire
-from schema import frame
+from schema import LITERALS, frame
 
 
 def objects():
@@ -105,11 +105,16 @@ def span(n, start, end, record_offset, shard_offset, length):
 
 def check_spans(records, shards):
     """Walk the decoded column and accepted records independently of the cuts."""
+    group_rows = int(LITERALS['ParquetGroupRows'])
     n = offset = 0
     for shard in shards:
         cursor = 0
-        for group in shard['groups']:
-            if len(group['fragment_hex']) != len(group['spans']):
+        groups = shard['groups']
+        for index, group in enumerate(groups):
+            count = len(group['spans'])
+            if not 0 < count <= group_rows or (index + 1 < len(groups) and count != group_rows):
+                return False
+            if len(group['fragment_hex']) != count:
                 return False
             for value, item in zip(group['fragment_hex'], group['spans']):
                 if n >= len(records):
