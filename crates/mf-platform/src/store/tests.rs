@@ -16,6 +16,7 @@ macro_rules! require_local_store {
 }
 mod crash;
 pub(super) mod growth;
+mod incremental;
 pub(super) mod install;
 mod intents;
 mod recovery;
