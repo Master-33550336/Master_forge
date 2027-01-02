@@ -4,6 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_import import needs_worker_venv
 from onnx_fixture import fixture
 from onnx_data import import_onnx
 
@@ -13,6 +14,7 @@ def capture(model, data, budget=1 << 20, depth=32):
 
 
 class GraphTests(unittest.TestCase):
+    @needs_worker_venv
     def test_expanded_graph_keeps_ports_and_external_binding(self):
         model, data = fixture()
         from onnx import load_model_from_string
@@ -31,6 +33,7 @@ class GraphTests(unittest.TestCase):
         self.assertIn("Denied", record["capabilities"]["differentiable"])
         self.assertTrue(record["holes"])
 
+    @needs_worker_venv
     def test_bad_graph_and_grants_never_capture(self):
         model, data = fixture()
         for bad in ({}, {"model.onnx_data": bytes(11)}, {"no": bytes(16)}):
@@ -42,6 +45,7 @@ class GraphTests(unittest.TestCase):
         model.graph.node[0].input[0] = "undefined"
         self.assertEqual(capture(model, data).kind, "Unreadable")
 
+    @needs_worker_venv
     def test_recursive_or_duplicate_function_is_refused_before_inlining(self):
         from unittest.mock import patch
         model, data = fixture()
@@ -52,6 +56,7 @@ class GraphTests(unittest.TestCase):
             model.functions[0].node[0].CopyFrom(model.graph.node[0])
             self.assertEqual(capture(model, data).kind, "Unreadable")
 
+    @needs_worker_venv
     def test_no_external_lookup_in_attributes(self):
         model, data = fixture()
         from onnx import helper
@@ -59,6 +64,7 @@ class GraphTests(unittest.TestCase):
                                                  value=model.graph.initializer[0]))
         self.assertEqual(capture(model, data).kind, "Unreadable")
 
+    @needs_worker_venv
     def test_inline_graph_and_budgeted_expansion(self):
         model, data = fixture()
         from onnx import helper
@@ -72,6 +78,7 @@ class GraphTests(unittest.TestCase):
                 ["input", "weight", "zero"], [f"s{i}", f"p{i}"], domain="fixture"))
         self.assertEqual(capture(model, data, model.ByteSize()).kind, "Unreadable")
 
+    @needs_worker_venv
     def test_unknown_schema_is_a_hole_without_rewriting_the_source(self):
         model, data = fixture()
         from onnx import helper, load_model_from_string

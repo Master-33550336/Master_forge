@@ -16,9 +16,9 @@ class WorkerChecks(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
-    def check(self, area, expected, success):
+    def check(self, area, expected, success, *flags):
         result = subprocess.run(
-            [sys.executable, "-B", SCRIPT, area], cwd=self.root, text=True,
+            [sys.executable, "-B", SCRIPT, area, *flags], cwd=self.root, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         self.assertEqual(result.returncode == 0, success, result.stdout)
@@ -46,6 +46,54 @@ class WorkerChecks(unittest.TestCase):
             self.check("workers", "Worker test failed or skipped", False)
             test.write_text(source + "self.assertEqual(1, 1)\n")
             self.check("workers", "Ran 1 test", True)
+
+    def test_worker_venv_modes(self):
+        path = self.root / "workers/import/test_mixed.py"
+        path.parent.mkdir(parents=True)
+        source = """import unittest
+def needs_worker_venv(test):
+    return test
+
+def test_plain():
+    print("plain ran")
+
+@needs_worker_venv
+def test_package():
+    print("package ran")
+
+class Cases(unittest.TestCase):
+    @needs_worker_venv
+    def test_model(self):
+        print("model ran")
+"""
+        path.write_text(source)
+        full = self.check("workers", "Ran 3 tests", True)
+        self.assertIn("package ran", full)
+        self.assertIn("model ran", full)
+        self.assertNotIn("not run here", full)
+        flag = "--unmarked-only"
+        for body, error in [("self.skipTest('control')", "failed or skipped"),
+                            ("import absent_worker_package", "ModuleNotFoundError")]:
+            path.write_text(source.replace('print("model ran")', body))
+            self.check("workers", error, False)
+            subset = self.check("workers", "Ran 1 test", True, flag)
+            self.assertIn("plain ran", subset)
+            self.assertNotIn("package ran", subset)
+            self.assertIn("not run here: local gate: test_mixed.test_package", subset)
+            self.assertIn("not run here: local gate: test_mixed.Cases.test_model", subset)
+            self.assertIn("not run here: local gate: 2 tests", subset)
+        path.write_text(source.replace('print("plain ran")', 'raise AssertionError("ordinary")'))
+        self.check("workers", "AssertionError: ordinary", False, flag)
+
+    def test_only_marked_tests_still_reported(self):
+        path = self.root / "workers/data/test_local.py"
+        path.parent.mkdir(parents=True)
+        path.write_text("def needs_worker_venv(test): return test\n"
+                        "@needs_worker_venv\ndef test_only(): raise AssertionError('local')\n")
+        self.check("workers", "AssertionError: local", False)
+        out = self.check("workers", "not run here: local gate: test_local.test_only",
+                         True, "--unmarked-only")
+        self.assertIn("not run here: local gate: 1 test", out)
 
     def test_nested_tests_with_a_passing_sibling(self):
         for area in ("import", "data"):

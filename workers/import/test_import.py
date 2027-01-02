@@ -11,6 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import importer
 
 
+def needs_worker_venv(test):
+    """The worker runner reads this decorator directly from the test source."""
+    return test
+
+
 def file_bytes(header, data=b""):
     text = json.dumps(header).encode()
     text += b" " * (-len(text) % 8)
@@ -26,6 +31,7 @@ def linear_weights():
 
 
 class ImportTests(unittest.TestCase):
+    @needs_worker_venv
     def test_pinned_environment(self):
         tools = importer.environment()
         self.assertEqual(tools["interpreter"], sys.executable)
@@ -38,6 +44,7 @@ class ImportTests(unittest.TestCase):
             with self.assertRaisesRegex(importer.Refusal, "version"):
                 importer.environment()
 
+    @needs_worker_venv
     def test_linear_input(self):
         data = linear_weights()
         weights = importer.read_weights(data, len(data))
@@ -47,6 +54,7 @@ class ImportTests(unittest.TestCase):
         with self.assertRaisesRegex(importer.Refusal, "budget"):
             importer.read_weights(data, len(data)-1)
 
+    @needs_worker_venv
     def test_pickle_never_becomes_a_weight(self):
         # Pickled empty lists, protocols zero and four. Never unpickle.
         for data in (b"(lp0\n.", b"\x80\x04]\x94."):
@@ -60,6 +68,7 @@ class ImportTests(unittest.TestCase):
                         importer.Refusal, "safetensors"):
                     importer.read_weights(raw, len(raw))
 
+    @needs_worker_venv
     def test_malformed_weights(self):
         bad = {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}
         for field, value in (("dtype", "BAD"), ("shape", [True]), ("shape", [2]),
@@ -73,6 +82,7 @@ class ImportTests(unittest.TestCase):
             with self.subTest(size=len(data)), self.assertRaises(importer.Refusal):
                 importer.read_weights(data, 512)
 
+    @needs_worker_venv
     def test_header_only_is_inspection(self):
         data = linear_weights()
         header = data[:-24]
@@ -84,6 +94,7 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(importer.inspect_source(b"[]", header, len(data)).kind, "Unreadable")
         self.assertEqual(importer.inspect_source(b"{}", header, len(data)+1).kind, "Unreadable")
 
+    @needs_worker_venv
     def test_inspection_has_no_depth_or_authority(self):
         data = linear_weights()
         for config in (b'{"value":NaN}', b'{"value":1e999}', b'{"a":1,"a":2}'):
@@ -95,6 +106,7 @@ class ImportTests(unittest.TestCase):
         self.assertTrue(inspected.reasons)
         self.assertFalse(hasattr(inspected, "depth_achieved"))
 
+    @needs_worker_venv
     def test_weight_refusals(self):
         for dtype, words in (("BF16", b"\x80\x7f"), ("F16", b"\0\xfc"),
                              ("F64", struct.pack("<d", float("nan"))),
@@ -123,6 +135,7 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(result.tools["torch"], "other")
         self.assertNotIn("torch", sys.modules)
 
+    @needs_worker_venv
     def test_linear_shape_checked_before_tensor_creation(self):
         good = linear_weights()
         bad = file_bytes({"weight": {"dtype": "F32", "shape": [1],
@@ -142,6 +155,7 @@ class ImportTests(unittest.TestCase):
         self.assertNotIn(sys.executable, str(error.exception))
         self.assertEqual(error.exception.tools["torch"], "unexpected")
 
+    @needs_worker_venv
     def test_bad_reference_and_broken_header(self):
         result = importer.import_torch("module.from.request", None, None)
         self.assertEqual(result.kind, "Denied")

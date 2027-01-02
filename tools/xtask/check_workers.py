@@ -20,7 +20,7 @@ def test_files(root):
             for path in root.rglob(pattern) if path.is_file()}
 
 
-def workers():
+def workers(unmarked_only=False):
     for name in ("import", "data"):
         root = Path("workers") / name
         if not root.is_dir() or not test_files(root):
@@ -30,6 +30,8 @@ def workers():
         # Watch stderr through interpreter shutdown. A discarded coroutine may
         # warn only when its last reference goes away, after unittest said OK.
         command = [sys.executable, "-B", "-Walways::RuntimeWarning", Path(__file__).resolve(), "suite"]
+        if unmarked_only:
+            command.append("--unmarked-only")
         with subprocess.Popen(command, cwd=root, stderr=subprocess.PIPE) as process:
             unawaited = False
             for line in process.stderr:
@@ -197,7 +199,7 @@ def tracked(method, key, path, pending, isolated=False):
     return run
 
 
-def suite():
+def suite(unmarked_only=False):
     files = test_files(Path.cwd())
     roots = {Path.cwd()}
     sources = set(files)
@@ -210,6 +212,14 @@ def suite():
 
     expected = {path: declarations(path) for path in sorted(sources)}
     pending = set()
+    omitted = []
+
+    def local_only(node, label):
+        if unmarked_only and any(isinstance(d, ast.Name) and d.id == "needs_worker_venv"
+                                 for d in node.decorator_list):
+            omitted.append(label)
+            return True
+        return False
 
     class Loader(unittest.TestLoader):
         def _match_path(self, path, full_path, pattern):
@@ -222,6 +232,7 @@ def suite():
                 unsupported(path, 1, "Remove custom load_tests.")
 
             tests = super().loadTestsFromModule(module, pattern=pattern)
+            selected = unittest.TestSuite()
             collected = {}
             for cases in tests:
                 for case in cases:
@@ -237,10 +248,14 @@ def suite():
                     if (not inspect.ismethod(method) or method.__func__ is not function
                             or method.__self__ is not case):
                         unsupported(path, declared[key].lineno, f"{label} was replaced on the test instance.")
-                    run = tracked(method, unittest.TestCase.id(case), path, pending,
+                    collected[key] = cls
+                    identity = unittest.TestCase.id(case)
+                    if local_only(declared[key], identity):
+                        continue
+                    run = tracked(method, identity, path, pending,
                                   isinstance(case, unittest.IsolatedAsyncioTestCase))
                     setattr(case, name, run)
-                    collected[key] = cls
+                    selected.addTest(case)
 
             for name, obj in vars(module).items():
                 if name.startswith("test") and callable(obj) and (None, name) not in declared:
@@ -255,15 +270,23 @@ def suite():
                 if owner is None:
                     function = vars(module).get(name)
                     verify_definition(path, node, function, name)
-                    method = tracked(function, f"{module.__name__}.{name}", path, pending)
-                    tests.addTest(unittest.FunctionTestCase(method))
+                    identity = f"{module.__name__}.{name}"
+                    if local_only(node, identity):
+                        continue
+                    method = tracked(function, identity, path, pending)
+                    selected.addTest(unittest.FunctionTestCase(method))
                 elif (owner, name) not in collected:
                     unsupported(path, node.lineno, f"{owner}.{name} was not collected. Use unittest.TestCase.")
             if declared:
                 files.discard(path)
-            return tests
+            return selected
 
     tests = unittest.TestSuite(Loader().discover(str(root)) for root in sorted(roots))
+    if unmarked_only:
+        prefix = f"workers/{Path.cwd().name} not run here: local gate:"
+        for name in sorted(omitted):
+            print(prefix, name)
+        print(prefix, len(omitted), "test" if len(omitted) == 1 else "tests", flush=True)
     result = unittest.TextTestRunner().run(tests)
     if not result.wasSuccessful() or result.skipped:
         sys.exit("Worker test failed or skipped. Skipped tests are not checked. Check the test output.")
@@ -271,7 +294,7 @@ def suite():
         sys.exit(f"{min(pending)} did not run. Use the standard unittest runner.")
     if files:
         sys.exit(f"Test file not discovered: {min(files)}. Supply a runnable test.")
-    if not result.testsRun:
+    if not result.testsRun and not omitted:
         sys.exit("Test files found but no tests ran. Check the test packages.")
 
 
@@ -351,6 +374,11 @@ def lean():
 
 if __name__ == "__main__":
     try:
-        {"workers": workers, "suite": suite, "lean": lean}[sys.argv[1]]()
+        if sys.argv[1:] == ["lean"]:
+            lean()
+        elif sys.argv[1:2] in (["workers"], ["suite"]) and sys.argv[2:] in ([], ["--unmarked-only"]):
+            {"workers": workers, "suite": suite}[sys.argv[1]](bool(sys.argv[2:]))
+        else:
+            sys.exit("Use workers [--unmarked-only] or lean.")
     except (OSError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

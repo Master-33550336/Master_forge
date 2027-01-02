@@ -6,10 +6,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from importer import Refusal, read_weights
-from test_import import file_bytes
+from test_import import file_bytes, needs_worker_venv
 
 
 class PackedTests(unittest.TestCase):
+    @needs_worker_venv
     def test_layout_vectors_through_shard(self):
         from packed import stage_read, stage_write
         vectors = Path(__file__).resolve().parents[2] / "schemas/air-se3/vectors/layouts.jsonl"
@@ -26,6 +27,7 @@ class PackedTests(unittest.TestCase):
                 self.assertEqual(stage_read(shard, layouts, len(shard)),
                                  {"w": (original, record)})
 
+    @needs_worker_venv
     def test_bad_shard_or_binding(self):
         from packed import stage_read, stage_write
         u8 = {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]}
@@ -41,6 +43,7 @@ class PackedTests(unittest.TestCase):
         with self.assertRaises(Refusal):
             stage_write({"w": (b"\0", b"")}, 1000)
 
+    @needs_worker_venv
     def test_reserved_name_and_bad_payloads(self):
         from packed import stage_write
         for weights in [{}, {"__metadata__": (b"\0", b"record")},

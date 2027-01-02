@@ -5,9 +5,11 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_import import needs_worker_venv
 
 
 class OnnxFixtureTests(unittest.TestCase):
+    @needs_worker_venv
     def test_local_function_and_granted_slice(self):
         from onnx_fixture import fixture
         model, external = fixture()
@@ -23,6 +25,7 @@ class OnnxFixtureTests(unittest.TestCase):
         self.assertEqual(attrs, {"location": "model.onnx_data", "offset": "4", "length": "8"})
         self.assertEqual(struct.unpack("<2f", external[attrs["location"]][4:12]), (-3, 2))
 
+    @needs_worker_venv
     def test_external_bytes_come_only_from_granted_slices(self):
         from onnx_fixture import fixture
         from onnx_data import external_span
@@ -42,6 +45,7 @@ class OnnxFixtureTests(unittest.TestCase):
         with self.assertRaises(Refusal):
             external_span(tensor, blobs)
 
+    @needs_worker_venv
     def test_bad_external_metadata(self):
         from importer import Refusal
         from onnx_fixture import fixture
@@ -61,6 +65,7 @@ class OnnxFixtureTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(Refusal):
                 external_span(tensor, blobs)
 
+    @needs_worker_venv
     def test_external_size_and_payload_exclusivity(self):
         from importer import Refusal
         from onnx_fixture import fixture
@@ -83,6 +88,7 @@ class OnnxFixtureTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(Refusal):
                 external_span(tensor, blobs)
 
+    @needs_worker_venv
     def test_non_byte_aligned_and_empty_tensors(self):
         from importer import Refusal
         from onnx_fixture import fixture
@@ -106,6 +112,7 @@ class OnnxFixtureTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(Refusal):
                 external_span(tensor, {"model.onnx_data": b""})
 
+    @needs_worker_venv
     def test_bad_backing_cannot_be_hidden_by_a_readonly_view(self):
         from importer import Refusal
         from onnx_fixture import fixture
@@ -116,6 +123,7 @@ class OnnxFixtureTests(unittest.TestCase):
             with self.subTest(blob=blob), self.assertRaises(Refusal):
                 external_span(tensor, {"model.onnx_data": blob})
 
+    @needs_worker_venv
     def test_staged_map_requires_read_only_access(self):
         import mmap
         import tempfile
