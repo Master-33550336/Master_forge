@@ -1,6 +1,9 @@
 //! Minimal reviewed operating system handles. Only if a safe binding is missing.
 //! This is the only trusted crate that may hold `unsafe` code.
 
+mod counting;
+pub use counting::CountingAllocator;
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
