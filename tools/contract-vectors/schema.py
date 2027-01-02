@@ -90,6 +90,14 @@ def blob_id(raw):
                   len(raw).to_bytes(8, 'little') + raw).hex()
 
 
+@cache
+def parquet_id():
+    # Hash the required literal bytes in field order, with every flag off.
+    settings = [bytes(1) if t == 'false' else LITERALS[t].encode()
+                for _, t in FIELDS['ParquetProfile']]
+    return '0x' + blob_id(frame([version('ParquetProfile'), *settings]))
+
+
 def fingerprints():
     result = {}
     for file in FILES:
