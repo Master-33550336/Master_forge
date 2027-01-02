@@ -69,6 +69,16 @@ pub struct ObjectSpec {
 }
 
 impl ObjectSpec {
+    fn check_limit(self, limit: Bytes) -> Result<()> {
+        if self.length > limit {
+            return Err(error(
+                7,
+                "Object exceeds its byte limit. Submit a smaller object.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Ingest only names for which the object contract defines an identity.
     pub fn new(name: &str, length: Bytes, expected: ObjectId) -> Result<Self> {
         let kind = ObjectType::ALL
@@ -173,30 +183,41 @@ impl Store {
     /// published this file without registering it. Verify it before reuse.
     pub(crate) fn stage_output(
         &mut self,
+        project: Option<i64>,
         spec: ObjectSpec,
         input: impl io::Read,
         rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
     ) -> Result<std::result::Result<VerifiedObject, Purpose>> {
-        if let Some(full) = self.admit(1, rest)? {
+        // Only a pinned output of this project needs no new rows for storage.
+        // The write transaction still checks the space used by its answer.
+        let installed: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifact a JOIN pin USING(domain,digest)
+                 WHERE a.project=? AND a.domain=? AND a.id=? AND a.digest=a.id)",
+                rusqlite::params![project, self.domain(), spec.expected.as_bytes()],
+                |r| r.get(0),
+            )
+            .map_err(catalog::sql)?;
+        if !installed && let Some(full) = self.admit(1, rest)? {
             self.drop_object(spec.expected)?;
             return Ok(Err(full));
         }
-        if self.registered(spec.expected)?
-            || self
-                .files
-                .path(spec.expected)
-                .try_exists()
-                .map_err(io_error)?
-        {
-            let object = VerifiedObject {
-                domain: self.files.domain,
-                spec,
-            };
-            self.files.durable(object)?;
-            return Ok(Ok(object));
+        if !installed && !self.registered(spec.expected)? {
+            let path = self.files.path(spec.expected);
+            if !path.try_exists().map_err(io_error)? {
+                return self
+                    .put_bytes(spec, input, self.config.segment_limit)
+                    .map(Ok);
+            }
+            spec.check_limit(self.config.segment_limit)?;
         }
-        self.put_bytes(spec, input, self.config.segment_limit)
-            .map(Ok)
+        let object = VerifiedObject {
+            domain: self.files.domain,
+            spec,
+        };
+        self.files.durable(object)?;
+        Ok(Ok(object))
     }
     pub(super) fn admit(
         &self,

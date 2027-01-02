@@ -31,15 +31,16 @@ impl Broker {
         };
         let entry = Entry::new(Operation::InstallOutput, Some(c), id.as_bytes())
             .with(item.name())
+            .with(item.object())
             .with(spec.length.get().to_le_bytes())
             .with([u8::from(restricted)])
             .with(license);
-        let legacy = self.project(&self.store.db)?.is_none();
+        let project = self.project(&self.store.db)?;
         let row = entry.row(&Answered::of("Done", &id));
         let object = self
             .store
-            .stage_output(spec, input, |growth| {
-                if legacy {
+            .stage_output(project, spec, input, |growth| {
+                if project.is_none() {
                     growth.rows("project", 1)?;
                     growth.rows("event", 1)?;
                 }

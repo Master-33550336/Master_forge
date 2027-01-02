@@ -530,12 +530,7 @@ impl Files {
         input: impl Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
-        if spec.length > limit {
-            return Err(error(
-                7,
-                "Object exceeds its byte limit. Submit a smaller object.",
-            ));
-        }
+        spec.check_limit(limit)?;
         let object = VerifiedObject {
             domain: self.domain,
             spec,

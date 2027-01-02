@@ -293,3 +293,59 @@ fn install_matches_quarantine_by_exact_name_and_accepts_empty_outputs() {
     );
     assert_eq!(counts(&root.0), [1; 3]);
 }
+
+#[test]
+fn install_records_the_declared_id_even_when_it_is_wrong() {
+    require_local_store!();
+    let root = Fixture::new();
+    granted(&root.0);
+    let mut b = broker(&root.0, 1 << 30);
+    let (mut out, item) = staged_output("result", b"abc");
+    let wrong = NamedObject {
+        object: Some(ObjectType::BLOB.id_of(b"def").as_bytes().to_vec()),
+        ..item.clone()
+    };
+    let db = catalog(&root.0);
+    let entry = |seq: i64| -> (Vec<u8>, Vec<u8>) {
+        db.query_row("SELECT request,body FROM chain WHERE seq=?", [seq], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        b.install_output(caller(), &mut out, &wrong, false, "fixture"),
+        Err(Error::OutputMismatch)
+    );
+    let refused = entry(b.position().unwrap().sequence);
+    assert_eq!(
+        b.install_output(caller(), &mut out, &item, false, "fixture"),
+        Ok(blob().expected)
+    );
+    let done = entry(b.position().unwrap().sequence);
+    assert_eq!(refused.0, done.0);
+    assert_ne!(refused.1, done.1);
+}
+
+#[test]
+fn install_with_another_license_cannot_restrict_the_original() {
+    require_local_store!();
+    let root = Fixture::new();
+    granted(&root.0);
+    let mut b = broker(&root.0, 1 << 30);
+    let (mut out, item) = staged_output("result", b"abc");
+    let id = blob().expected;
+    assert_eq!(
+        b.install_output(caller(), &mut out, &item, false, "fixture"),
+        Ok(id)
+    );
+    assert_eq!(
+        b.install_output(caller(), &mut out, &item, true, "other"),
+        Err(Error::Conflict)
+    );
+    assert_eq!(b.read(caller(), id, 0..3).unwrap(), b"abc");
+    let license: String = catalog(&root.0)
+        .query_row("SELECT license_id FROM artifact", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(license, "fixture");
+    assert_eq!(counts(&root.0), [1; 3]);
+}
