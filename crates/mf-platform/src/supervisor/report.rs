@@ -246,6 +246,8 @@ impl Output {
                 if self.pending.len() == 4 {
                     let len = self.remaining();
                     if len == 0 || codec.check_length(len).is_err() {
+                        // An invalid length gives no count of bytes to drain.
+                        self.pending.clear();
                         self.fence();
                         return;
                     }
@@ -617,6 +619,25 @@ mod tests {
     fn staged_missing() {
         refusal("missing");
     }
+    #[test]
+    fn staged_bad_length_cannot_hide_a_later_reply() {
+        let mut out = Output::default();
+        let stopped = packet(Message::Final(Final {
+            attempt: Some(1),
+            sequence: Some(1),
+            outcome: Some(Outcome::Stopped as i32),
+            reason: Some("stopped".into()),
+            outputs: vec![],
+        }));
+        for word in b"\nrunning 1 test\n".chunks(4) {
+            out.append(word);
+        }
+        assert!(out.fenced);
+        out.append(&stopped);
+        assert_eq!(out.raw(), stopped);
+        assert!(!out.accepted(1));
+    }
+
     #[test]
     fn staged_stop_keeps_the_next_reply() {
         let part = packet(chunk(2, 1, &vec![7; 65536]));
