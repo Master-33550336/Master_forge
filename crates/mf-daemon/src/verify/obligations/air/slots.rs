@@ -3,7 +3,6 @@
 use super::{LinkPosition, RetainedSites};
 use mf_types::records::{Action, FiniteRequest, FiniteResponse, Slot};
 use mf_types::{ObjectType, Reason};
-use mf_wire::{MAX_BYTES, MAX_DEPTH};
 use std::collections::BTreeMap;
 
 impl RetainedSites {
@@ -59,22 +58,31 @@ pub struct Reconciliation {
 }
 
 /// Bind the response to its actual request, then judge both independently.
+/// The caller supplies the enclosing record byte and depth limits.
 /// Match describes the slot and claim binding only, never the proof result.
 pub fn reconcile(
     required: &FiniteRequest,
     generated: &FiniteRequest,
     response: &FiniteResponse,
+    limit: usize,
+    depth: usize,
 ) -> Result<Reconciliation, Reason> {
     if required.design != generated.design {
         return Err(Reason::Digest);
     }
-    let bytes = generated.encode(MAX_BYTES, MAX_DEPTH)?;
+    let bytes = generated.encode(limit, depth)?;
     if ObjectType::BLOB.id_of(&bytes).as_bytes() != &response.request {
         return Err(Reason::Digest);
     }
     let expected = &required.required;
-    let generated = compare(expected, &generated.required, |slot| slot)?;
-    let mut answers = compare(expected, &response.answers, |entry| &entry.slot)?;
+    let generated = compare(expected, &generated.required, |slot| slot, limit, depth)?;
+    let mut answers = compare(
+        expected,
+        &response.answers,
+        |entry| &entry.slot,
+        limit,
+        depth,
+    )?;
     for (status, entry) in answers.iter_mut().zip(&response.answers) {
         if *status == SlotStatus::Match && entry.answer.claim != entry.slot.claim {
             *status = SlotStatus::WrongField;
@@ -87,6 +95,8 @@ fn compare<T>(
     required: &[Slot],
     supplied: &[T],
     slot: fn(&T) -> &Slot,
+    limit: usize,
+    depth: usize,
 ) -> Result<Vec<SlotStatus>, Reason> {
     use SlotStatus::{Duplicate, Match, Missing, Surplus, WrongField};
     let mut statuses = Vec::with_capacity(required.len().max(supplied.len()));
@@ -102,7 +112,7 @@ fn compare<T>(
         statuses.push(status);
         if status != Match {
             *remaining
-                .entry(expected.encode(MAX_BYTES, MAX_DEPTH)?)
+                .entry(expected.encode(limit, depth)?)
                 .or_insert(0usize) += 1;
         }
     }
@@ -111,15 +121,13 @@ fn compare<T>(
     }
     for (expected, status) in required.iter().zip(&statuses) {
         if *status == Match {
-            remaining
-                .entry(expected.encode(MAX_BYTES, MAX_DEPTH)?)
-                .or_default();
+            remaining.entry(expected.encode(limit, depth)?).or_default();
         }
     }
     statuses.resize(statuses.len().max(supplied.len()), Surplus);
     for (item, status) in supplied.iter().zip(&mut statuses) {
         if *status != Match {
-            let key = slot(item).encode(MAX_BYTES, MAX_DEPTH)?;
+            let key = slot(item).encode(limit, depth)?;
             if let Some(left) = remaining.get_mut(&key) {
                 if *left == 0 {
                     *status = Duplicate;

@@ -5,7 +5,10 @@ use mf_types::records::{
     Action, Answer, CheckResult, ClaimSite, FiniteAnswer, FiniteRequest, FiniteResponse, Set,
     SitePosition, Slot,
 };
-use mf_wire::{MAX_BYTES, MAX_DEPTH};
+
+// Budgets for this small fixture only.
+const FIXTURE_BYTES: usize = 8192;
+const FIXTURE_DEPTH: usize = 16;
 
 fn segment() -> (RetainedSites, ObjectId) {
     let mut b = AirBuilder::new();
@@ -63,8 +66,16 @@ fn required() -> FiniteRequest {
         .unwrap()
 }
 
+fn reconcile_fixture(
+    required: &FiniteRequest,
+    generated: &FiniteRequest,
+    response: &FiniteResponse,
+) -> Result<Reconciliation, Refusal> {
+    reconcile(required, generated, response, FIXTURE_BYTES, FIXTURE_DEPTH)
+}
+
 fn responses(request: &FiniteRequest) -> FiniteResponse {
-    let bytes = request.encode(MAX_BYTES, MAX_DEPTH).unwrap();
+    let bytes = request.encode(FIXTURE_BYTES, FIXTURE_DEPTH).unwrap();
     let answers = request
         .required
         .iter()
@@ -107,11 +118,13 @@ fn ordered_links_expand_in_source_then_declaration_order() {
         [(0, 0), (0, 1), (1, 0), (1, 1), (0, 0), (0, 1)]
     );
     assert!(matches!(request.required[4].site, ClaimSite::Boundary(_)));
-    let bytes = request.encode(MAX_BYTES, MAX_DEPTH).unwrap();
-    let generated = FiniteRequest::decode(&bytes, MAX_BYTES, MAX_DEPTH).unwrap();
-    let bytes = responses(&generated).encode(MAX_BYTES, MAX_DEPTH).unwrap();
-    let response = FiniteResponse::decode(&bytes, MAX_BYTES, MAX_DEPTH).unwrap();
-    let report = reconcile(&request, &generated, &response).unwrap();
+    let bytes = request.encode(FIXTURE_BYTES, FIXTURE_DEPTH).unwrap();
+    let generated = FiniteRequest::decode(&bytes, FIXTURE_BYTES, FIXTURE_DEPTH).unwrap();
+    let bytes = responses(&generated)
+        .encode(FIXTURE_BYTES, FIXTURE_DEPTH)
+        .unwrap();
+    let response = FiniteResponse::decode(&bytes, FIXTURE_BYTES, FIXTURE_DEPTH).unwrap();
+    let report = reconcile_fixture(&request, &generated, &response).unwrap();
     assert_eq!(report.generated, [SlotStatus::Match; 6]);
     assert_eq!(report.answers, [SlotStatus::Match; 6]);
     assert_eq!(response.answers[0].answer.result, CheckResult::Unverified);
@@ -180,11 +193,11 @@ fn missing_duplicate_surplus_and_reordered_uses_on_both_sides() {
             Match => unreachable!(),
         }
         let mut response = responses(&generated);
-        let report = reconcile(&expected, &generated, &response).unwrap();
+        let report = reconcile_fixture(&expected, &generated, &response).unwrap();
         assert_eq!(report.generated[index], status);
         assert_eq!(report.answers[index], status);
         response.request = responses(&expected).request;
-        let report = reconcile(&expected, &expected, &response).unwrap();
+        let report = reconcile_fixture(&expected, &expected, &response).unwrap();
         assert_eq!(report.generated, [Match; 6]);
         assert_eq!(report.answers[index], status);
     }
@@ -208,14 +221,16 @@ fn every_slot_field_and_answer_claim_are_bound() {
             8 => slot.claim[0] = 9,
             _ => slot.applicability.clear(),
         }
-        let report = reconcile(&expected, &generated, &responses(&generated)).unwrap();
+        let report = reconcile_fixture(&expected, &generated, &responses(&generated)).unwrap();
         assert_eq!(report.generated[0], SlotStatus::WrongField);
         assert_eq!(report.answers[0], SlotStatus::WrongField);
     }
     let mut response = responses(&expected);
     response.answers[0].answer.claim[0] ^= 1;
     assert_eq!(
-        reconcile(&expected, &expected, &response).unwrap().answers[0],
+        reconcile_fixture(&expected, &expected, &response)
+            .unwrap()
+            .answers[0],
         SlotStatus::WrongField
     );
 }
@@ -226,13 +241,61 @@ fn request_and_design_must_match() {
     let mut generated = expected.clone();
     generated.design[0] ^= 1;
     assert_eq!(
-        reconcile(&expected, &generated, &responses(&generated)).unwrap_err(),
+        reconcile_fixture(&expected, &generated, &responses(&generated)).unwrap_err(),
         Refusal::Digest
     );
     let mut response = responses(&expected);
     response.request[0] ^= 1;
     assert_eq!(
-        reconcile(&expected, &expected, &response).unwrap_err(),
+        reconcile_fixture(&expected, &expected, &response).unwrap_err(),
         Refusal::Digest
+    );
+}
+
+#[test]
+fn caller_limits_bound_the_request_and_slot_keys() {
+    let request = required();
+    let response = responses(&request);
+    let size = request.encode(FIXTURE_BYTES, FIXTURE_DEPTH).unwrap().len();
+    let report = reconcile(&request, &request, &response, size, FIXTURE_DEPTH).unwrap();
+    assert_eq!(report.generated, [SlotStatus::Match; 6]);
+    assert_eq!(report.answers, [SlotStatus::Match; 6]);
+    assert_eq!(
+        reconcile(&request, &request, &response, size - 1, FIXTURE_DEPTH).unwrap_err(),
+        Refusal::Size
+    );
+    assert_eq!(
+        reconcile(&request, &request, &response, size, 1).unwrap_err(),
+        Refusal::Depth
+    );
+
+    // The generated request fits, but a missing slot needs a larger key.
+    let empty = FiniteRequest {
+        design: request.design,
+        required: vec![],
+    };
+    let empty_response = responses(&empty);
+    let empty_size = empty.encode(size, FIXTURE_DEPTH).unwrap().len();
+    assert_eq!(
+        reconcile(&request, &empty, &empty_response, empty_size, FIXTURE_DEPTH).unwrap_err(),
+        Refusal::Size
+    );
+    // A depth of two is enough for the empty request and its list.
+    empty.encode(size, 2).unwrap();
+    assert_eq!(
+        reconcile(&request, &empty, &empty_response, size, 2).unwrap_err(),
+        Refusal::Depth
+    );
+
+    // The same budget must reach surplus answer slots too.
+    let mut extra = response;
+    extra.request = empty_response.request;
+    assert_eq!(
+        reconcile(&empty, &empty, &extra, empty_size, FIXTURE_DEPTH).unwrap_err(),
+        Refusal::Size
+    );
+    assert_eq!(
+        reconcile(&empty, &empty, &extra, size, 2).unwrap_err(),
+        Refusal::Depth
     );
 }
