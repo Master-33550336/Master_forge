@@ -3,7 +3,7 @@ from copy import deepcopy
 import struct
 
 from examples import encode
-from schema import FIELDS, KINDS, LITERALS, PIN_REQUESTS, version, cases, frame
+from schema import FIELDS, KINDS, LITERALS, PIN_REQUESTS, version, cases, frame, parquet_id
 
 
 def walk(t, v, path='', site=None):
@@ -125,6 +125,23 @@ def local(t, obj):
 
 
 def refusals(t, positives):
+    if t == 'DataManifest':
+        row = positives[1]
+        obj = deepcopy(row['value'])
+        obj['shards'].append(dict(obj['shards'][0], elements=0, spans=[]))
+        yield dict(id=t + '.local.no_spans', record=t, source=row['id'], path=t + '.shards.1',
+                   reason='ShardWithoutSpans', hex=encode(t, obj).hex())
+    if t == 'ShardPlan':
+        for index, name, reason, change in [
+            (0, 'zero', 'ZeroShardLimit', dict(max_elements=0)),
+            (0, 'u16_profile', 'UnexpectedParquetProfile', dict(parquet_profile=parquet_id())),
+            (1, 'u32_profile', 'UnexpectedParquetProfile', dict(parquet_profile=parquet_id())),
+            (2, 'missing_profile', 'MissingParquetProfile', dict(parquet_profile=None)),
+            (2, 'wrong_profile', 'WrongParquetProfile', dict(parquet_profile='0x' + '00' * 32)),
+        ]:
+            row = positives[index]
+            yield dict(id=t + '.local.' + name, record=t, source=row['id'], path=t + '.' + next(iter(change)),
+                       reason=reason, hex=encode(t, dict(row['value'], **change)).hex())
     seen = set()
     for row in sorted(positives, key=lambda r: len(r['hex'])):
         value = row['value']

@@ -24,13 +24,25 @@ constraints and locality at dispatch and before release. Keep grants and
 contamination receipts outside the manifest identity.
 
 Before use the core requires the produced DataManifest's sources, transforms,
-framing, ordered_schema, normalization, supplied_order and validation.tolerance
-to equal the ManifestSpec inputs byte for byte. One source per revision and
-split. The worker recomputes counts and shards. Record supplied transforms
+framing, ordered_schema, normalization, supplied_order, validation.tolerance
+and shard_plan to equal the ManifestSpec inputs byte for byte. One source
+per revision and split. The worker recomputes counts and shards. Record supplied transforms
 in order, including version, implementation, settings and any tokenizer or
 encoder. The only registered decoding transform is csv→numeric/1, identified
 by its exact version text. Normalization@1 registers only identity. Refuse
 unknown recipes by name.
+
+## Shard plan
+
+Include the complete ShardPlan@1 in both records. Follow data/README.md
+for the checks and named refusals. Use a positive max_elements. Only
+Parquet takes a profile, the blob ID of ParquetProfile@1. Record data
+requires Parquet. U16 and U32 require matching numeric words, one token
+per element. Cut accepted rows in supplied order at exactly max_elements
+payload bytes for Parquet or tokens for U16 and U32. Keep offsets
+contiguous across a cut within a row. An empty row gets one zero-length
+span, in the next shard if the previous shard is full. Check each cut
+again from the agreed plan and spans before use.
 
 ## Framing and schema
 

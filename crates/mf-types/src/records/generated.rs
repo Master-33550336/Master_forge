@@ -577,7 +577,13 @@ alternatives!(Completeness,
     1 => Incomplete,
 );
 
-structure!(DataManifest, Some(DataManifest::NAME), 13,
+structure!(ShardPlan, Some(ShardPlan::NAME), 4,
+    representation: Representation,
+    max_elements: u64,
+    parquet_profile: Option<[u8; 32]>,
+);
+
+structure!(DataManifest, Some(DataManifest::NAME), 14,
     sources: NonEmpty<DataSource>,
     transforms: Vec<Transform>,
     shards: Vec<Shard>,
@@ -590,6 +596,7 @@ structure!(DataManifest, Some(DataManifest::NAME), 13,
     ordered_schema: [u8; 32],
     normalization: [u8; 32],
     supplied_order: [u8; 32],
+    shard_plan: ShardPlan,
 );
 
 structure!(ManifestGrant, Some(ManifestGrant::NAME), 5,
@@ -1475,7 +1482,7 @@ structure!(Purpose, Some(Purpose::NAME), 3,
     id: u64,
 );
 
-structure!(ManifestSpec, Some(ManifestSpec::NAME), 8,
+structure!(ManifestSpec, Some(ManifestSpec::NAME), 9,
     sources: NonEmpty<DataSource>,
     transforms: Vec<Transform>,
     framing: [u8; 32],
@@ -1483,6 +1490,7 @@ structure!(ManifestSpec, Some(ManifestSpec::NAME), 8,
     normalization: [u8; 32],
     supplied_order: [u8; 32],
     tolerance: Fraction,
+    shard_plan: ShardPlan,
 );
 
 structure!(Framing, Some(Framing::NAME), 2,
@@ -2035,6 +2043,7 @@ messages!(
     CompilePlan => COMPILE_SCHEMA,
     CompileResult => COMPILE_SCHEMA,
     CutManifest => CUTS_SCHEMA,
+    ShardPlan => DATA_SCHEMA,
     DataManifest => DATA_SCHEMA,
     ManifestGrant => DATA_SCHEMA,
     OpenStream => DATA_SCHEMA,

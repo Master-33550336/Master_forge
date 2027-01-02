@@ -5,7 +5,7 @@ from itertools import cycle
 import struct
 
 from policy import DEFINITIONS
-from schema import FAMILY, FIELDS, KINDS, LITERALS, PIN_REQUESTS, blob_id, version, cases, digest, frame
+from schema import FAMILY, FIELDS, KINDS, LITERALS, PIN_REQUESTS, blob_id, version, cases, digest, frame, parquet_id
 
 
 def encode(t, value, path='', replace=None):
@@ -103,9 +103,16 @@ def pin_requests(t):
     return rows
 
 
+def plan(kind, limit):
+    return dict(representation=[kind], max_elements=limit,
+                parquet_profile=parquet_id() if kind == 'Parquet' else None)
+
+
 def samples(t, hashes, path):
     if t in PIN_REQUESTS:
         return pin_requests(t)
+    if t == 'ShardPlan':
+        return [plan('U16', 4), plan('U32', 7), plan('Parquet', 7)]
     if FAMILY.get(t) == 'recipe.toml':
         special = recipe_samples(t, path)
         if special is not None:
@@ -162,6 +169,23 @@ def samples(t, hashes, path):
     rows = []
     for _ in range(length):
         obj = {name: next(stream) for name, stream in streams.items()}
+        if t == 'DataManifest':
+            # Seven single-element rows, or the empty input for decoding only.
+            layout = obj['shard_plan']
+            source = obj['sources'][0]
+            width = 4 if layout['representation'] == ['U32'] else 2
+            n = 0
+            for shard in obj['shards']:
+                count = min(layout['max_elements'], 7 - n)
+                spans = []
+                for offset in range(count):
+                    occurrence = dict(revision=source['revision'], split=source['split'], ordinal=n)
+                    spans.append(dict(occurrence=occurrence, raw_start=n * width, raw_end=(n + 1) * width,
+                                      record_offset=0, shard_offset=offset, length=1))
+                    n += 1
+                shard.update(representation=layout['representation'], elements=count, spans=spans)
+            if not obj['shards']:
+                obj['validation'] = dict(obj['validation'], accepted=0, framed=0)
         if t == 'ManifestSpec':
             obj['tolerance'] = dict(numerator=0, denominator=1)
             for source in obj['sources']:

@@ -1,13 +1,13 @@
 version = 1
 
-# README digest = 5e75411ceceb7b16521eb6474c0e924bfea43839f18995e9a16b4686db69d1e8
+# README digest = 3158bd3e990644277be3a1d1f64ca088ee2fd1d43c2d115cd6cf5858cc4b108c
 # See recipe/README.md. QuarantineShard has the wire name Quarantine@1.
 # The unversioned Quarantine tuple in data.toml holds its blob ID.
 [record]
 Purpose = "text:text id:u64"
 ManifestSpec = """
 sources:+DataSource transforms:*Transform framing:digest ordered_schema:digest
-normalization:digest supplied_order:digest tolerance:Fraction"""
+normalization:digest supplied_order:digest tolerance:Fraction shard_plan:ShardPlan"""
 Framing = "kind:FrameKind"
 OrderedSchema = "kind:SchemaKind"
 Normalization = "transform:text"

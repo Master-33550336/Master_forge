@@ -273,6 +273,11 @@ fn manifest_spec_requires_a_valid_explicit_tolerance() {
         ordered_schema: [6; 32],
         normalization: [7; 32],
         supplied_order: [8; 32],
+        shard_plan: ShardPlan {
+            representation: Representation::U16,
+            max_elements: 3,
+            parquet_profile: None,
+        },
         tolerance: Fraction {
             numerator: 0,
             denominator: 1,
@@ -287,9 +292,10 @@ fn manifest_spec_requires_a_valid_explicit_tolerance() {
         };
         assert_eq!(spec.encode(1024, 16), Err(Reason::Malformed));
         let mut invalid = bytes.clone();
-        let n = invalid.len();
+        // Tolerance precedes the length and bytes of the nested plan.
+        let n = invalid.len() - 8 - spec.shard_plan.encode(1024, 16).unwrap().len();
         invalid[n - 24..n - 16].copy_from_slice(&numerator.to_le_bytes());
-        invalid[n - 8..].copy_from_slice(&denominator.to_le_bytes());
+        invalid[n - 8..n].copy_from_slice(&denominator.to_le_bytes());
         assert_eq!(
             ManifestSpec::decode(&invalid, 1024, 16),
             Err(Reason::Malformed)

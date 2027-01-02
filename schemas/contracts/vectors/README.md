@@ -209,3 +209,28 @@ The manifest IDs are opaque fixtures. These checks do not admit manifests.
   zero-based ordinals in the same revision and split as the text rows.
   `token_count` checks only the payload byte count against the encoded
   shard's elements and word width, including multiplication overflow.
+
+## shard-plan-admission.jsonl
+
+Run only the named check. Compare the result with `disposition`. A named
+error means refusal. Hex fields hold the complete bytes of the named type.
+The recipe examples above still vary the same seven inputs. Their eighth
+shared input, ShardPlan, is equal there and tested separately here.
+
+* `profile` names a changed ParquetProfile row in negative.jsonl. Hash
+  its bytes as a blob. Only that ID changes in the Parquet plan. Reading
+  the plan must fail with WrongParquetProfile.
+* `bare_shard` checks the Shard tuple alone. Its empty list of spans
+  can be encoded. A manifest with that shard fails with ShardWithoutSpans.
+* `shard_plan` gives ManifestSpec, DataManifest, OrderedSchema and the
+  accepted rows in supplied order. Read both records, including their plans
+  and the manifest cuts. At admission compare the plans first, then check
+  the schema and rows. `expected.stage` says where the check ends. Only
+  one profile ID is valid for Parquet, so a profile-only change fails
+  during decoding. The limit and representation can differ between two
+  valid plans even when the actual cuts are the same.
+* Measure row lengths and offsets in tokens for U16 and U32, in normalized
+  bytes for Parquet. Raw ranges use source bytes. An empty row has one span
+  even when it starts a new shard. The source, stored shards and other
+  external objects have opaque IDs here. These cases test the metadata
+  only and do not authorize publication.
