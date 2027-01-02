@@ -8,6 +8,7 @@ from pathlib import Path
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from adoption import adoptions
 from audit import audit, check_refusals, fields, require
 from delivery import admission
 from examples import encode, identity, samples
@@ -95,6 +96,9 @@ def main():
     definition = (policy / 'definition.toml').read_bytes()
     schema = digest('w1 contracts/1 schema', (BASE / 'README.md').read_bytes(), definition)
     check_digests(policy, {'definition.toml': schema})
+    pin = digest('w1 contracts/1 schema', (BASE / 'adoption/README.md').read_bytes())
+    require(f'# README digest = {pin.hex()}' in (BASE / 'adoption.toml').read_text().splitlines(),
+            'adoption README digest')
     ids = policies(schema)
     positive, negative = generate(hashes)
     require(len({r['id'] for r in positive + negative}) == len(positive + negative), 'duplicate id')
@@ -104,6 +108,8 @@ def main():
     check_requests(positive)
     audit(positive, negative, encode)
     check_refusals(negative)
+    adoption = list(adoptions(positive))
+    require(len({r['case'] for r in adoption}) == len(adoption) == 29, 'adoption cases')
     delivery = list(admission(hashes))
     require(len(delivery) == len({r['case'] for r in delivery}) == 18, 'delivery cases')
     cases = list(recipes())
@@ -112,7 +118,7 @@ def main():
     shard_cases = list(shards())
     require(len({r['case'] for r in shard_cases}) == len(shard_cases) == 48, 'shard cases')
     directory = BASE / 'vectors'
-    for name, rows in [('positive', positive), ('negative', negative),
+    for name, rows in [('adoption-admission', adoption), ('positive', positive), ('negative', negative),
                        ('shard-admission', shard_cases), ('recipe-admission', cases),
                        ('delivery-admission', delivery), ('policy-id', ids)]:
         path = directory / (name + '.jsonl')
@@ -123,7 +129,7 @@ def main():
         if not path.exists() or path.read_bytes() != data.encode():
             raise SystemExit(f'Check {path.name} against regenerated vectors.')
     print(f'{len(hashes)} family digests + 1 policy digest, {len({r["record"] for r in positive})} records, '
-          f'{len(positive)} positive, {len(negative)} negative, '
+          f'{len(positive)} positive, {len(negative)} negative, {len(adoption)} adoption cases, '
           f'{len(shard_cases)} shard cases, {len(cases)} recipe cases, '
           f'{len(delivery)} delivery cases, {len(ids)} policy IDs')
 

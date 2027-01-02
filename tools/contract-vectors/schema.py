@@ -28,7 +28,9 @@ for filename, data in FILES.items():
 
 
 def version(t):
-    return b'Quarantine@1' if t == 'QuarantineShard' else (t + '@1').encode()
+    aliases = {'PreviewRecord': 'Preview', 'ConsentRecord': 'Consent',
+               'QuarantineShard': 'Quarantine'}
+    return (aliases.get(t, t) + '@1').encode()
 
 
 def cases(t):

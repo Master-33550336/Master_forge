@@ -1,6 +1,10 @@
 //! Typed contract data. Encoding checks local structure only. Resolve references,
 //! check authority and re-evaluate policy separately before use.
 //! Regenerate declarations with `python3 crates/mf-types/generate_records.py --write`.
+mod adoption;
+pub use adoption::{AdoptionError, DirectoryObservation};
+#[cfg(test)]
+mod adoption_vectors;
 mod codec;
 mod recipe;
 pub use recipe::RecipeError;
@@ -172,8 +176,14 @@ macro_rules! alternatives {
     (@payload $w:ident,$d:ident) => { $w.count(0) };
 }
 
-// The unversioned Quarantine tuple already names the reference.
+// Standalone versioned records share names with existing nested tuples.
 macro_rules! wire_name {
+    (PreviewRecord) => {
+        "Preview@1"
+    };
+    (ConsentRecord) => {
+        "Consent@1"
+    };
     (QuarantineShard) => {
         "Quarantine@1"
     };
@@ -319,3 +329,6 @@ impl Program {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod adoption_tests;
