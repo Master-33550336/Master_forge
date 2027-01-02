@@ -113,6 +113,15 @@ impl<'a> Question<'a> {
             Goal::Contract(_, part) => part,
         }
     }
+    /// Count legal inputs, not the width of the containing interval.
+    /// The validated progression is nonempty with a positive step.
+    pub(crate) fn small_lengths(&self) -> Option<(&Pipeline, usize)> {
+        let Goal::Length(p) = self.goal else {
+            return None;
+        };
+        let steps = (p.last? - p.first) / p.step;
+        (steps < 1_000_000).then(|| (p, steps as usize + 1))
+    }
     pub(super) fn arity(&self) -> usize {
         match self.goal {
             Goal::Width(s, ..) => s.lengths.len(),
