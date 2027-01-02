@@ -1,0 +1,15 @@
+name = "archcalc"
+version = "0.1.0"
+defaultTargets = ["ArchCalc", "ArchCalcTests", "ProofAudit", "ProofAuditTests"]
+
+[[lean_lib]]
+name = "ArchCalc"
+
+[[lean_lib]]
+name = "ArchCalcTests"
+
+[[lean_lib]]
+name = "ProofAudit"
+
+[[lean_lib]]
+name = "ProofAuditTests"

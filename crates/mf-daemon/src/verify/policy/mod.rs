@@ -264,7 +264,7 @@ fn admits(
     }
 }
 
-fn qualifies(p: Preset, rule: Rule, mode: Mode, o: &Obligation) -> Result<(), String> {
+fn qualifies(p: Preset, rule: Rule, mode: Mode, o: &Obligation) -> Result<Evidence, String> {
     let mut errors = std::collections::BTreeSet::new();
     for r in o.receipts() {
         // Attempt history supplies the current interruption, independently of old reports.
@@ -275,7 +275,7 @@ fn qualifies(p: Preset, rule: Rule, mode: Mode, o: &Obligation) -> Result<(), St
             continue;
         }
         match admits(p, rule, o.class(), mode, r) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(r.evidence()),
             Err(reason) => {
                 errors.insert(reason);
             }
@@ -392,14 +392,26 @@ pub fn explain(p: Preset, g: &ObligationGraph, request: Request, id: &str) -> Ou
         remedy(Reason::SufficientConditionFailed).into()
     } else if o.state() == &State::Disproven {
         "Refuted claim. Review the checked counterexample.".into()
-    } else if let Err(reason) = qualifies(p, rule, request.mode, o) {
-        reason
     } else {
-        return Outcome {
-            decision: Decision::Allow,
-            satisfied: true,
-            reason: "Matching evidence".into(),
-        };
+        match qualifies(p, rule, request.mode, o) {
+            Err(reason) => reason,
+            Ok(evidence) => {
+                const SCOPE: &str = match std::str::from_utf8(mf_types::records::ProofScope::BYTES)
+                {
+                    Ok(text) => text,
+                    Err(_) => panic!("The proof scope must be UTF-8"),
+                };
+                return Outcome {
+                    decision: Decision::Allow,
+                    satisfied: true,
+                    reason: if matches!(evidence, Evidence::Kernel { .. }) {
+                        format!("This proof covers {SCOPE}.")
+                    } else {
+                        "Matching evidence".into()
+                    },
+                };
+            }
+        }
     };
     Outcome {
         decision: if matches!(req, Requirement::Required(_)) {

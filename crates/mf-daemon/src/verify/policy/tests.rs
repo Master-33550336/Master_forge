@@ -1017,3 +1017,63 @@ fn a_class_without_a_check_is_reported() {
         assert_eq!(vote(&g, Train), train);
     }
 }
+
+#[test]
+fn finite_compile_and_training_keep_separate_requirements_without_the_judge() {
+    for preset in [Balanced, Strict] {
+        let mut graph = sample(preset);
+        put(&mut graph, "x/shape", State::Proven, Evidence::Enumeration);
+        let expected = if preset == Balanced {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        };
+        assert_eq!(vote(&graph, Compile), expected);
+        let training = gate(
+            preset,
+            &graph,
+            Request {
+                action: Train,
+                mode: Mode::Researcher,
+            },
+        );
+        assert_eq!(training.decision, Decision::Deny);
+        assert_eq!(
+            training.outcomes["x.out/causality"].decision,
+            Decision::Deny
+        );
+        assert!(!training.outcomes["x.out/causality"].satisfied);
+        assert_eq!(training.outcomes["x/shape"].decision, expected);
+    }
+}
+
+#[test]
+fn only_the_matching_kernel_evidence_displays_the_ideal_model_limit() {
+    let mut g = sample(Balanced);
+    put(&mut g, "x/shape", State::Proven, Evidence::Enumeration);
+    put(
+        &mut g,
+        "x.out/causality",
+        State::Proven,
+        Evidence::Kernel {
+            g1_to_g4: true,
+            six_kernels: false,
+            workload: false,
+            numerical: false,
+        },
+    );
+    let report = gate(
+        Balanced,
+        &g,
+        Request {
+            action: Execute,
+            mode: Mode::Researcher,
+        },
+    );
+    let proof = &report.outcomes["x.out/causality"];
+    let finite = &report.outcomes["x/shape"];
+    assert!(proof.satisfied && finite.satisfied);
+    let scope = std::str::from_utf8(mf_types::records::ProofScope::BYTES).unwrap();
+    assert!(proof.reason.contains(scope), "{}", proof.reason);
+    assert!(!finite.reason.contains(scope));
+}
