@@ -11,7 +11,7 @@ if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from schema import BASE, digest
-from rust_fixture_lexer import lex
+from rust_fixture_lexer import Token, lex
 
 ROOT = BASE / 'rust'
 
@@ -207,11 +207,31 @@ class RustGrammar(unittest.TestCase):
             self.assertEqual(token.byte, offset)
             offset += len(token.text.encode())
 
+    def test_path_diagnostics(self):
+        for expr, reason in [
+            ('crate::math::one!()', 'Macro'), ('support!()', 'Macro'),
+            ('W::bits32::other()', 'SupportCall'), ('v0!()', 'Macro'),
+            ('Ok!()', 'Macro'), ('W::bits32::other!()', 'Macro'),
+            ('support::add::extra::nested()', 'SupportCall'),
+            ('::crate::nested::r#match![]', 'Macro'), ('::W::bits32()', 'SupportCall'),
+            ('cfg!()', 'ConditionalCompilation'), ('libc::getpid()', 'ForeignCall'),
+        ]:
+            for pattern in ['let v0: u32 = {};', 'let v0: W::F32 = W::bits32({});',
+                            '{};', 'if {} {{', 'Ok(({},))']:
+                with self.subTest(expr=expr, pattern=pattern):
+                    self.assert_body_error(pattern.format(expr), reason, expr)
+        self.assert_body_error('let v1: u32 = crate::math::one!();', 'UnresolvedName', 'v1')
+        self.assert_body_error('let v0: u32 = W::/*x*/bits32!();', 'Interpolation', '/*x*/')
+
     def test_token_boundaries(self):
         rules = patterns(self.grammar)
         edits = [('// text', 'Interpolation'), ('/* x */', 'Interpolation'),
                  ('r#"foo"#', 'Interpolation'), ('b"text"', 'Interpolation'),
                  ('1u32', 'Literal')]
+
+        paths = [('crate::math::one!()', 'Macro'), ('support!()', 'Macro'),
+                 ('W::bits32::other()', 'SupportCall'), ('Ok!()', 'Macro'),
+                 ('v0::nested::name!()', 'Macro'), ('support::add::a::b()', 'SupportCall')]
 
         def verify(tokens, expected):
             with self.assertRaises(Refusal) as caught:
@@ -219,7 +239,7 @@ class RustGrammar(unittest.TestCase):
             self.assertEqual((str(caught.exception), caught.exception.position), expected,
                              (row['name'], offset, fragment))
 
-        boundaries = merges = 0
+        boundaries = merges = path_merges = 0
         for line in (BASE / 'vectors/rust-template.jsonl').read_bytes().splitlines():
             row = json.loads(line)
             if row['disposition'] != 'accepted':
@@ -232,6 +252,16 @@ class RustGrammar(unittest.TestCase):
                 boundaries += 1
                 offset = token.byte
                 left, right = source[:offset], source[offset:]
+                # The inserted path may extend a path on the left, form
+                # a longer identifier, or become a suffix on a word.
+                prefix = re.search(r'\w+(?:::\w+)*(?:::)?\Z', left)
+                for fragment, reason in paths:
+                    expected = (reason, offset)
+                    if prefix:
+                        path_merges += 1
+                        expected = ('Literal' if prefix[0][0].isdigit() else reason, prefix.start())
+                        verify(lex(left + ' ' + fragment + ' ' + right), (reason, offset + 1))
+                    verify(lex(left + fragment + right), expected)
                 for fragment, reason in edits:
                     actual = lex(left + fragment + right)
                     expected = (reason, offset)
@@ -245,6 +275,7 @@ class RustGrammar(unittest.TestCase):
                         verify(lex(left + ' ' + fragment + ' ' + right), (reason, offset + 1))
                     verify(actual, expected)
         self.assertEqual((boundaries, merges), (4151, 11811))
+        self.assertEqual(path_merges, 9438)
 
     def merged_left(self, source, tokens, i, actual):
         """Expected error from the original role of a now misspelled token."""
@@ -390,12 +421,46 @@ TOKEN_REFUSAL = {
     'number': 'Literal', 'char': 'Literal',
     'lifetime': 'Unsupported', 'raw_ident': 'Unsupported', 'bom': 'Unsupported',
     'shebang': 'Unsupported',
+    'cfg_macro': 'ConditionalCompilation', 'macro': 'Macro',
+    'foreign': 'ForeignCall', 'unlisted': 'SupportCall',
 }
 KEYWORD_REFUSAL = {
     'mod': 'ExtraModule', 'as': 'UncheckedCast', 'extern': 'ForeignCall',
     'unsafe': 'Unsafe', '$': 'Interpolation',
     **dict.fromkeys('fn use type static const struct enum trait impl union'.split(), 'ExtraItem'),
 }
+
+
+def classify_paths(tokens, calls):
+    """Keep a forbidden invocation together, without raising past an earlier error."""
+    i = 0
+    while i < len(tokens):
+        first = tokens[i]
+        start = i + (first.text == '::')
+        if tokens[start].kind not in ('ident', 'raw_ident'):
+            yield first
+            i += 1
+            continue
+        end = start + 1
+        while tokens[end].text == '::' and tokens[end + 1].kind in ('ident', 'raw_ident'):
+            end += 2
+        # Classify before a prefix like Ok, v0 or W::bits32 can be consumed.
+        # Comments and literals interrupt a path and remain separate tokens.
+        if tokens[end].text == '!':
+            end += 1
+            name = ''.join(t.text for t in tokens[i:end])
+            kind = 'cfg_macro' if name == 'cfg!' else 'macro'
+            yield Token(kind, name, first.byte)
+        elif end > i + 1 and tokens[end].text == '(':
+            name = ''.join(t.text for t in tokens[i:end])
+            if name in calls:
+                yield from tokens[i:end]
+            else:
+                kind = 'foreign' if first.text == 'libc' else 'unlisted'
+                yield Token(kind, name, first.byte)
+        else:
+            yield from tokens[i:end]
+        i = end
 
 
 class Cursor:
@@ -433,14 +498,11 @@ class Cursor:
                 token = following
         reason = TOKEN_REFUSAL.get(token.kind) or KEYWORD_REFUSAL.get(token.text)
         if not reason:
-            rest = [t.text for t in self.tokens[self.i:self.i + 5]]
-            if rest[:3] in (['#', '[', 'cfg'], ['#', '[', 'cfg_attr']) or rest[:2] == ['cfg', '!']:
+            rest = [t.text for t in self.tokens[self.i:self.i + 3]]
+            if rest[:3] in (['#', '[', 'cfg'], ['#', '[', 'cfg_attr']):
                 reason = 'ConditionalCompilation'
             elif rest[:2] == ['libc', '::']:
                 reason = 'ForeignCall'
-            elif token.kind == 'ident' and (rest[1:2] == ['!'] or
-                                             (rest[1:2] == ['::'] and rest[3:4] == ['!'])):
-                reason = 'Macro'
             elif self.at('pub') and rest[1:2] == [' '] and len(rest) > 2:
                 reason = KEYWORD_REFUSAL.get(rest[2])
         raise Refusal(reason or fallback, token.byte)
@@ -451,6 +513,7 @@ def check_fixture(source, grammar, rules):
 
 
 def check_tokens(tokens, grammar, rules):
+    tokens = list(classify_paths(tokens, grammar['call']))
     stream = Cursor(tokens)
     expect = stream.expect
     at = stream.at
@@ -511,8 +574,6 @@ def check_tokens(tokens, grammar, rules):
         if stream.token.kind != 'ident':
             stream.reject('SupportCall')
         name = namespace + '::' + stream.take().text
-        if at('!'):
-            raise Refusal('Macro', start)
         require(name in grammar['call'], start, 'SupportCall')
         spec = grammar['call'][name]
         result = spec['result']
