@@ -25,16 +25,18 @@ fn calls(commands: &Commands, attempt: u64) -> [Call; 2] {
     ]
 }
 
-fn payload(
+fn reply_length(
     output: &Output,
     attempt: u64,
     calls: &[Call],
     budget: usize,
-) -> Result<Vec<u8>, SearchIssue> {
+) -> Result<usize, SearchIssue> {
+    if !output.matches_calls(attempt, calls) {
+        return Err(SearchIssue::WrongReply);
+    }
     let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS])
         .map_err(|_| SearchIssue::WrongReply)?;
     let mut stream = output.raw();
-    let mut bytes = Vec::new();
     while let Some(frame) = codec
         .receive(&mut stream)
         .map_err(|_| SearchIssue::WrongReply)?
@@ -42,20 +44,17 @@ fn payload(
         match frame.body {
             Message::Capture(c)
                 if c.refusal.is_none() && c.outputs.is_empty() && c.state.is_empty() => {}
-            Message::Chunk(c) if c.name() == "reply" => {
-                if c.data().len() > budget - bytes.len() {
+            Message::Final(f) if f.outputs.len() == 1 && f.outputs[0].name() == "reply" => {
+                let length = f.outputs[0].length();
+                if length > budget as u64 {
                     return Err(SearchIssue::Budget(Meter::OutputBytes));
                 }
-                bytes.extend_from_slice(c.data());
+                return Ok(length as usize);
             }
-            Message::Final(f) if f.outputs.len() == 1 && f.outputs[0].name() == "reply" => (),
             _ => return Err(SearchIssue::WrongReply),
         }
     }
-    if !output.matches_calls(attempt, calls) {
-        return Err(SearchIssue::WrongReply);
-    }
-    Ok(bytes)
+    Err(SearchIssue::WrongReply)
 }
 
 pub(super) fn solve(
@@ -76,13 +75,22 @@ pub(super) fn solve(
         .ok_or(SearchIssue::WrongReply)?;
     let calls = calls(&commands, attempt);
     limits.check_time()?;
-    let output = run(engine, &commands, &calls, limits.deadline)?;
+    let mut output = run(engine, &commands, &calls, limits.deadline)?;
     limits.check_time()?;
     let budget = limits.reply_bytes.min(mf_wire::MAX_BYTES);
-    let raw = payload(&output, attempt, &calls, budget)?;
+    let length = reply_length(&output, attempt, &calls, budget)?;
+    let (_, staged) = output
+        .staged("reply")
+        .map_err(|_| SearchIssue::WrongReply)?;
     limits.check_time()?;
     let answer = q
-        .read(&raw, limits.enumeration_points, budget)
+        .read_stream(
+            std::io::BufReader::new(staged),
+            length,
+            limits.enumeration_points,
+            budget,
+            mf_wire::MAX_PART_BYTES,
+        )
         .map_err(SearchIssue::Replay)?;
     limits.check_time()?;
     match answer {

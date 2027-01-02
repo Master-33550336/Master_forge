@@ -513,7 +513,7 @@ fn deletion_rechecks_just_the_core_against_the_laws() {
     assert!(minimal_core(&q, raw, 4, until, |_, _| Ok(b"unknown".to_vec())).is_err());
 }
 
-fn output(calls: &[Call; 2], bytes: &[u8]) -> Output {
+fn frames(calls: &[Call; 2], bytes: &[u8]) -> Vec<u8> {
     use mf_types::{ObjectType, RequestId};
     use mf_wire::{
         Codec, Frame, Message,
@@ -565,8 +565,12 @@ fn output(calls: &[Call; 2], bytes: &[u8]) -> Output {
         }],
         reason: None,
     }));
+    raw
+}
+
+fn output(calls: &[Call; 2], bytes: &[u8]) -> Output {
     let mut output = Output::default();
-    output.append(&raw);
+    output.append(&frames(calls, bytes));
     output
 }
 
@@ -654,7 +658,7 @@ fn a_fenced_or_changed_answer_is_never_read_as_a_decision() {
             if fenced {
                 answer.fence();
             } else {
-                let mut raw = answer.raw().to_owned();
+                let mut raw = frames(calls, b"unsat");
                 let i = raw.windows(5).position(|w| w == b"unsat").unwrap();
                 raw[i..i + 5].copy_from_slice(b"sat  ");
                 answer = Output::default();
@@ -674,4 +678,22 @@ fn a_fenced_or_changed_answer_is_never_read_as_a_decision() {
         );
         assert_eq!(report.primary(), &Err(SearchIssue::WrongReply));
     }
+}
+
+#[test]
+fn read_the_verified_reply_across_chunks_within_the_total_budget() {
+    let p = length(None);
+    let q = check_lengths(&p).unwrap();
+    let mut bytes = vec![b' '; mf_wire::MAX_PART_BYTES - 2];
+    bytes.extend_from_slice(b"unknown\n(:reason-unknown timeout)");
+    let mut budget = limits();
+    budget.reply_bytes = bytes.len();
+    let report = search(&q, Preset::Balanced, budget, |_, _, _| Ok(bytes.clone()));
+    assert_eq!(report.primary(), &Err(SearchIssue::Timeout));
+    budget.reply_bytes -= 1;
+    let short = search(&q, Preset::Balanced, budget, |_, _, _| Ok(bytes.clone()));
+    assert_eq!(
+        short.primary(),
+        &Err(SearchIssue::Budget(Meter::OutputBytes))
+    );
 }

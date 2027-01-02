@@ -208,15 +208,17 @@ impl<'a> Question<'a> {
     }
     /// Replay sat replies, including all output choices for a finite
     /// no-output counterexample. No raw solver result can grant a status.
-    pub(crate) fn read(
+    pub(crate) fn read_stream(
         &self,
-        reply: &[u8],
+        reply: impl std::io::BufRead,
+        length: usize,
         output_budget: usize,
         reply_bytes: usize,
+        token_bytes: usize,
     ) -> Result<Answer, Error> {
-        let mut input = Model::new(reply, reply_bytes)?;
+        let mut input = Model::new(reply, length, reply_bytes, token_bytes)?;
         let part = self.purpose();
-        let answer = match input.token() {
+        let answer = match input.token()?.as_str() {
             "sat" => {
                 let values = input.values(self.arity(), matches!(self.goal, Goal::Contract(..)))?;
                 input.expect("")?;
@@ -228,7 +230,7 @@ impl<'a> Question<'a> {
                 if part == Purpose::Width {
                     input.expect("(")?;
                     loop {
-                        let label = input.token();
+                        let label = input.token()?;
                         if label == ")" {
                             break;
                         }

@@ -4,6 +4,17 @@ use mf_air::v3_types::{
     Range,
 };
 
+impl Question<'_> {
+    fn read(
+        &self,
+        reply: &[u8],
+        output_budget: usize,
+        reply_bytes: usize,
+    ) -> Result<Answer, ReplayError> {
+        self.read_stream(reply, reply.len(), output_budget, reply_bytes, reply_bytes)
+    }
+}
+
 fn open(n: i64) -> Length {
     Length::Open(Some(Range {
         low: Num(1),
@@ -558,4 +569,29 @@ fn a_product_cannot_borrow_a_bound_from_a_deleted_site() {
         assert!(script.check.contains("(mod d0 2)"));
         assert!(script.check.contains("(* d"));
     }
+}
+
+#[test]
+fn replay_can_split_each_token_and_refuses_a_short_stream() {
+    use std::io::BufReader;
+    let p = pipeline();
+    let q = check_lengths(&p).unwrap();
+    let raw = b"sat ((d0 5))";
+    for size in 1..=raw.len() {
+        let reader = BufReader::with_capacity(size, raw.as_slice());
+        assert_eq!(
+            q.read_stream(reader, raw.len(), 0, raw.len(), raw.len())
+                .unwrap(),
+            Answer::Candidate(Purpose::LengthViolation, vec![5])
+        );
+    }
+    assert_eq!(
+        q.read_stream(raw.as_slice(), raw.len() + 1, 0, 4096, 4096),
+        Err(ReplayError::Malformed)
+    );
+    let large = b"unknown (:reason-unknown \"a reason that is too large\")";
+    assert_eq!(
+        q.read_stream(large.as_slice(), large.len(), 0, 4096, 16),
+        Err(ReplayError::Budget)
+    );
 }

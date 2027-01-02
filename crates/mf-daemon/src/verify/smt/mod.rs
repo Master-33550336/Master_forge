@@ -119,7 +119,7 @@ pub fn replay_reply<'a>(
     reply: &[u8],
     reply_bytes: usize,
 ) -> Result<WidthWitness<'a>, ReplayError> {
-    let mut input = Model::new(reply, reply_bytes)?;
+    let mut input = Model::new(reply, reply.len(), reply_bytes, reply_bytes)?;
     // A get-value request requires at least one term. Ground checks go
     // through direct evaluation, without asking for an empty substitution.
     if scope.lengths.is_empty() {
@@ -132,31 +132,98 @@ pub fn replay_reply<'a>(
     Ok(WidthWitness { scope, values })
 }
 
-struct Model<'a>(&'a str);
+// Consume the supervisor's verified stream a token at a time. A token
+// may cross any number of read boundaries, including inside a numeral.
+struct Model<R> {
+    reader: std::io::Take<R>,
+    token_bytes: usize,
+}
 
-impl<'a> Model<'a> {
-    fn new(bytes: &'a [u8], budget: usize) -> Result<Self, ReplayError> {
-        if bytes.len() > budget {
+impl<R: std::io::BufRead> Model<R> {
+    fn new(
+        reader: R,
+        length: usize,
+        budget: usize,
+        token_bytes: usize,
+    ) -> Result<Self, ReplayError> {
+        if length > budget {
             return Err(ReplayError::Budget);
         }
-        Ok(Self(
-            std::str::from_utf8(bytes).map_err(|_| ReplayError::Malformed)?,
-        ))
+        Ok(Self {
+            reader: reader.take(length as u64),
+            token_bytes,
+        })
+    }
+
+    fn peek(&mut self) -> Result<Option<u8>, ReplayError> {
+        use std::io::BufRead;
+        let next = self
+            .reader
+            .fill_buf()
+            .map_err(|_| ReplayError::Malformed)?
+            .first()
+            .copied();
+        if next.is_none() && self.reader.limit() != 0 {
+            return Err(ReplayError::Malformed);
+        }
+        Ok(next)
+    }
+
+    fn space(&mut self) -> Result<(), ReplayError> {
+        use std::io::BufRead;
+        loop {
+            let buf = self.reader.fill_buf().map_err(|_| ReplayError::Malformed)?;
+            let n = buf
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                .count();
+            if n == 0 {
+                return Ok(());
+            }
+            self.reader.consume(n);
+        }
+    }
+
+    fn token(&mut self) -> Result<String, ReplayError> {
+        use std::io::BufRead;
+        self.space()?;
+        let Some(first) = self.peek()? else {
+            return Ok(String::new());
+        };
+        if matches!(first, b'(' | b')') {
+            self.reader.consume(1);
+            return Ok(char::from(first).to_string());
+        }
+        let quoted = first == b'"';
+        let mut bytes = Vec::new();
+        while let Some(b) = self.peek()? {
+            if !quoted && matches!(b, b'(' | b')' | b' ' | b'\t' | b'\r' | b'\n') {
+                break;
+            }
+            if bytes.len() >= self.token_bytes {
+                return Err(ReplayError::Budget);
+            }
+            bytes.push(b);
+            self.reader.consume(1);
+            if quoted && bytes.len() > 1 && b == b'"' {
+                break;
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| ReplayError::Malformed)
     }
 
     fn reason(&mut self) -> Result<Option<String>, ReplayError> {
-        if self.0.trim_matches([' ', '\t', '\n', '\r']).is_empty() {
-            return Ok(None);
+        match self.token()?.as_str() {
+            "" => return Ok(None),
+            "(" => (),
+            _ => return Err(ReplayError::Malformed),
         }
-        self.expect("(")?;
         self.expect(":reason-unknown")?;
-        let rest = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
-        let reason = if let Some(rest) = rest.strip_prefix('"') {
-            let (reason, tail) = rest.split_once('"').ok_or(ReplayError::Malformed)?;
-            self.0 = tail;
-            reason
+        let token = self.token()?;
+        let reason = if let Some(rest) = token.strip_prefix('"') {
+            rest.strip_suffix('"').ok_or(ReplayError::Malformed)?
         } else {
-            self.token()
+            &token
         };
         if matches!(reason, "" | "(" | ")") || reason.chars().any(char::is_control) {
             return Err(ReplayError::Malformed);
@@ -174,11 +241,11 @@ impl<'a> Model<'a> {
         for i in 0..count {
             self.expect("(")?;
             self.expect(&format!("d{i}"))?;
-            let mut numeral = self.token();
+            let mut numeral = self.token()?;
             let negative = signed && numeral == "(";
             if negative {
                 self.expect("-")?;
-                numeral = self.token();
+                numeral = self.token()?;
                 self.expect(")")?;
             }
             if numeral.is_empty()
@@ -199,20 +266,8 @@ impl<'a> Model<'a> {
         self.expect(")")?;
         Ok(values)
     }
-    fn token(&mut self) -> &'a str {
-        let rest = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
-        let len = match rest.find(['(', ')', ' ', '\t', '\n', '\r']) {
-            Some(0) => 1,
-            Some(n) => n,
-            None => rest.len(),
-        };
-        let (token, rest) = rest.split_at(len);
-        self.0 = rest;
-        token
-    }
-
     fn expect(&mut self, expected: &str) -> Result<(), ReplayError> {
-        if self.token() == expected {
+        if self.token()? == expected {
             Ok(())
         } else {
             Err(ReplayError::Malformed)
