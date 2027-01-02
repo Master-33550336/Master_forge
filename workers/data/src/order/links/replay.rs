@@ -22,6 +22,8 @@ struct Pool<'a> {
     consumed: u64,
     keys: Vec<Key>,
     pass: Option<u64>,
+    #[cfg(test)]
+    collision: bool,
 }
 
 fn sort_positions(keys: &mut Vec<Key>, n: u64, digest: impl Fn(u64) -> [u8; 32]) {
@@ -43,6 +45,10 @@ impl Pool<'_> {
                     base.update(word.to_le_bytes());
                 }
                 sort_positions(&mut self.keys, n, |j| {
+                    #[cfg(test)]
+                    if self.collision {
+                        return [0; 32];
+                    }
                     base.clone().chain_update(j.to_le_bytes()).finalize().into()
                 });
                 self.pass = Some(pass);
@@ -119,6 +125,8 @@ impl VerifiedOrder<'_> {
                 table: &input.index_table,
                 consumed,
                 pass: None,
+                #[cfg(test)]
+                collision: false,
                 keys: Vec::new(),
             });
         }
@@ -156,6 +164,17 @@ impl VerifiedOrder<'_> {
 }
 
 impl Replay<'_> {
+    #[cfg(test)]
+    pub(crate) fn collide(&mut self) {
+        for pool in &mut self.pools {
+            pool.collision = true;
+        }
+    }
+
+    pub(crate) fn batch_size(&self) -> Option<u64> {
+        self.stages.first().map(|s| s.batch)
+    }
+
     /// Number still to issue to one rank in the current update. A rank can
     /// receive zero items, including when the world is larger than the batch.
     pub fn remaining_for_rank(&self, rank: u64) -> Result<u64> {

@@ -2,9 +2,11 @@
 //! granting access or establishing links to the rest of a trajectory.
 mod codec;
 mod links;
+mod reader;
 mod tickets;
+pub use reader::{Batch, ReaderLimits, ReaderManifest, Receipt, Stream, StreamAccess, Visit};
 mod windows;
-pub use links::{Draw, OrderLinks, Replay, VerifiedOrder};
+pub use links::{Draw, OrderLinks, OrderLock, Playback, Replay, VerifiedOrder};
 use mf_types::{ObjectId, ObjectType};
 use std::{collections::BTreeMap, fmt};
 pub use windows::Starts;
@@ -243,3 +245,6 @@ impl OrderRecord {
 
 #[cfg(test)]
 mod ticket_tests;
+
+#[cfg(test)]
+mod agreement;

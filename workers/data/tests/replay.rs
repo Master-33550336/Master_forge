@@ -389,3 +389,102 @@ fn shuffle_after_reordering_uses_the_original_number_and_pass() {
         assert_eq!((draw.component, draw.item), (1, item));
     }
 }
+
+#[test]
+fn exact_lock_needs_both_verified_prefixes_same_seed_and_realized_chain() {
+    use mf_data::order::{OrderLock, Playback};
+    let pools = [pool(&[1]), pool(&[2])];
+    let plan = || Plan::new(&pools, vec![1, 1], Permutation::Sequential);
+    let (mut a, mut b, mut c) = (plan(), plan(), plan());
+    a.branch(vec![1, 1], 10, [12, 12]);
+    b.branch(vec![1, 1], 11, [12, 12]);
+    c.branch(vec![1, 1], 10, [12, 12]);
+    c.cursor().seed = 14;
+    let (a, b, c) = (a.checked(), b.checked(), c.checked());
+    let full = Playback::Snapshot {
+        verified_through: 24,
+    };
+    let exact = OrderLock::Exact(full, full);
+    a.check_lock(&a, 24, exact, LIMIT).unwrap();
+    a.check_lock(&b, 16, exact, LIMIT).unwrap();
+    assert!(a.check_lock(&b, 17, exact, LIMIT).is_err());
+    assert!(a.check_lock(&c, 16, exact, LIMIT).is_err());
+    a.check_lock(&c, 24, OrderLock::Distributional, LIMIT)
+        .unwrap();
+    for short in [
+        Playback::Live,
+        Playback::Snapshot {
+            verified_through: 23,
+        },
+        Playback::ContinuedResharded { at: 16 },
+    ] {
+        for lock in [OrderLock::Exact(full, short), OrderLock::Exact(short, full)] {
+            assert!(a.check_lock(&a, 24, lock, LIMIT).is_err());
+        }
+    }
+}
+
+#[test]
+fn restore_binds_both_ids_and_reshards_only_a_compatible_suffix() {
+    use mf_data::order::Playback;
+    let pools = [pool(&[1]), pool(&[2])];
+    let mut plan = Plan::new(&pools, vec![1, 1], Permutation::Sequential);
+    plan.branch(vec![1, 1], 10, [9, 8]);
+    let stored = plan.cursor.id(LIMIT).unwrap();
+    let order = plan.checked();
+    assert!(order.restore(id(4), stored, LIMIT).is_err());
+    assert!(order.restore(id(5), id(4), LIMIT).is_err());
+    let live = order.restore(id(5), stored, LIMIT).unwrap();
+    let OrderRecord::Cursor(at) = &live else {
+        panic!()
+    };
+    assert_eq!(at.boundary, Boundary::CommittedCut(id(5)));
+    assert_eq!((at.k, at.i, at.world), (17, 17, 3));
+    assert!(
+        order
+            .reshard(id(5), stored, 0, LIMIT, |_, _| panic!())
+            .is_err()
+    );
+    assert!(
+        order
+            .reshard(id(5), stored, 2, LIMIT, |_, _| Err(
+                mf_data::order::Error::Invalid("mapping")
+            ))
+            .is_err()
+    );
+    let (changed, status) = order
+        .reshard(id(5), stored, 2, LIMIT, |old, world| {
+            assert_eq!(old, at);
+            assert_eq!(world, 2);
+            Ok(old.carry)
+        })
+        .unwrap();
+    assert_eq!(status, Playback::ContinuedResharded { at: 17 });
+    let OrderRecord::Cursor(mut suffix) = changed else {
+        panic!()
+    };
+    assert_eq!(suffix.world, 2);
+    suffix.world = 3;
+    assert_eq!(&suffix, at);
+}
+
+#[test]
+fn a_new_segment_must_start_at_the_verified_cut_even_with_equal_counters() {
+    let pools = [pool(&[1]), pool(&[2])];
+    let mut plan = Plan::new(&pools, vec![1, 1], Permutation::Sequential);
+    plan.branch(vec![1, 1], 10, [8, 8]);
+    let mut proposal = plan.chain.pop().unwrap();
+    plan.cursor().chain.pop();
+    let order = plan.checked();
+    // Both the request and segment name cut 6, but the verified cut is 5.
+    assert!(order.activate(&proposal, id(6), LIMIT).is_err());
+    let OrderRecord::Segment(s) = &mut proposal else {
+        panic!()
+    };
+    s.predecessor_cut = Some(id(5));
+    let OrderRecord::Cursor(after) = order.activate(&proposal, id(5), LIMIT).unwrap() else {
+        panic!()
+    };
+    assert_eq!(after.boundary, Boundary::CommittedCut(id(5)));
+    assert_eq!(after.chain.last(), Some(&proposal.id(LIMIT).unwrap()));
+}

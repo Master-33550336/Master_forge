@@ -17,17 +17,20 @@ pub struct OrderLinks<'a> {
     pub current_cut: ObjectId,
 }
 
+mod comparison;
+pub use comparison::{OrderLock, Playback};
 mod replay;
 pub use replay::{Draw, Replay};
 
 /// Verified order metadata. Cut authority, manifest contents and delivery
 /// receipts must still be checked separately by the trusted reader.
 pub struct VerifiedOrder<'a> {
-    program: &'a OrderProgram,
+    pub(super) program: &'a OrderProgram,
     curriculum: &'a super::Curriculum,
     segments: Vec<&'a Segment>,
-    cursor: &'a OrderCursor,
+    pub(super) cursor: &'a OrderCursor,
     prefix: Prefix,
+    current_cut: ObjectId,
 }
 
 impl VerifiedOrder<'_> {
@@ -44,11 +47,7 @@ impl VerifiedOrder<'_> {
     /// Common part of both locks. This alone establishes neither exact
     /// delivery nor a comparison of run budgets.
     pub fn same_mixture(&self, other: &Self, k: u64, limit: usize) -> Result<bool> {
-        let left = self.mixture(k, limit)?;
-        let right = other.mixture(k, limit)?;
-        Ok(self.curriculum == other.curriculum
-            && self.program.manifests == other.program.manifests
-            && left == right)
+        Ok(self.difference(other, k, limit)?.is_none())
     }
 }
 
@@ -83,16 +82,14 @@ impl OrderLinks<'_> {
         curriculum.check()?;
         cursor.check()?;
         require(
-            program.id(limit)? == self.order
-                && c.order == self.order
-                && self.step_order == self.order
-                && at.program == self.order,
-            "the common order program",
+            program.id(limit)? == self.order && c.order == self.order,
+            "trajectory order program",
         )?;
+        require(self.step_order == self.order, "step plan order program")?;
+        require(at.program == self.order, "cursor order program")?;
+        require(c.segments == self.initial, "trajectory initial chain")?;
         require(
-            c.segments == self.initial
-                && at.chain.starts_with(self.initial)
-                && chain.len() == at.chain.len(),
+            at.chain.starts_with(self.initial) && chain.len() == at.chain.len(),
             "the initial and current chains",
         )?;
         require(
@@ -118,12 +115,12 @@ impl OrderLinks<'_> {
             let OrderRecord::Segment(s) = entry else {
                 return Err(Error::Invalid("segment chain"));
             };
+            require(entry.id(limit)? == at.chain[n], "segment ID")?;
+            require(s.program == self.order, "segment order program")?;
+            require(s.index == n as u64, "segment index")?;
             require(
-                entry.id(limit)? == at.chain[n]
-                    && s.program == self.order
-                    && s.index == n as u64
-                    && s.predecessor == n.checked_sub(1).map(|k| at.chain[k]),
-                "segment ID, program, index and predecessor",
+                s.predecessor == n.checked_sub(1).map(|k| at.chain[k]),
+                "segment predecessor",
             )?;
             if let Some(d) = s.decision {
                 require(decisions.insert(d), "a distinct decision per change")?;
@@ -147,6 +144,7 @@ impl OrderLinks<'_> {
             segments,
             cursor: at,
             prefix,
+            current_cut: self.current_cut,
         })
     }
 }
@@ -239,5 +237,61 @@ impl Prefix {
             c.counters.iter().copied().eq(expected),
             "cursor component numbers, passes and slots",
         )
+    }
+}
+
+impl VerifiedOrder<'_> {
+    /// Apply an already authorized decision at its verified cut. Rebuild
+    /// the prefix when opening the resulting cursor, including new counters.
+    pub fn activate(
+        &self,
+        entry: &OrderRecord,
+        cut: ObjectId,
+        limit: usize,
+    ) -> Result<OrderRecord> {
+        let OrderRecord::Segment(s) = entry else {
+            return Err(Error::Invalid("a segment decision"));
+        };
+        let id = entry.id(limit)?;
+        require(
+            s.program == self.cursor.program
+                && s.predecessor_cut == Some(cut)
+                && s.boundary == self.cursor.k,
+            "the decision's cut and effective boundary",
+        )?;
+        if self.cursor.chain.last() == Some(&id) {
+            return Ok(OrderRecord::Cursor(self.cursor.clone()));
+        }
+        require(
+            cut == self.current_cut,
+            "the verified cut for a new segment",
+        )?;
+        require(
+            s.index == self.segments.len() as u64
+                && s.predecessor == self.cursor.chain.last().copied()
+                && self
+                    .segments
+                    .last()
+                    .is_some_and(|p| p.boundary < s.boundary),
+            "the next segment link",
+        )?;
+        require(
+            !self.segments.iter().any(|p| p.decision == s.decision),
+            "a distinct decision per change",
+        )?;
+        let mut prefix = Prefix {
+            positions: self.prefix.positions,
+            assigned: self.prefix.assigned.clone(),
+            numbers: self.prefix.numbers.clone(),
+            local: vec![],
+        };
+        prefix.apply(self.program, s, s.boundary)?;
+        let mut c = self.cursor.clone();
+        c.boundary = Boundary::CommittedCut(cut);
+        c.chain.push(id);
+        for n in c.counters.len()..prefix.assigned.len() {
+            c.counters.push((n as u64, 0, 0));
+        }
+        Ok(OrderRecord::Cursor(c))
     }
 }
