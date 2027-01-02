@@ -11,6 +11,7 @@ import reader as r
 import generate
 import recovery
 import shards
+import refusals
 
 
 def walk(weights, length):
@@ -194,14 +195,17 @@ def check_manifests(spec):
     for ref, doc, request in zip(spec['manifest_ids'], spec['manifests'],
                                  spec['manifest_specs'], strict=True):
         if ref == spec['manifest_ids'][0] and spec['case'] in ('span_gap', 'span_length'):
+            from examples import encode
+            assert resolve(ref) == encode('DataManifest', doc)
             try:
                 decode('DataManifest', ref)
             except ValueError as exc:
                 assert str(exc) == {'span_gap': 'RecordOffsetMismatch',
                                     'span_length': 'WrongShardCut'}[spec['case']]
-                continue
-            raise AssertionError('Malformed manifest decoded')
-        assert linked('DataManifest', doc) == '0x' + ref
+            else:
+                raise AssertionError('Malformed manifest decoded')
+        else:
+            assert linked('DataManifest', doc) == '0x' + ref
         layout = doc['shard_plan']
         proposed = decode('ManifestSpec', request)
         for key, val in proposed.items():
@@ -296,6 +300,8 @@ def main():
             stats['manifests'] += len(spec['manifests'])
             if 'refused' in out:
                 stats['refusals'] += 1
+                broken = refusals.failures(spec, walk)
+                assert broken == [out['refused']], (spec['case'], spec['world'], broken)
                 if spec['case'] == 'skipped':
                     assert spec['checking_segment'] == 1
                 continue
@@ -306,6 +312,7 @@ def main():
                 recovery.exercise(spec, out, stats)
             stats['positions'] += len(out['positions'])
     check_indices()
+    assert stats['refusals'] == 90
     print(dict(stats))
 
 

@@ -24,7 +24,11 @@ def map_files(spec, require, directory):
     for doc in spec['manifests']:
         width = 2 if doc['shard_plan']['representation'] == ['U16'] else 4
         rows = [bytearray() for _ in range(doc['validation']['accepted'])]
-        for shard in doc['shards']:
+        limit = doc['shard_plan']['max_elements']
+        for index, shard in enumerate(doc['shards']):
+            require(shard['elements'] <= limit, 'span_length')
+            if index + 1 < len(doc['shards']):
+                require(shard['elements'] == limit, 'span_length')
             key = shard['content'][2:]
             with (directory / key).open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 require(len(data) == shard['elements']*width, 'span_length')

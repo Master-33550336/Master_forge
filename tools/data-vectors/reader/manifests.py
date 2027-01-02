@@ -56,8 +56,11 @@ def document(spec, records, length):
                  statistics=put('DedupStats', accepted=count, unique=unique, repeats=count-unique))
 
     shards = []
-    for start in range(0, length*count, limit):
-        end = min(start+limit, length*count)
+    fault = spec.get('fault') if not spec['manifests'] else None
+    # Leave the plan intact and cut the first shard one token early.
+    size_limit = limit-1 if fault == 'span_length' else limit
+    for start in range(0, length*count, size_limit):
+        end = min(start+size_limit, length*count)
         spans = []
         pos = start
         while pos < end:
@@ -71,19 +74,15 @@ def document(spec, records, length):
                            representation=[representation], elements=end-start, spans=spans))
     doc = dict(**common, shards=shards, licence_set=[licence], validation=validation,
                dedup=dedup, bytes_per_unit=None, scored_bytes=None)
-    spec['manifests'].append(doc)
-    spec['manifest_ids'].append(put('DataManifest', **doc)[2:])
-
-
-def damage_span(spec, fault):
-    # Keep the exact malformed bytes available for the negative test.
-    doc = spec['manifests'][0]
     if fault == 'span_gap':
-        doc['shards'][1]['spans'][0]['record_offset'] += 1
+        shards[1]['spans'][0]['record_offset'] += 1
+    if fault in ('span_gap', 'span_length'):
+        # Preserve malformed wire bytes without passing them through admission.
+        ref = ids.store(spec, encode('DataManifest', doc))
     else:
-        doc['shards'][0]['spans'][0]['length'] += 1
-    del spec['blobs'][spec['manifest_ids'][0]]
-    spec['manifest_ids'][0] = ids.store(spec, encode('DataManifest', doc))[2:]
+        ref = put('DataManifest', **doc)
+    spec['manifests'].append(doc)
+    spec['manifest_ids'].append(ref[2:])
 
 
 def population_id(spec, units):

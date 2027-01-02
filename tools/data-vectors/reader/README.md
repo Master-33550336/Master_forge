@@ -45,3 +45,11 @@ prefetch and starts the suffix at the committed global position.
 Lock comparisons use the named peer in the same world. A null refusal
 means the lock held. Refusal names describe the failing check in this
 fixture. Invalid plans stop before any unavailable fields are built.
+
+The check collects every broken rule in each refusal and requires exactly
+the named one. It reconstructs earlier cuts from the ticket walk. In the
+admission cases, `stored` contains the cursor under test and `candidate`
+is its copy. Both carry the recomputed ID and cut. Check the predecessor
+against the preceding cut in the run. In `cut_reference` that is the cut
+at update 2, also named by the second segment. In `cursor_chain` the
+proposed segment differs from the approved one in `blobs`.
