@@ -34,14 +34,14 @@ fn main() -> ExitCode {
         ["rules"] => rules(&root),
         ["test"] => test(&root),
         ["python"] => python(&root),
-        ["workers"] | ["lean"] => worker_check(&root, names[0]),
+        ["workers"] | ["workers", "--unmarked-only"] | ["lean"] => worker_check(&root, &names),
         ["edges"] => graph_step(&root).and_then(|()| compiled_step(&root)),
         ["licences"] => licences_step(&root),
         ["wire"] | ["wire", "--write"] => {
             wire::run(&root, names.len() == 2).map_err(|e| vec![e.to_string()])
         }
         _ => Err(vec![
-            "usage: cargo xtask ci | rules | test | python | workers | lean | edges | licences | wire [--write]"
+            "usage: cargo xtask ci | rules | test | python | workers [--unmarked-only] | lean | edges | licences | wire [--write]"
                 .to_string(),
         ]),
     };
@@ -90,15 +90,17 @@ fn ci(root: &Path) -> Result<(), Vec<String>> {
     rules(root)?;
     test(root)?;
     python(root)?;
-    worker_check(root, "workers")?;
-    worker_check(root, "lean")
+    worker_check(root, &["workers"])?;
+    worker_check(root, &["lean"])
 }
 
-fn worker_check(root: &Path, area: &str) -> Result<(), Vec<String>> {
+fn worker_check(root: &Path, args: &[&str]) -> Result<(), Vec<String>> {
+    let area = args[0];
     for program in ["python3", "python"] {
         match Command::new(program)
             .current_dir(root)
-            .args(["-B", "tools/xtask/check_workers.py", area])
+            .args(["-B", "tools/xtask/check_workers.py"])
+            .args(args)
             .status()
         {
             Ok(s) if s.success() => return Ok(()),

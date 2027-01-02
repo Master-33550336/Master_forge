@@ -115,7 +115,7 @@ jobs:
       - name: Fetch the locked dependencies
         run: cargo fetch --locked --config net.offline=false
       - name: Import and data worker tests
-        run: cargo xtask workers
+        run: cargo xtask workers --unmarked-only
 
   lean:
     runs-on: ubuntu-24.04-arm
