@@ -96,19 +96,22 @@ fn literal(row: &Node) -> Result<&[u8], ScanError> {
 }
 
 fn lower<'a>(row: &'a Node, vector: &[Axis]) -> Result<Step<'a>, ScanError> {
+    let name = match row.operation.as_str() {
+        "core.tensor/const@1" => None,
+        "core.tensor/add@1" => Some("add"),
+        "core.tensor/sub@1" => Some("sub"),
+        "core.tensor/mul@1" => Some("mul"),
+        "core.tensor/div@1" => Some("div"),
+        other => return Err(unsupported(other)),
+    };
     let [value] = row.results.as_slice() else {
         return Err(unsupported(&row.operation));
     };
     if shape(value)? != vector {
         return Err(unsupported("scan body needs equal vector shapes"));
     }
-    let name = match row.operation.as_str() {
-        "core.tensor/const@1" => return Ok(Step::Literal(literal(row)?)),
-        "core.tensor/add@1" => "add",
-        "core.tensor/sub@1" => "sub",
-        "core.tensor/mul@1" => "mul",
-        "core.tensor/div@1" => "div",
-        other => return Err(unsupported(other)),
+    let Some(name) = name else {
+        return Ok(Step::Literal(literal(row)?));
     };
     let [left, right] = row.inputs.as_slice() else {
         return Err(unsupported(name));
@@ -194,6 +197,11 @@ pub fn plan(design: &se3::Program) -> Result<ScanPlan<'_>, ScanError> {
     let body = &design.regions[scan.children[0]];
     check_boundary(body)?;
     let vector = std::slice::from_ref(channels);
+    let steps: Vec<_> = body
+        .rows
+        .iter()
+        .map(|row| lower(row, vector))
+        .collect::<Result<_, _>>()?;
     for p in body
         .parameters
         .iter()
@@ -203,11 +211,6 @@ pub fn plan(design: &se3::Program) -> Result<ScanPlan<'_>, ScanError> {
             return Err(unsupported("carry and output must match the input frame"));
         }
     }
-    let steps: Vec<_> = body
-        .rows
-        .iter()
-        .map(|row| lower(row, vector))
-        .collect::<Result<_, _>>()?;
     if let Some(row) = rest.first() {
         return Err(unsupported(&row.operation));
     }

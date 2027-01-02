@@ -430,3 +430,33 @@ fn scan_schedule_keeps_the_body_operand_order_and_yields() {
         Some(Setting::Literal(2f32.to_le_bytes().repeat(2)));
     assert_ne!(p.schedule_id, lower(&d).schedule_id);
 }
+
+#[test]
+fn r3_unsupported_comparison_precedes_its_boolean_result() {
+    let mut d = two_tap(3, 1);
+    let b = &mut d.regions[0];
+    let mut flag = tensor(&[1]);
+    let Type::Tensor(p, _) = &mut flag.ty else {
+        panic!()
+    };
+    p.element = Element::Concrete(DType::Bool);
+    b.rows = vec![
+        Node {
+            operation: "core.tensor/lt@1".into(),
+            inputs: vec![Parameter(0), Parameter(1)],
+            results: vec![flag],
+            ..Default::default()
+        },
+        Node {
+            operation: "core.tensor/where@1".into(),
+            inputs: vec![Result(0, 0), Parameter(0), Parameter(1)],
+            results: vec![tensor(&[1])],
+            ..Default::default()
+        },
+    ];
+    b.yields[1].1 = Result(1, 0);
+    let super::ScanError::Unsupported(name) = super::plan(&d).unwrap_err() else {
+        panic!("expected an unsupported operation")
+    };
+    assert_eq!(name, "core.tensor/lt@1");
+}
