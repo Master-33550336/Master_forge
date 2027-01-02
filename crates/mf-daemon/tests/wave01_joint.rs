@@ -128,7 +128,7 @@ fn check_numbers(subject: SemDigest) {
             reference: "cpu".into(),
             carry: "start".into(),
             provenance: "fixture".into(),
-            evaluator: "v1".into(),
+            evaluator: mf_check::Revision::J1.evaluator(),
         };
         let reference = Observation::native(run.clone(), "total", tensor(3.));
         let candidate = Observation::native(run.clone(), "total", tensor(value));

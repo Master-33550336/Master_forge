@@ -1319,7 +1319,10 @@ fn sources(
         };
         if owner != dependency
             && !allowed.iter().any(|name| *name == dependency)
-            && !(dependency == "forge-decision" && row.allowed.contains("mf-check"))
+            && !(matches!(
+                dependency,
+                "forge-decision" | "forge-decision-j2" | "forge-decision-j3"
+            ) && row.allowed.contains("mf-check"))
         {
             return Err(format!(
                 "{owner} includes code from forbidden {dependency}: {}",

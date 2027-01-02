@@ -27,6 +27,10 @@ for filename, data in FILES.items():
                 FIELDS[name] = [part.partition(':')[::2] for part in spec.split()]
 
 
+def version(t):
+    return b'Quarantine@1' if t == 'QuarantineShard' else (t + '@1').encode()
+
+
 def cases(t):
     return [('Absent', ''), ('Present', t[1:])] if t.startswith('?') else FIELDS[t]
 
@@ -49,9 +53,10 @@ def primitive():
         lib = Path(temp) / 'hash.so'
         wrapper = """
 #include "blake3.h"
-void derive(const char *ctx, const void *data, size_t len, uint8_t *out) {
+void hash_bytes(const char *ctx, const void *data, size_t len, uint8_t *out) {
     blake3_hasher h;
-    blake3_hasher_init_derive_key(&h, ctx);
+    if (ctx) blake3_hasher_init_derive_key(&h, ctx);
+    else blake3_hasher_init(&h);
     blake3_hasher_update(&h, data, len);
     blake3_hasher_finalize(&h, out, 32);
 }
@@ -60,17 +65,27 @@ void derive(const char *ctx, const void *data, size_t len, uint8_t *out) {
         subprocess.run(['cc', '-fPIC', '-shared', *flags, '-DBLAKE3_USE_NEON=0',
                         'blake3.c', 'blake3_portable.c', 'blake3_dispatch.c',
                         '-x', 'c', '-', '-o', lib], input=wrapper.encode(), cwd=src, check=True)
-        derive = ctypes.CDLL(str(lib)).derive
-        derive.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
-        derive.restype = None
-        return derive
+        hash_bytes = ctypes.CDLL(str(lib)).hash_bytes
+        hash_bytes.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        hash_bytes.restype = None
+        return hash_bytes
+
+
+def blake3(data, context=None):
+    out = ctypes.create_string_buffer(32)
+    primitive()(context, data, len(data), out)
+    return out.raw
 
 
 def digest(context, *parts):
-    data = frame(parts)
-    out = ctypes.create_string_buffer(32)
-    primitive()(context.encode(), data, len(data), out)
-    return out.raw
+    return blake3(frame(parts), context.encode())
+
+
+def blob_id(raw):
+    # Plain BLAKE3 over two length-prefixed strings, without a tuple count.
+    domain = b'mf-object/1 blob'
+    return blake3(len(domain).to_bytes(8, 'little') + domain +
+                  len(raw).to_bytes(8, 'little') + raw).hex()
 
 
 def fingerprints():

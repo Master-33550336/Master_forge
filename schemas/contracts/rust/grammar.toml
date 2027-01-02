@@ -1,0 +1,239 @@
+version = "rust-template@1"
+default = "refuse"
+# Immutable. Extend under a different version. The schema digest in digests.txt
+# covers the contract README and this file, in that order. The support pin is
+# SHA-256 of the exact file, lower-case hex. No newline or path normalization.
+
+[package]
+edition = "2024"
+crate_type = "lib"
+files = ["lib.rs", "support.rs"]
+entries = ["entry"]
+dependencies = []
+features = []
+target_flags = []
+rules = """
+Require this version and schema digest. Compare the complete sorted tree as
+ordinary files by exact ASCII relative path. Reject duplicates, aliases, links,
+subdirectories and extra bytes. Require the lists above exactly, including
+empty lists. lib.rs is the sole root, support.rs the sole module. Use only
+the pinned Rust toolchain and its standard library. No manifests, ambient
+options, plugins or build inputs. Bind the actual toolchain, target, build
+settings, linked files, load and entry separately before use. Reopen the
+support object named by Placement.support using the contract blob identity.
+Check the same bytes against the SHA-256 pin and the packaged file. Never
+substitute that pin or the schema digest for a blob, schedule or program ID.
+W is exclusively support::Native for native use. A separately pinned symbolic
+test implementation may instantiate the same entry for diagnostics only.
+Reject any other implementation or supplied code. Support semantics and the
+toolchain remain assumptions. A parse never proves a build or execution.
+"""
+
+[syntax]
+notation = '''
+The productions below are byte expressions. Single quotes enclose literal
+ASCII bytes. LF means one byte 0a. Space outside quotes separates terms and
+consumes nothing. | means choice, () grouping, [] optional and {} repetition
+zero or more times. Begin at source and require EOF. No other whitespace,
+comments, escapes, attributes, shebang or BOM. Decimal and hex alphabets are
+ASCII. The call and word rules below have no Rust expression fallback.
+'''
+source = "'pub mod support;' LF 'pub fn entry<W: support::Words>(' [param {', ' param}] ') -> Result<' types ', support::Fault> {' LF body 'Ok(' values ')' LF '}' LF"
+param = "slot ': ' (type | '&[' type ']' | '&mut [' type ']')"
+types = "'(' {type ','} ')'"
+values = "'(' {slot ','} ')'"
+type = "'W::F32' | 'W::F64' | 'i32' | 'i64' | 'u32' | 'u64' | 'bool'"
+slot = "'v' ('0' | nonzero {digit})"
+nonzero = "'1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'"
+digit = "'0' | nonzero"
+hex = "digit | 'a' | 'b' | 'c' | 'd' | 'e' | 'f'"
+word32 = "'0x' hex hex hex hex hex hex hex hex"
+word64 = "'0x' hex hex hex hex hex hex hex hex hex hex hex hex hex hex hex hex"
+body = "{bind | carry | update | action | block | branch | loop}"
+bind = "'let ' slot ': ' type ' = ' (slot | word | call) ';' LF"
+carry = "'let mut ' slot ': ' type ' = ' slot ';' LF"
+update = "slot ' = ' slot ';' LF"
+action = "call ';' LF"
+block = "'{' LF body '}' LF"
+branch = "'if ' slot ' {' LF body '} else {' LF body '}' LF"
+loop = "'for ' slot ' in 0x0000000000000000..' slot ' {' LF body '}' LF"
+word = "word32 | word64 | 'true' | 'false'"
+call = "callee '(' [arg {', ' arg}] ')' [required_try]"
+required_try = "'?'"
+arg = "slot | word32 | word64 | fault"
+fault = "'support::Fault::' variant"
+
+[typing]
+variants = ["ShapeMismatch", "AxisMissing", "ElementCount", "NotPermutation", "SettingInvalid", "EmptyAxis", "IntegerOverflow", "NotExact", "IndexOutside", "DivisorNotPositive", "SwitchIndexOutside", "LoopBoundExceeded"]
+slots = """
+Assign slot numbers consecutively from zero in textual definition order over
+parameters, lets and loop variables, including both arms. No reuse. Resolve
+every use to a preceding in-scope definition of the exact type. A let enters
+scope after its initializer. The loop variable is a fresh i64 in its body
+only. Blocks and arms have lexical scope. No shadowing, aliases to locals,
+implicit casts, destructuring or escapes. All slots except carries are
+immutable. Only update may replace a carry, by a same-type scalar copy.
+A branch tests bool and executes just the selected arm. A loop samples one
+nonnegative i64 bound on entry and visits [0,bound) by one, in order.
+Preserve predecessor, current version and join for each update and exit.
+"""
+words = """
+word32 binds u32, word64 binds u64 and true or false binds bool.
+word32 and word64 are exactly 8 and 16 lower-case hex digits respectively
+after 0x, most significant first. Only the four bits constructors take word
+arguments (never slots). Preserve all bits, including signed zero and NaN
+payload. No suffix.
+"""
+calls = """
+callee is exactly a key of call. Match arguments in order. word32, word64
+and fault in the table require those syntax productions, with variant exactly
+one of variants. All other arguments are slots. E is a single consistent
+choice of type per call. &[E] reads an input slice, &mut [E] writes a draft
+slice. Only len may also borrow a draft as &[E]. A Result<X> in the table
+means Result<X, support::Fault> and requires exactly one trailing ?. No other
+call permits ?. Bind a non-unit success to its exact type. Only unit successes
+use action. Stop on the first reached Err at that instruction and visit.
+"""
+signature = """
+Use the checked signature order. Scalar inputs and immutable flat input
+slices precede private, disjoint mutable draft result slices. Return scalar
+results in the typed tuple. In each group preserve the source port subsequence,
+mapping every port exactly once to its original position. Match tuple counts
+and types, even for zero or one. Bind lengths, versions, shapes, layouts and
+alias rights to the reopened signature and plan. Validate extents before use.
+Every draft element must be written exactly once on success. Discard all
+drafts on failure. No visible writes or partial publication inside entry.
+"""
+
+[forms]
+0 = """
+Require the exact approved primitive, version, meaning, type tuple and binding.
+Use only the terminal calls below and checked words. No arbitrary callbacks.
+"""
+1 = """
+Bind every formal in order, check all repeated type and length occurrences,
+then expand the closed body in a lexical block. Use explicit carries for joins
+and ordered reductions. A baseline matrix product visits rows then columns.
+Start at the supplied seed, then read, multiply and add separately in inner
+order. Zero trips keep the seed.
+"""
+2 = """
+Check equal aligned shapes before the body. Use one ordered loop over their
+checked product, reading matching logical flat indices, expanding the scalar
+body and restoring the original shape and axis roles in order. No broadcast.
+"""
+3 = """
+Validate the bound rule table before lowering. Check its conditions and
+declared shape in order even for empty output. Expand each emit invocation
+in order. Bind views and integer scalars left to right before its body.
+For a view use the proved row-major digit expansion and sum of coordinate
+times step, including zero steps. Check every intermediate and span. Empty
+views authorize no read. Restore the declared inverse grouping on output.
+A scalar conversion out of range faults at the parent before that invocation.
+"""
+
+[validation]
+rules = """
+Never splice user text into source. Derive slot names only from ordinals and
+word digits only from checked values. No user-controlled spelling is a token.
+Check every byte against the original under the enclosing byte, depth, work
+and allocation budgets, including unreachable arms. Check bounds before
+allocation, expansion or integer accumulation. Recover instructions, ordered
+operands, versions, guards, conversions, faults, loop and reduction order,
+reads and writes from the bytes. Check both directions of the proposed maps
+against independently reopened definitions, domains, effect order and cuts.
+Check nonnegative loop bounds, signed i64 index arithmetic, view spans,
+slice lengths and disjoint drafts over the entire admitted domain. A runtime
+bounds check never licenses an invalid address calculation. Preserve every
+pre-body check, first fault and exit. No implicit arithmetic or fusion.
+Preserve the declared arithmetic order.
+No opaque calls, external effects, key access, allocation or parallelism.
+Refuse the first uncovered primitive, control form, type tuple, ABI or other
+dependency. A successful parse alone does not authorize use.
+"""
+
+[reject]
+# Check package fields first in the order below, then source in byte order.
+# Report the offending field, path or zero-based byte of the first forbidden
+# construct. At the same position prefer the first matching row. For example,
+# an extra function after entry is ExtraItem. A lone final space is
+# TrailingBytes. Never recover by skipping an unknown construct.
+Version = "Unknown grammar version or schema identity."
+BuildScript = "Build script or build hook."
+SourceTree = "Wrong file list, kind, order, alias or path."
+Entry = "Wrong entry list, root, edition, crate type or required entry header."
+Dependency = "Additional dependency or external crate."
+Feature = "Any feature selection."
+TargetFlag = "Any additional target flag or build option."
+SupportDigest = "Pinned support bytes differ."
+Interpolation = "User text, string literals, comments or interpolation in generated source."
+ExtraModule = "Any module declaration other than the required header."
+ExtraItem = "Another function, import, type, static or other extra item."
+UnresolvedName = "Unbound, forward, escaped, shadowed, nonconsecutive or duplicate slot."
+TypeMismatch = "Wrong argument, binder or return type, arity or mutability."
+Literal = "Bad word width, digit, case, kind or literal suffix."
+UncheckedCast = "Cast outside the fixed conversion calls."
+ConditionalCompilation = "Conditional compilation or a configuration attribute."
+Macro = "Macro definition or invocation."
+ForeignCall = "Foreign declaration, linkage or call."
+Unsafe = "Unsafe construct in generated source."
+SupportCall = "Unlisted callee or invalid fault propagation."
+TrailingBytes = "Unconsumed bytes after the final LF, including whitespace."
+Unsupported = "Anything else outside the closed productions, semantics or budgets."
+
+[support]
+"support.rs" = "f040b5eb2f3c1154da5fc7e1762b88d835241c8c066b3402e1f13519c9586b04"
+
+[arithmetic]
+bits = "Interpret matching width bits unchanged, two's complement for signed integers."
+float = """
+add, sub, mul and div are respectively sum, left minus right, product and
+left divided by right. Widen and narrow convert to the result format.
+IEEE binary32 or binary64 as named, one round to nearest ties to even in
+the result format. Gradual underflow, signed zeros, overflow to signed
+infinity, nontrapping division. Replace every NaN result by 0x7fc00000
+or 0x7ff8000000000000 respectively. These choices must match the recovered
+arithmetic schedule. They never imply equivalence to a reference schedule.
+"""
+exact = "Convert only exactly representable i32 to binary32. Otherwise NotExact."
+checked = "Exact add, left minus right or multiply at the stated signed width. Never wrap."
+division = "Require positive divisor b. quot is floor(a/b), rem is a minus b times quot, exactly."
+scalar = "Rule scalar only. Require exact fit in the named integer type. Never wrap."
+comparison = "Exact signed comparison, lt means left less than right and eq means equal."
+guard = "On false return the specified fault. On true continue unchanged."
+length = "Element count as exact signed i64. Never truncate."
+access = "Zero-based element copy, no conversion. Require index in [0,length) before access."
+
+[call]
+"W::bits32" = {args=["word32"], result="W::F32", arithmetic="bits", effects=["none"]}
+"W::bits64" = {args=["word64"], result="W::F64", arithmetic="bits", effects=["none"]}
+"W::add32" = {args=["W::F32","W::F32"], result="W::F32", arithmetic="float", effects=["none"]}
+"W::sub32" = {args=["W::F32","W::F32"], result="W::F32", arithmetic="float", effects=["none"]}
+"W::mul32" = {args=["W::F32","W::F32"], result="W::F32", arithmetic="float", effects=["none"]}
+"W::div32" = {args=["W::F32","W::F32"], result="W::F32", arithmetic="float", effects=["none"]}
+"W::add64" = {args=["W::F64","W::F64"], result="W::F64", arithmetic="float", effects=["none"]}
+"W::sub64" = {args=["W::F64","W::F64"], result="W::F64", arithmetic="float", effects=["none"]}
+"W::mul64" = {args=["W::F64","W::F64"], result="W::F64", arithmetic="float", effects=["none"]}
+"W::div64" = {args=["W::F64","W::F64"], result="W::F64", arithmetic="float", effects=["none"]}
+"W::widen" = {args=["W::F32"], result="W::F64", arithmetic="float", effects=["none"]}
+"W::narrow" = {args=["W::F64"], result="W::F32", arithmetic="float", effects=["none"]}
+"W::exact32" = {args=["i32"], result="Result<W::F32>", arithmetic="exact", effects=["NotExact"]}
+"support::bits_i32" = {args=["word32"], result="i32", arithmetic="bits", effects=["none"]}
+"support::bits_i64" = {args=["word64"], result="i64", arithmetic="bits", effects=["none"]}
+"support::add_i32" = {args=["i32","i32"], result="Result<i32>", arithmetic="checked", effects=["IntegerOverflow"]}
+"support::sub_i32" = {args=["i32","i32"], result="Result<i32>", arithmetic="checked", effects=["IntegerOverflow"]}
+"support::mul_i32" = {args=["i32","i32"], result="Result<i32>", arithmetic="checked", effects=["IntegerOverflow"]}
+"support::add" = {args=["i64","i64"], result="Result<i64>", arithmetic="checked", effects=["IntegerOverflow"]}
+"support::sub" = {args=["i64","i64"], result="Result<i64>", arithmetic="checked", effects=["IntegerOverflow"]}
+"support::mul" = {args=["i64","i64"], result="Result<i64>", arithmetic="checked", effects=["IntegerOverflow"]}
+"support::quot" = {args=["i64","i64"], result="Result<i64>", arithmetic="division", effects=["DivisorNotPositive"]}
+"support::rem" = {args=["i64","i64"], result="Result<i64>", arithmetic="division", effects=["DivisorNotPositive"]}
+"support::scalar_i32" = {args=["i64"], result="Result<i32>", arithmetic="scalar", effects=["IntegerOverflow"]}
+"support::scalar_u32" = {args=["i64"], result="Result<u32>", arithmetic="scalar", effects=["IntegerOverflow"]}
+"support::scalar_u64" = {args=["i64"], result="Result<u64>", arithmetic="scalar", effects=["IntegerOverflow"]}
+"support::lt" = {args=["i64","i64"], result="bool", arithmetic="comparison", effects=["none"]}
+"support::eq" = {args=["i64","i64"], result="bool", arithmetic="comparison", effects=["none"]}
+"support::need" = {args=["bool","fault"], result="Result<()>", arithmetic="guard", effects=["specified fault"]}
+"support::len" = {args=["&[E]"], result="Result<i64>", arithmetic="length", effects=["read length","IntegerOverflow"]}
+"support::read" = {args=["&[E]","i64"], result="Result<E>", arithmetic="access", effects=["read element","IndexOutside"]}
+"support::write" = {args=["&mut [E]","i64","E"], result="Result<()>", arithmetic="access", effects=["write draft","IndexOutside"]}

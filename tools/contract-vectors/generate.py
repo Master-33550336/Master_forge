@@ -13,7 +13,8 @@ from delivery import admission
 from examples import encode, identity, samples
 from negatives import refusals
 from policy import policies
-from schema import BASE, KINDS, digest, fingerprints
+from recipe import recipes
+from schema import BASE, FIELDS, KINDS, blob_id, digest, fingerprints
 
 
 def generate(hashes):
@@ -23,7 +24,10 @@ def generate(hashes):
             continue
         rows = []
         for i, obj in enumerate(samples(t, hashes, t)):
-            row = dict(id=f'{t}.{i}', record=t, value=obj, hex=encode(t, obj).hex())
+            raw = encode(t, obj)
+            row = dict(id=f'{t}.{i}', record=t, value=obj, hex=raw.hex())
+            if t == 'ComparisonRequest':
+                row['object_id'] = blob_id(raw)
             if t == 'Arithmetic':
                 row['schedule_id'] = identity(t, obj, hashes)
             if t == 'Program':
@@ -32,6 +36,25 @@ def generate(hashes):
         positive.extend(rows)
         negative.extend(refusals(t, rows))
     return positive, negative
+
+
+def check_requests(rows):
+    requests = [r for r in rows if r['record'] == 'ComparisonRequest']
+    names = [name for name, _ in FIELDS['ComparisonRequest']]
+    require(len(requests) == 1 + len(names), 'one change per request field')
+    baseline = fields(bytes.fromhex(requests[0]['hex']))
+    for index, row in enumerate(requests[1:], 1):
+        parts = fields(bytes.fromhex(row['hex']))
+        changes = [i for i, (a, b) in enumerate(zip(baseline, parts, strict=True)) if a != b]
+        require(changes == [index], f"expected only {names[index - 1]} to change")
+    require(len({row['object_id'] for row in requests}) == len(requests), 'distinct request IDs')
+
+    programs = {(r['value']['schedule_id'], '0x' + r['program_id'])
+                for r in rows if r['record'] == 'Program'}
+    for row in requests:
+        for side in ('candidate', 'reference'):
+            ref = row['value'][side]
+            require((ref['schedule_id'], ref['program_id']) in programs, row['id'])
 
 
 def check_identities(rows, hashes):
@@ -63,6 +86,9 @@ def main():
     args = parser.parse_args()
     hashes = fingerprints()
     check_digests(BASE, hashes)
+    recipe = digest('w1 contracts/1 schema', (BASE / 'recipe/README.md').read_bytes())
+    require(f'# README digest = {recipe.hex()}' in (BASE / 'recipe.toml').read_text().splitlines(),
+            'recipe README digest')
     policy = BASE / 'policy'
     definition = (policy / 'definition.toml').read_bytes()
     schema = digest('w1 contracts/1 schema', (BASE / 'README.md').read_bytes(), definition)
@@ -73,13 +99,17 @@ def main():
     require(len({(r['record'], r['hex']) for r in positive + negative}) ==
             len(positive + negative), 'duplicate example')
     check_identities(positive, hashes)
+    check_requests(positive)
     audit(positive, negative, encode)
     check_refusals(negative)
     delivery = list(admission(hashes))
     require(len(delivery) == len({r['case'] for r in delivery}) == 18, 'delivery cases')
+    cases = list(recipes())
+    require(len({r['case'] for r in cases}) == len(cases) == 72, 'recipe cases')
+    require(sum(r['check'] == 'pair' for r in cases) == 26, 'recipe pairing matrix')
     directory = BASE / 'vectors'
     for name, rows in [('positive', positive), ('negative', negative),
-                       ('delivery-admission', delivery), ('policy-id', ids)]:
+                       ('recipe-admission', cases), ('delivery-admission', delivery), ('policy-id', ids)]:
         path = directory / (name + '.jsonl')
         data = ''.join(json.dumps(r, separators=(',', ':'), allow_nan=False) + '\n' for r in rows)
         if args.write:
@@ -89,7 +119,7 @@ def main():
             raise SystemExit(f'Check {path.name} against regenerated vectors.')
     print(f'{len(hashes)} family digests + 1 policy digest, {len({r["record"] for r in positive})} records, '
           f'{len(positive)} positive, {len(negative)} negative, '
-          f'{len(delivery)} delivery cases, {len(ids)} policy IDs')
+          f'{len(cases)} recipe cases, {len(delivery)} delivery cases, {len(ids)} policy IDs')
 
 
 if __name__ == '__main__':

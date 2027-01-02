@@ -30,8 +30,9 @@ external = ["blake3"]
 [row.mf-check]
 text = "mf-types"
 # forge-decision is the old tested checker kept unchanged inside mf-check.
-members = ["mf-check", "forge-decision"]
-allowed = ["mf-types", "forge-decision"]
+# forge-decision-j2 and -j3 are its next revisions, libraries beside it.
+members = ["mf-check", "forge-decision", "forge-decision-j2", "forge-decision-j3"]
+allowed = ["mf-types", "forge-decision", "forge-decision-j2", "forge-decision-j3"]
 external = ["num-bigint", "num-rational", "num-traits", "sha2", "hex", "serde", "serde_json"]
 
 [row.mf-verify]

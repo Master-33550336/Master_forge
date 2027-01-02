@@ -255,13 +255,21 @@ impl<T: Value> Value for Set<T> {
         write_list(&self.0, w, d, true)
     }
 }
-impl<T: Value> Value for NonEmpty<T> {
-    fn read(b: &[u8], d: usize) -> Result<Self, Reason> {
+impl<T> NonEmpty<T> {
+    pub(super) fn read_required(b: &[u8], d: usize, empty: Reason) -> Result<Self, Reason>
+    where
+        T: Value,
+    {
         let values = Vec::read(b, d)?;
         if values.is_empty() {
-            return Err(Reason::Count);
+            return Err(empty);
         }
         Ok(Self(values))
+    }
+}
+impl<T: Value> Value for NonEmpty<T> {
+    fn read(b: &[u8], d: usize) -> Result<Self, Reason> {
+        Self::read_required(b, d, Reason::Count)
     }
     fn write(&self, w: &mut Writer, d: usize) -> Result<(), Reason> {
         if self.0.is_empty() {
