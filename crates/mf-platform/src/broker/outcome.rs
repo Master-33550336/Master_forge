@@ -153,7 +153,7 @@ pub enum Route {
 }
 
 const FULL: &str = "CatalogFull";
-const ERRORS: [(Error, &str); 10] = [
+const ERRORS: [(Error, &str); 12] = [
     (Error::NotFound, "NotFound"),
     (Error::Conflict, "Conflict"),
     (Error::Unavailable, "Unavailable"),
@@ -163,6 +163,8 @@ const ERRORS: [(Error, &str); 10] = [
     (Error::MissingProject, "MissingProject"),
     (Error::InvalidLicense, "InvalidLicense"),
     (Error::Unstaged, "Unstaged"),
+    (Error::OutputMismatch, "OutputMismatch"),
+    (Error::UnrestrictedQuarantine, "UnrestrictedQuarantine"),
     (Error::ProjectMismatch, "ProjectMismatch"),
 ];
 impl Error {
@@ -320,7 +322,10 @@ impl Outcome for [u8; 32] {
     }
 }
 impl Outcome for ObjectId {
-    const OPERATIONS: &'static [(&'static str, Route)] = &[("publish", Route::Update)];
+    const OPERATIONS: &'static [(&'static str, Route)] = &[
+        ("publish", Route::Update),
+        ("install output", Route::Update),
+    ];
     fn write(&self, out: &mut Vec<u8>) {
         out.extend(self.as_bytes());
     }

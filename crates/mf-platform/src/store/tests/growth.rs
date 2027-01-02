@@ -355,12 +355,19 @@ fn each_request_counts_all_of_its_rows() {
         };
         tables.iter().map(|t| (t.clone(), count(t))).collect()
     };
-    for way in ["review", "publish", "seal"] {
+    for way in ["review", "publish", "seal", "install output"] {
         let before = rows();
         COUNTED.take();
         let mut b = broker(&root.0, limit);
         match way {
             "review" => drop(b.review(c, &wide(1, 7)).unwrap()),
+            "install output" => {
+                let (mut out, item) = install::staged_output("result", b"abc");
+                assert_eq!(
+                    b.install_output(c, &mut out, &item, true, "fixture"),
+                    Ok(blob().expected)
+                );
+            }
             "publish" => {
                 let id = b.publish(c, 5, key, RequestId::from_raw(3), b"result");
                 assert_eq!(id, Ok(ObjectType::BLOB.id_of(b"result")));

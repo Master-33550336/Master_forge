@@ -17,6 +17,7 @@ macro_rules! require_local_store {
 mod crash;
 pub(super) mod growth;
 mod incremental;
+pub(super) mod install;
 mod intents;
 mod recovery;
 pub(super) mod room;
@@ -141,6 +142,10 @@ fn killed_file() {
                 .unwrap()
                 .starts_with("store-")
         );
+        if action == "install output" {
+            install::child(&root);
+            panic!("install missed cut");
+        }
         if action == "commit" {
             let mut store = Store::open(&root, Grant::fixed(DOMAIN), config()).unwrap();
             let body = put(&mut store);

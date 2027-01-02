@@ -184,6 +184,8 @@ fn stream(mut input: impl Read, mut output: impl Write, spec: ObjectSpec) -> Res
             }
         })?;
         output.write_all(&buffer[..n]).map_err(io_error)?;
+        #[cfg(test)]
+        tests::install::hashed(n);
         hash.update(&buffer[..n]);
         left -= n as u64;
         if left > 0 {
@@ -528,12 +530,7 @@ impl Files {
         input: impl Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
-        if spec.length > limit {
-            return Err(error(
-                7,
-                "Object exceeds its byte limit. Submit a smaller object.",
-            ));
-        }
+        spec.check_limit(limit)?;
         let object = VerifiedObject {
             domain: self.domain,
             spec,
