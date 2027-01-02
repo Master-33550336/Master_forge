@@ -18,3 +18,19 @@ exact term in its statement. Using it for an AIR design requires checking
 the mapping to that design. For a finite runner, fix the start and output
 projection and prove both length and stability under extension. State needs
 its own proof. These results give no guarantee about float32 execution.
+
+## Trusted library checks
+
+In a clean, offline workspace with the pinned Lean build, the proof worker
+requests these Lake commands under one deadline.
+
+1. `lake build ArchCalc`
+2. `lake env lean ProofAudit.lean`
+3. `lake env leanchecker ArchCalc`
+
+The audit checks the defining modules of the shape and causality theorems.
+It follows dependencies of every library declaration and allows only
+`propext`, `Classical.choice` and `Quot.sound`. The last command replays
+the library modules in the kernel. These checks issue no proof receipt.
+Keep outside proof submissions out of this workspace. They require the
+isolated judge and a separate comparison with the trusted challenge.

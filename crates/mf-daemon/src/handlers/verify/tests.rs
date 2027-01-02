@@ -720,3 +720,31 @@ fn read_the_verified_reply_across_chunks_within_the_total_budget() {
         &Err(SearchIssue::Budget(Meter::OutputBytes))
     );
 }
+
+#[test]
+fn foreign_proofs_wait_for_the_supervised_guest() {
+    use mf_platform::supervisor::{Origin, Tier};
+    use mf_wire::record::Control;
+    let request = judge_placement();
+    assert_eq!(request.tier, Tier::Vm);
+    assert_eq!(request.origin, Origin::Foreign);
+    for control in [
+        Control::TreeStop,
+        Control::HardMemory,
+        Control::WallTime,
+        Control::CpuTime,
+        Control::ProcessCount,
+        Control::Disk,
+        Control::OutputSize,
+        Control::NoNetwork,
+        Control::FileScope,
+        Control::HandleScope,
+        Control::EmptyEnvironment,
+    ] {
+        assert!(request.needs.contains(&control), "{control:?}");
+    }
+    let refusal = place_judge().unwrap_err();
+    assert_eq!(refusal.unavailable, Tier::Vm);
+    assert!(refusal.eligible.is_empty());
+    assert!(!refusal.reason.is_empty());
+}

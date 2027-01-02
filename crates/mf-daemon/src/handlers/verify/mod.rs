@@ -4,14 +4,40 @@ use crate::mf_verify::{
     policy::Preset,
     smt::{Answer, Commands, Engine, Pipeline, Purpose, Question, ReplayError},
 };
-use mf_platform::supervisor::Output;
-use mf_wire::record::{Call, Meter};
+use mf_platform::supervisor::{self, Origin, Output, PlacementRequest, Tier};
+use mf_wire::record::{Call, Control, Meter};
 use std::{collections::BTreeSet, fmt, time::Instant};
 
 mod supervised;
 
 #[cfg(test)]
 mod tests;
+
+/// Ask for the isolated judge before staging any foreign proof. A placement
+/// refusal leaves the proof unchecked. There is no host fallback.
+pub fn place_judge() -> Result<supervisor::Placed, supervisor::Refused> {
+    supervisor::place(judge_placement())
+}
+
+fn judge_placement() -> PlacementRequest {
+    PlacementRequest {
+        tier: Tier::Vm,
+        origin: Origin::Foreign,
+        needs: vec![
+            Control::TreeStop,
+            Control::HardMemory,
+            Control::WallTime,
+            Control::CpuTime,
+            Control::ProcessCount,
+            Control::Disk,
+            Control::OutputSize,
+            Control::NoNetwork,
+            Control::FileScope,
+            Control::HandleScope,
+            Control::EmptyEnvironment,
+        ],
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct SearchLimits {
