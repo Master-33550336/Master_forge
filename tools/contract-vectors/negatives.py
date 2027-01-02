@@ -3,7 +3,7 @@ from copy import deepcopy
 import struct
 
 from examples import encode
-from schema import FIELDS, KINDS, LITERALS, version, cases, frame, parquet_id
+from schema import FIELDS, KINDS, LITERALS, PIN_REQUESTS, version, cases, frame, parquet_id
 
 
 def walk(t, v, path='', site=None):
@@ -147,6 +147,7 @@ def refusals(t, positives):
         value = row['value']
         for kind, item, path, site in walk(t, value):
             by_field = (kind[0] in '?%+'
+                        or (t in PIN_REQUESTS and site is not None)
                         or site in (('DataSource', 'split'), ('ComparisonWorkload', 'population'))
                         or (site and site[0] == 'ParquetProfile'))
             target = '.'.join(site) if by_field else kind

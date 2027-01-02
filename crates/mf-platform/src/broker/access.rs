@@ -41,6 +41,8 @@ impl Broker {
         effect: impl FnOnce(&Connection) -> std::result::Result<T, E>,
         record: impl Fn(&std::result::Result<T, E>) -> Answered,
     ) -> Result<std::result::Result<T, E>> {
+        #[cfg(test)]
+        crate::store::cut("before access write");
         let run = |db: &Connection| {
             db.execute_batch("SAVEPOINT access")?;
             let result = effect(db);
@@ -109,21 +111,29 @@ impl Broker {
     }
     /// Only independently verified bytes leave this process. No revocable file descriptors.
     pub fn read(&mut self, c: Call, id: ObjectId, range: Range<u64>) -> Result<Vec<u8>> {
-        self.ready()?;
-        let db = &self.store.db;
         let span = || Some((id, range.clone()));
         let kept = self.cache.as_ref();
         let hit = kept.filter(|(object, span, _)| *object == id && span == &range);
         // Read and verify the bytes before the transaction. It checks the right
         // again and uses the allowance.
-        let bytes = access(db, c, Right::Read, span(), false).and_then(|()| {
-            if range.end - range.start > mf_wire::MAX_PART_BYTES as u64 {
-                return Err(Error::NotFound);
-            }
-            match hit {
-                Some((_, _, data)) => Ok(data.clone()),
-                None => Ok(self.store.excerpt(id, range.clone())?),
-            }
+        let source = self.preflight(|db| {
+            // Keep a refused access for the log, but never log past a failed verification.
+            Ok(access(db, c, Right::Read, span(), false).and_then(|()| {
+                if range.end - range.start > mf_wire::MAX_PART_BYTES as u64 {
+                    return Err(Error::NotFound);
+                }
+                if hit.is_some() {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.store.blob(id)?))
+                }
+            }))
+        })?;
+        let bytes = source.and_then(|object| match object {
+            Some(object) => Ok(self.store.excerpt(object, range.clone())?),
+            None => hit
+                .map(|(_, _, bytes)| bytes.clone())
+                .ok_or(Error::Unavailable),
         });
         let op = if hit.is_some() {
             Operation::Cache
@@ -167,9 +177,18 @@ impl Segments {
             .try_for_each(|&right| check(db, self.caller, right))
             .map_err(hidden)
     }
-    fn gate(&self, rights: &[Right]) -> SegmentResult<()> {
-        self.broker.ready().map_err(hidden)?;
-        self.allowed(&self.broker.store.db, rights)
+    fn gate<T>(
+        &self,
+        rights: &[Right],
+        read: impl FnOnce(&Store) -> SegmentResult<T>,
+    ) -> SegmentResult<T> {
+        self.broker
+            .preflight(|db| {
+                Ok(self
+                    .allowed(db, rights)
+                    .and_then(|()| read(&self.broker.store)))
+            })
+            .map_err(hidden)?
     }
     /// Run one segment call as one access.
     fn finish<T: Outcome>(
@@ -206,12 +225,14 @@ impl SegmentStore for Segments {
         });
         // Stage outside the transaction. It pins the bytes, and records the
         // request, the access and the handle beside that pin.
-        let staged = self.gate(&RIGHTS).and_then(|()| {
-            let store = &mut self.broker.store;
+        let plan = self.gate(&RIGHTS, |store| {
             if store.knows_segment(request.request)? {
                 op = Operation::SealReplay;
             }
-            store.stage_segment(&request, |growth| {
+            store.segment_plan(&request, || submitted)
+        });
+        let staged = plan.and_then(|plan| {
+            self.broker.store.stage_segment(&request, plan, |growth| {
                 growth.rows("access_log", 1)?;
                 growth.long_row("chain", row)
             })
@@ -239,8 +260,8 @@ impl SegmentStore for Segments {
     fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
         let store = &self.broker.store;
         let bytes = self
-            .gate(&[Right::Read])
-            .and_then(|()| SegmentStore::read(store, handle));
+            .gate(&[Right::Read], |store| store.segment_object(handle))
+            .and_then(|object| store.segment_bytes(object));
         let request = fresh().map_err(hidden)?;
         let entry =
             Entry::new(Operation::Segment, Some(self.caller), &request).with(pin_id(handle));
@@ -254,9 +275,7 @@ impl SegmentStore for Segments {
         bytes
     }
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {
-        let gate = self
-            .gate(&[Right::WriteNew])
-            .and_then(|()| self.broker.store.active(&handle));
+        let gate = self.gate(&[Right::WriteNew], |store| store.active(&handle));
         self.broker.store.reap();
         let op = match gate {
             Ok(()) => Operation::Release,
@@ -275,4 +294,81 @@ impl SegmentStore for Segments {
             (outcome, _) => outcome,
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn staged_restricted_read() {
+    use crate::store::RevisionType;
+    let (mut b, c, mut permit, root) = decision_broker("restricted-read");
+    let bytes = b"private worker result";
+    let len = bytes.len() as u64;
+    let id = b
+        .stage_intent(c, bytes, RevisionType::Report, "fixture")
+        .unwrap();
+    let review = b
+        .review(
+            c,
+            &Proposal {
+                id: 1,
+                policy: 1,
+                evidence_epoch: 1,
+                deadline: 50,
+                cells: [(1, (Cell::default(), bytes.to_vec()))].into(),
+                evidence: vec![1],
+            },
+        )
+        .unwrap();
+    b.decide(c, RequestId::from_raw(1), &review, Action::Accept)
+        .unwrap();
+    assert_eq!(b.read(c, id, 0..len).unwrap(), bytes);
+    // JOIN: the installer sets the classification in its own transaction.
+    let entry = Entry::new(Operation::Effect, Some(c), id.as_bytes());
+    b.write(c, Right::WriteNew, &entry, |db| {
+        assert_eq!(
+            db.execute(
+                "UPDATE artifact SET classification='restricted' WHERE digest=?",
+                [id.as_bytes()]
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(b.read(c, id, 0..len), Err(Error::NotFound));
+    assert_eq!(b.read(c, id, 1..len), Err(Error::NotFound));
+    assert_eq!(b.list(c).unwrap().entries, vec![id]);
+    let page = b
+        .view(
+            c,
+            PageRequest {
+                cursor: ViewCursor {
+                    project: 2,
+                    incarnation: 1,
+                    after_seq: 1,
+                },
+                viewport: 0,
+                page: 0,
+                max_items: 2,
+                max_bytes: 4096,
+            },
+        )
+        .unwrap();
+    assert!(matches!(page,View::Page(p) if p.objects == vec![*id.as_bytes()]));
+    let child = Call { grant: 2, ..c };
+    permit.parent = Some(c.grant);
+    permit.objects = Some([(id, 0..len)].into());
+    b.grant(child, permit.clone()).unwrap();
+    let wrong = Call { grant: 3, ..c };
+    permit.objects = Some([(mf_types::ObjectType::BLOB.id_of(b"other"), 0..len)].into());
+    b.grant(wrong, permit).unwrap();
+    assert_eq!(b.read(wrong, id, 0..len), Err(Error::NotFound));
+    assert_eq!(b.read(child, id, 0..len).unwrap(), bytes);
+    let mut other = child;
+    other.actor.audience += 1;
+    assert_eq!(b.read(other, id, 0..len), Err(Error::NotFound));
+    b.revoke(child.grant).unwrap();
+    assert_eq!(b.read(child, id, 0..len), Err(Error::NotFound));
+    drop(b);
+    std::fs::remove_dir_all(root).unwrap();
 }

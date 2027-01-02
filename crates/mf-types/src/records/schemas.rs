@@ -15,6 +15,11 @@ const ARITHMETIC_SCHEMA: [u8; 32] = [
     198, 49, 115, 198, 26, 213, 134, 195, 246, 122,
 ];
 
+const CAMPAIGN_SCHEMA: [u8; 32] = [
+    150, 232, 242, 108, 135, 3, 33, 54, 81, 230, 235, 24, 117, 38, 152, 216, 141, 195, 234, 217,
+    16, 188, 123, 156, 173, 216, 84, 26, 119, 245, 234, 13,
+];
+
 const CLAIMS_SCHEMA: [u8; 32] = [
     30, 50, 203, 104, 232, 192, 205, 33, 110, 67, 164, 229, 45, 250, 143, 113, 253, 120, 156, 133,
     26, 32, 3, 15, 23, 202, 99, 207, 48, 204, 32, 21,
@@ -130,6 +135,14 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/arithmetic.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        CAMPAIGN_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/campaign.toml"),
         ],
     );
 

@@ -1,9 +1,14 @@
-use super::super::{Limits, Origin, Tier, report::codec};
+use super::super::{
+    Limits, Origin, Tier,
+    report::{blob_id, codec},
+};
 use super::{
     Action, CLEANUP, Facts, Handle, JobManifest, Meter, Output, Placed, Usage, UsageReport,
 };
 use mf_os::{POLL, Tree};
-use mf_types::{ObjectIdHasher, ObjectType, RequestId};
+#[cfg(test)]
+use mf_types::ObjectType;
+use mf_types::RequestId;
 use mf_wire::{
     Frame, Message,
     record::{Assignment, Call, CallKind, Certainty, Control},
@@ -20,7 +25,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-const STDERR: usize = 64 << 10; // choice
+const BUFFER: usize = 64 << 10; // choice
 pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -56,17 +61,7 @@ pub(super) fn encode(body: Message, attempt: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 fn program_pin(program: &Path) -> io::Result<[u8; 32]> {
-    let mut file = File::open(program)?;
-    let mut hasher = ObjectIdHasher::new(ObjectType::BLOB, file.metadata()?.len());
-    let mut buf = [0; 8192];
-    loop {
-        let n = mf_os::retry_interrupted(|| file.read(&mut buf))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(*hasher.finish().map_err(io::Error::other)?.as_bytes())
+    Ok(*blob_id(&mut File::open(program)?)?.as_bytes())
 }
 pub fn spawn(job: JobManifest, placed: Placed, lease: u64) -> io::Result<Handle> {
     let a = job.assignment;
@@ -199,17 +194,24 @@ fn drain(
     max: u64,
     until: Instant,
 ) -> io::Result<Drain> {
-    let mut buf = [0u8; STDERR];
+    let mut buf = [0u8; BUFFER];
     loop {
-        let stdout = read(out, &mut buf)?;
+        let size = if r.usage.output >= max {
+            BUFFER
+        } else {
+            r.output.remaining().min(BUFFER)
+        };
+        let stdout = read(out, &mut buf[..size])?;
         let n = stdout.unwrap_or(0);
-        let keep = n.min(max.saturating_sub(r.output.raw().len() as u64) as usize);
-        r.output.append(&buf[..keep]);
+        let keep = n.min(max.saturating_sub(r.usage.output) as usize);
+        if keep > 0 {
+            r.output.append(&buf[..keep]);
+        }
         r.usage.output = r.usage.output.saturating_add(n as u64);
+        // A worker can echo its payload on stderr. Drain it without recording it.
         let stderr = read(err, &mut buf)?;
-        r.stderr
-            .extend_from_slice(&buf[..stderr.unwrap_or(0).min(STDERR - r.stderr.len())]);
         if stdout == Some(0) && stderr == Some(0) {
+            r.output.end();
             return Ok(Drain::Closed);
         }
         if n == 0 && stderr.unwrap_or(0) == 0 {
@@ -301,6 +303,8 @@ impl Watch {
             report: UsageReport::new(self.a.attempt(), self.a.epoch()),
             stream_error: false,
         };
+        monitor.report.output =
+            Output::for_job(self.a.attempt(), self.folder.work.parent().unwrap());
         let mut finish = false;
         let mut closed = false;
         let mut deadline = None;
@@ -490,7 +494,8 @@ mod tests {
             4096,
             Instant::now() + CLEANUP
         ));
-        assert_eq!(r.output.raw(), b"complete");
+        assert_eq!(r.usage.output, b"complete".len() as u64);
+        assert!(r.output.raw().is_empty());
     }
     #[test]
     fn multiple_drain_passes() {
@@ -512,7 +517,8 @@ mod tests {
             4096,
             Instant::now() + CLEANUP
         ));
-        assert_eq!(r.output.raw(), b"payload");
+        assert_eq!(r.usage.output, b"payload".len() as u64);
+        assert!(r.output.raw().is_empty());
         let mut broken = io::repeat(1).take(1);
         assert!(!finish_streams(
             &mut broken,
@@ -829,4 +835,173 @@ fn unobserved_session_retains_folder() {
         }
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn staged_worker_bytes_stay_private() {
+    use mf_wire::record::{Chunk, Final, NamedObject, Outcome};
+    let marker = b"worker-output-51-private";
+    let id = ObjectType::BLOB.id_of(marker);
+    let root = std::env::temp_dir().join(format!("stage-worker-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let a = Assignment {
+        attempt: Some(33),
+        epoch: Some(4),
+        lease: Some(19),
+        deadline_ms: Some(u64::MAX),
+        ..Default::default()
+    };
+    let mut folder = Folder::prepare(&root, &a, b"fixture").unwrap();
+    folder.hold = true;
+    let frames = vec![
+        encode(
+            Message::Chunk(Chunk {
+                attempt: a.attempt,
+                sequence: Some(1),
+                name: Some("data".into()),
+                offset: Some(0),
+                data: Some(marker.to_vec()),
+            }),
+            33,
+        )
+        .unwrap(),
+        encode(
+            Message::Final(Final {
+                attempt: a.attempt,
+                sequence: Some(2),
+                outcome: Some(Outcome::Complete as i32),
+                outputs: vec![NamedObject {
+                    name: Some("data".into()),
+                    object: Some(id.as_bytes().to_vec()),
+                    length: Some(marker.len() as u64),
+                }],
+                reason: None,
+            }),
+            33,
+        )
+        .unwrap(),
+    ];
+    // Echo exactly the worker stream, with no test-runner output.
+    let tree = Tree::spawn(Path::new("/bin/cat"), &folder.work, &[], &[]).unwrap();
+    let watch = Watch {
+        tree,
+        folder,
+        a,
+        frames,
+        calls: vec![],
+        start: Instant::now(),
+        limits: Limits {
+            memory: u64::MAX,
+            wall: u64::MAX,
+            processes: 2,
+            cpu: u64::MAX,
+            disk: 1024,
+            output: 4096,
+        },
+    };
+    let (tx, rx) = mpsc::channel();
+    tx.send(Action::Finish).unwrap();
+    let mut r = watch.watch(rx);
+    fs::remove_dir(root).unwrap();
+    assert!(r.output.accepted(33), "{r:?}");
+    {
+        let (verified, mut reader) = r.output.staged("data").unwrap();
+        let mut found = vec![];
+        reader.read_to_end(&mut found).unwrap();
+        assert_eq!(id, verified);
+        assert_eq!(found, marker);
+    }
+    let debug = format!("{r:?}");
+    for bytes in [
+        r.output.raw(),
+        r.stderr.as_slice(),
+        debug.as_bytes(),
+        r.reason.unwrap_or_default().as_bytes(),
+    ] {
+        assert!(!bytes.windows(marker.len()).any(|w| w == marker));
+    }
+    let numeric = format!("{marker:?}");
+    assert!(!debug.contains(&numeric[1..numeric.len() - 1]));
+}
+
+#[cfg(test)]
+#[test]
+fn staged_partial_frame_and_stderr() {
+    let marker = b"partial-private-marker";
+    let mut frame = encode(
+        Message::Chunk(mf_wire::record::Chunk {
+            attempt: Some(1),
+            sequence: Some(1),
+            name: Some("result".into()),
+            offset: Some(0),
+            data: Some([marker.as_slice(), b"!"].concat()),
+        }),
+        1,
+    )
+    .unwrap();
+    frame.pop();
+    let mut r = UsageReport::new(1, 3);
+    assert!(finish_streams(
+        &mut frame.as_slice(),
+        &mut marker.as_slice(),
+        &mut r,
+        4096,
+        Instant::now() + CLEANUP
+    ));
+    assert_eq!(r.usage.output, frame.len() as u64);
+    assert!(!r.output.accepted(1));
+    assert!(r.stderr.is_empty());
+    assert!(r.output.raw().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn staged_drain_reads_one_frame_at_a_time() {
+    struct Pipe {
+        bytes: std::io::Cursor<Vec<u8>>,
+        peak: usize,
+    }
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.bytes.read(buf)?;
+            self.peak = self.peak.max(n);
+            Ok(n)
+        }
+    }
+    let mut pipe = Pipe {
+        bytes: std::io::Cursor::default(),
+        peak: 0,
+    };
+    let mut largest = 0;
+    for n in 0..64 {
+        let frame = encode(
+            Message::Chunk(mf_wire::record::Chunk {
+                attempt: Some(1),
+                sequence: Some(n + 1),
+                name: Some("data".into()),
+                offset: Some(n * 512),
+                data: Some(vec![7; 512]),
+            }),
+            1,
+        )
+        .unwrap();
+        largest = largest.max(frame.len());
+        pipe.bytes.get_mut().extend(frame);
+    }
+    let mut r = UsageReport::new(1, 3);
+    assert!(finish_streams(
+        &mut pipe,
+        &mut io::empty(),
+        &mut r,
+        u64::MAX,
+        Instant::now() + CLEANUP
+    ));
+    assert!(
+        pipe.peak <= largest,
+        "read {} bytes for a {largest}-byte frame",
+        pipe.peak
+    );
+    assert_eq!(r.usage.output, pipe.bytes.get_ref().len() as u64);
+    assert!(!r.output.accepted(1));
 }

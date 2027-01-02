@@ -15,6 +15,7 @@ mod pb {
     include!("../generated/forge.v1.rs");
 }
 use pb::frame::Body;
+pub use scan::ReplyBuffer;
 pub use stream::StreamError;
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -263,8 +264,15 @@ impl Codec {
         Ok(bytes)
     }
     pub fn decode(&self, bytes: &[u8]) -> Result<Frame, Reason> {
-        self.check_length(bytes.len())?;
-        scan::check(bytes, self.depth)?;
+        self.decode_buffer(bytes)
+    }
+    /// Let Prost share the input while it copies bytes into the record.
+    pub fn decode_owned(&self, bytes: Vec<u8>) -> Result<Frame, Reason> {
+        self.decode_buffer(prost::bytes::Bytes::from(bytes))
+    }
+    fn decode_buffer(&self, bytes: impl prost::bytes::Buf + AsRef<[u8]>) -> Result<Frame, Reason> {
+        self.check_length(bytes.as_ref().len())?;
+        scan::check(bytes.as_ref(), self.depth)?;
         let raw = pb::Frame::decode(bytes).map_err(|_| Reason::Malformed)?;
         if need(raw.version)? != VERSION {
             return Err(Reason::Version);
