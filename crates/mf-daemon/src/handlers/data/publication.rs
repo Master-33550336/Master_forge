@@ -1,12 +1,13 @@
 //! Candidate checks before broker publication and on reuse. This module
 //! accepts only metadata and hashes, never the source or quarantine bytes.
 use super::{Access, SourceError, register_source};
-use mf_platform::broker;
+use mf_platform::{broker, supervisor::Output};
 use mf_types::records::{
     AcceptedRow, Completeness, DataManifest, DataSource, OrderedSchema, Validation,
     ValidationReport,
 };
 use mf_types::{ObjectId, ObjectType};
+use mf_wire::record::NamedObject;
 use std::fmt;
 
 pub use mf_types::records::ManifestSpec;
@@ -153,11 +154,20 @@ pub trait MaterialiseCommand {
     fn observe(&mut self, source: &DataSource) -> broker::Result<(DataSource, Access<'_>)>;
     /// Run the fenced job and return only the captured manifest bytes.
     fn prepare(&mut self, spec: &ManifestSpec) -> broker::Result<Vec<u8>>;
-    /// Resolve captured evidence and verify the shard contents against the accepted rows.
+    /// Resolve captured evidence and verify shard and duplicate evidence against the accepted rows.
     fn verify_evidence(
         &mut self,
         manifest: &DataManifest,
     ) -> broker::Result<MaterialiseEvidence<'_>>;
+    /// Take this job's verified output together with the command's current attempt.
+    fn take_output(&mut self) -> broker::Result<(u64, Output)>;
+    /// Call Broker::install_output with the current grant and approved licence.
+    fn install_output(
+        &mut self,
+        output: &mut Output,
+        item: &NamedObject,
+        restricted: bool,
+    ) -> broker::Result<ObjectId>;
     /// Publish these exact bytes under the current attempt and request.
     fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId>;
 }
@@ -186,7 +196,7 @@ pub fn materialise(
     check_sources(spec, command)?;
     let bytes = command.prepare(spec).map_err(PublicationError::Broker)?;
     let borrowed = &mut *command;
-    read_candidate(
+    let manifest = read_candidate(
         spec,
         &bytes,
         move |m| borrowed.verify_evidence(m),
@@ -195,6 +205,8 @@ pub fn materialise(
     )?;
     check_sources(spec, command)?;
     let expected = ObjectType::BLOB.id_of(&bytes);
+    super::staging::install_manifest(command, &manifest, expected)?;
+    check_sources(spec, command)?;
     let published = command.publish(&bytes).map_err(PublicationError::Broker)?;
     if published != expected {
         return Err(PublicationError::WrongObject);

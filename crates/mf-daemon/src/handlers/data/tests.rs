@@ -603,6 +603,25 @@ mod publication {
         use mf_platform::broker;
         use mf_types::{ObjectId, ObjectType, records::DataSource};
 
+        use mf_platform::supervisor::Output;
+        use mf_types::records::{
+            DedupParams, DedupStats, DuplicateKeys, QuarantineShard, ValidationReport,
+        };
+        use mf_wire::record::NamedObject;
+
+        // This fixture exercises installation from verified staging. The
+        // independent worker tests check the contents of each record.
+        fn example() -> (ManifestSpec, DataManifest) {
+            let (spec, mut m) = super::example();
+            let id = |b: &[u8]| *ObjectType::BLOB.id_of(b).as_bytes();
+            m.dedup.parameters = id(b"params");
+            m.dedup.statistics = id(b"stats");
+            m.dedup.normalized_keys = id(b"keys");
+            m.shards[0].content = id(b"shard");
+            m.validation.quarantine.as_mut().unwrap().shard = id(b"private");
+            (spec, m)
+        }
+
         #[derive(Default)]
         struct Calls {
             deny: Option<&'static str>,
@@ -610,6 +629,10 @@ mod publication {
             changed: bool,
             wrong_object: bool,
             candidate: Vec<u8>,
+            wrong_file: bool,
+            change_during_install: bool,
+            live: Option<(broker::Broker, mf_platform::authority::Call)>,
+            installed: Vec<(String, bool)>,
         }
 
         impl Calls {
@@ -625,7 +648,13 @@ mod publication {
         impl MaterialiseCommand for Calls {
             fn observe(&mut self, source: &DataSource) -> broker::Result<(DataSource, Access<'_>)> {
                 let before = self.seen.is_empty();
-                self.step(if before { "start" } else { "recheck" })?;
+                self.step(if before {
+                    "start"
+                } else if self.installed.is_empty() {
+                    "recheck"
+                } else {
+                    "release"
+                })?;
                 let mut current = source.clone();
                 if self.changed && !before {
                     current.content[0] ^= 1;
@@ -650,6 +679,40 @@ mod publication {
                 self.step("evidence")?;
                 Ok(measured(1, evidence(manifest)))
             }
+            fn take_output(&mut self) -> broker::Result<(u64, Output)> {
+                self.step("outputs")?;
+                let (_, m) = example();
+                let report = evidence(&m);
+                let name = ObjectId::from_bytes(m.shards[0].content).to_hex();
+                let staged = staging::staged(&[
+                    (DataManifest::NAME, &self.candidate),
+                    (ValidationReport::NAME, &report),
+                    (QuarantineShard::NAME, b"private"),
+                    (DedupParams::NAME, b"params"),
+                    (DedupStats::NAME, b"stats"),
+                    (DuplicateKeys::NAME, b"keys"),
+                    (&name, if self.wrong_file { b"other" } else { b"shard" }),
+                ]);
+                Ok((1, staged))
+            }
+            fn install_output(
+                &mut self,
+                out: &mut Output,
+                item: &NamedObject,
+                restricted: bool,
+            ) -> broker::Result<ObjectId> {
+                if self.installed.is_empty() {
+                    self.step("install")?;
+                }
+                self.installed.push((item.name().into(), restricted));
+                self.changed |= self.change_during_install;
+                if let Some((broker, call)) = &mut self.live {
+                    return broker.install_output(*call, out, item, restricted, "fixture");
+                }
+                let (key, _) = out.staged(item.name()).unwrap();
+                assert_eq!(item.object(), key.as_bytes());
+                Ok(key)
+            }
             fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId> {
                 self.step("publish")?;
                 assert_eq!(bytes, self.candidate);
@@ -661,7 +724,10 @@ mod publication {
         fn a_lost_grant_stops_before_any_later_operation() {
             let (spec, candidate) = example();
             let bytes = candidate.encode(4096, 32).unwrap();
-            let path = ["start", "prepare", "evidence", "recheck", "publish"];
+            let path = [
+                "start", "prepare", "evidence", "recheck", "outputs", "install", "release",
+                "publish",
+            ];
             for (i, &name) in path.iter().enumerate() {
                 let mut calls = Calls {
                     deny: Some(name),
@@ -683,6 +749,68 @@ mod publication {
                 Ok(ObjectType::BLOB.id_of(&bytes))
             );
             assert_eq!(calls.seen, path);
+            assert_eq!(calls.installed.len(), 7);
+            assert_eq!(calls.installed.last().unwrap().0, DataManifest::NAME);
+            for (name, restricted) in calls.installed {
+                assert_eq!(restricted, name == QuarantineShard::NAME);
+            }
+        }
+
+        #[test]
+        fn a_source_change_during_install_stops_publication() {
+            let (spec, candidate) = example();
+            let mut calls = Calls {
+                candidate: candidate.encode(4096, 32).unwrap(),
+                change_during_install: true,
+                ..Calls::default()
+            };
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Err(PublicationError::Source(SourceError::Changed))
+            );
+            assert_eq!(calls.seen.last(), Some(&"release"));
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[test]
+        fn all_checked_objects_reach_the_store_before_publication() {
+            let (_root, broker, call) = staging::live::store("manifest");
+            let (spec, candidate) = example();
+            let bytes = candidate.encode(4096, 32).unwrap();
+            let mut calls = Calls {
+                candidate: bytes.clone(),
+                live: Some((broker, call)),
+                ..Calls::default()
+            };
+            let id = materialise(&spec, &mut calls, 4096, 32).unwrap();
+            assert_eq!(calls.installed.len(), 7);
+            assert_eq!(calls.seen.last(), Some(&"publish"));
+            let (mut broker, call) = calls.live.unwrap();
+            assert_eq!(broker.read(call, id, 0..bytes.len() as u64).unwrap(), bytes);
+            assert_eq!(
+                broker.read(
+                    call,
+                    ObjectId::from_bytes(candidate.validation.quarantine.unwrap().shard),
+                    0..1
+                ),
+                Err(broker::Error::NotFound)
+            );
+        }
+
+        #[test]
+        fn a_changed_shard_stops_before_the_first_install() {
+            let (spec, candidate) = example();
+            let mut calls = Calls {
+                candidate: candidate.encode(4096, 32).unwrap(),
+                wrong_file: true,
+                ..Calls::default()
+            };
+            assert_eq!(
+                materialise(&spec, &mut calls, 4096, 32),
+                Err(PublicationError::Evidence)
+            );
+            assert!(calls.installed.is_empty());
+            assert_eq!(calls.seen.last(), Some(&"outputs"));
         }
 
         #[test]

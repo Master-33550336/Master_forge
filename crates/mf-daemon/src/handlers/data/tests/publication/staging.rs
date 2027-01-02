@@ -14,7 +14,7 @@ const QUARANTINE: &str = QuarantineShard::NAME;
 fn blob(value: &[u8]) -> ObjectId {
     ObjectType::BLOB.id_of(value)
 }
-fn staged(parts: &[(&str, &[u8])]) -> Output {
+pub(super) fn staged(parts: &[(&str, &[u8])]) -> Output {
     let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
     let mut out = Output::default();
     let mut send = |body| {
@@ -124,4 +124,19 @@ fn verify_all_validation_ids_before_install_and_restrict_quarantine() {
 
 // The local catalog is supported on the same systems as the store checks.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod live;
+pub(super) mod live;
+
+#[test]
+fn the_report_cannot_name_the_same_file_as_quarantine() {
+    let mut v = super::report();
+    v.report = *blob(b"private").as_bytes();
+    v.quarantine = Some(Quarantine { shard: v.report });
+    let mut out = staged(&[(REPORT, b"private"), (QUARANTINE, b"private")]);
+    let mut calls = 0;
+    let result = install_validation(&mut out, 1, &v, |_, _, _| {
+        calls += 1;
+        Ok(blob(b"private"))
+    });
+    assert_eq!(calls, 0);
+    assert_eq!(result, Err(PublicationError::Evidence));
+}

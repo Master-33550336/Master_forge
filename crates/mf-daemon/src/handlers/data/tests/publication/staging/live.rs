@@ -11,15 +11,15 @@ use mf_types::{
 };
 use std::path::PathBuf;
 
-struct Directory(PathBuf);
+pub(in super::super) struct Directory(PathBuf);
 impl Drop for Directory {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
-fn store() -> (Directory, Broker, Call) {
-    let root = std::env::temp_dir().join(format!("mf-validation-{}", std::process::id()));
+pub(in super::super) fn store(name: &str) -> (Directory, Broker, Call) {
+    let root = std::env::temp_dir().join(format!("mf-validation-{name}-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let dir = Directory(root);
     let sub = |name: &str| {
@@ -105,7 +105,7 @@ fn install(
 
 #[test]
 fn install_checked_reports_and_keep_quarantined_rows_private_on_retry() {
-    let (_dir, mut broker, call) = store();
+    let (_dir, mut broker, call) = store("report");
     let (_, manifest) = super::super::example();
     let report = super::super::evidence(&manifest);
     let private = QuarantineShard {
