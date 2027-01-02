@@ -181,6 +181,19 @@ fn closure(root: Key, entries: &Table<'_>, bytes: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
+// The synthetic cycle cases supply their keys at the post-digest boundary.
+#[cfg(test)]
+pub(super) fn replay_closure(bytes: &[u8]) -> Result<()> {
+    let mut entries = Table::new();
+    for e in items(field(bytes, 3)) {
+        let k = key(e);
+        let b = field(e, 2);
+        Value::read(k.0.name(), b).unwrap();
+        assert!(entries.insert(k, b).is_none());
+    }
+    closure((Tag::Region, digest(field(bytes, 2))), &entries, None)
+}
+
 /// Check framing, local spelling, digests and the complete reference graph.
 /// A structurally sound exchange is still untrusted for execution.
 pub fn inspect(bytes: &[u8]) -> Result<Exchange<'_>> {

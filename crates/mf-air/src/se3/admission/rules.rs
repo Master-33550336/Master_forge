@@ -40,9 +40,8 @@ impl Environment<'_> {
                 }
                 match self.signature.settings[k] {
                     SettingType::Number(DType::Bool, ..) => Bool,
-                    SettingType::Number(DType::U64, _, None) => return Err(invalid()),
                     SettingType::Number(d, ..) if !d.floating() => Int,
-                    SettingType::Numbers(d) if !d.floating() && d != DType::U64 => list(Int),
+                    SettingType::Numbers(d) if !d.floating() => list(Int),
                     SettingType::Axes => list(Int),
                     SettingType::Length(_) => Int,
                     _ => return Err(invalid()),
@@ -148,15 +147,7 @@ impl Environment<'_> {
     }
 }
 
-pub(super) fn check(m: &[u8], sig: &Signature, registered: &[u8]) -> Result<()> {
-    let signature_known = field(registered, 4) == field(m, 4);
-    let table_known = signature_known && field(registered, 6) == field(m, 6);
-    let count_value = |e: &Expr, proven: bool| {
-        if !proven && !matches!(e, Expr::Int(_)) {
-            return Err(invalid());
-        }
-        table::known_count(e, sig)
-    };
+pub(super) fn check(m: &[u8], sig: &Signature) -> Result<()> {
     let defaults = items(field(m, 5)).map(tag).collect();
     let mut env = Environment {
         signature: sig,
@@ -165,12 +156,9 @@ pub(super) fn check(m: &[u8], sig: &Signature, registered: &[u8]) -> Result<()> 
         locals: vec![],
         outputs: false,
     };
-    let repeat = if let [ResultRule::Repeat(_, e)] = sig.results.as_slice() {
+    if let [ResultRule::Repeat(_, e)] = sig.results.as_slice() {
         env.expect(e, Int)?;
-        count_value(e, signature_known)?
-    } else {
-        Some(sig.results.len())
-    };
+    }
     env.operands = sig
         .operands
         .iter()
@@ -184,7 +172,12 @@ pub(super) fn check(m: &[u8], sig: &Signature, registered: &[u8]) -> Result<()> 
             )
         })
         .collect();
-    env.outputs = !sig.results.is_empty();
+    // A primitive group supplies no declared shape slot, even when its
+    // minimum is positive. Its ports are determined by the primitive.
+    env.outputs = matches!(
+        sig.results.first(),
+        Some(ResultRule::One(_) | ResultRule::Repeat(..))
+    );
     let numeric = field(m, 10);
     if tag(numeric) == 1 {
         env.expect(&decode::expr(arg(numeric, 0)), Int)?
@@ -245,10 +238,6 @@ pub(super) fn check(m: &[u8], sig: &Signature, registered: &[u8]) -> Result<()> 
                         outputs: false,
                     };
                     counts.expect(&times, Int)?;
-                    let rounds = count_value(&times, table_known)?;
-                    if matches!((rounds, repeat), (Some(a),Some(b)) if a != b) {
-                        return Err(count());
-                    }
                     env.locals.push(Int)
                 }
                 for argument in items(arg(inst, 1)) {
@@ -273,10 +262,25 @@ pub(super) fn check(m: &[u8], sig: &Signature, registered: &[u8]) -> Result<()> 
             _ => return Err(invalid()),
         }
     }
-    if !emitted || !table_known {
+    if !emitted {
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn replay_one_local(slot: u64) -> Result<()> {
+    let m = meaning("core.tensor/reshape@1").unwrap();
+    let sig = decode::signature(field(m.bytes(), 4));
+    let mut env = Environment {
+        signature: &sig,
+        defaults: vec![],
+        operands: vec![true],
+        locals: vec![Int],
+        outputs: true,
+    };
+    env.expect(&Expr::Local(0), Int).unwrap();
+    env.expect(&Expr::Local(slot), Int)
 }
 
 #[cfg(test)]

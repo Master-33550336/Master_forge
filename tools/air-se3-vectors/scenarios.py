@@ -108,6 +108,8 @@ def scenarios(files,objects):
             case('reader','shared cast child in one reader',[r['fresh'] for r in requests],
                  requests=requests,compare='fresh reader for each request')
     split_cases(case)
+    from proof import proofs
+    proofs(case)
     for step in (1,2):
         case('view','nonempty view registration','accept' if step==1 else R.rule,
              operand_shape=[2],groups=[[[2,step]]],largest_index=step)
@@ -154,18 +156,27 @@ def scenarios(files,objects):
         ('length-only open product without conditioned equality',shape),
         ('D vs H*W with conditioned(D,H*W,[])','accept, checked equality remains'),
         ('shapes [N,2] and [M,3] for where',shape),
-        ('negative exponent or negative bit index',R.rule),
-        ('stride([2],1)',R.rule),
+        ('power(1,-1)',R.negative_exponent),('bits(1,-1,1)',R.negative_start),
+        ('stride([2],1)',R.bad_stride),
         ('emit two rounds, local r shadows outer 9',[0,1]),
         ('one body called with repeat lengths 1 and 2','refuse'),
         ('old profile opened by new reader',R.profile),
         ('optional unknown metadata','retain bytes or original read-only'),
-        ('file scale 0 or nonfinite','refuse'),('nonfinite decoded weight','refuse'),
+        ('file group scale 0 or nonfinite','refuse'),('nonfinite decoded weight','refuse'),
         ('codebook index outside K','IndexOutside'),('group difference inexact in F','NotExact'),
         ('digits with twos and base 3',R.setting),
         ('unused object in store','accept'),('unused object in proof list','refuse'),
         ('learning write','off')]:
         case('rules',test,expected)
+    case('rules','finite zero and negative codebook row scales','accept',
+         table=[3],indices=[0,0],row_scales=[0,-1],decoded=[0,-3])
+    case('rules','finite zero and negative codebook table words','accept',
+         table=[0,-1],indices=[0,1],row_scales=[1,1],decoded=[0,-1])
+    for value in ['NaN','+inf','-inf']:
+        case('rules','nonfinite codebook table word','refuse',
+             table=[value],indices=[0],row_scales=[1])
+        case('rules','nonfinite codebook row scale','refuse',
+             table=[3],indices=[0],row_scales=[value])
     for t in ['digits.base','group_dequantize.group']:
         for k in [2**63-1,2**63]:
             case('weight-setting',t,'within setting bounds' if k<2**63 else R.setting,
