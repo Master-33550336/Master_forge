@@ -228,13 +228,17 @@ impl<R: BufRead> Frames<R> {
 
 /// A counted tuple or list. Field sizes are filled in place, so nested
 /// payloads draw on one output budget and never require a second copy.
-struct Tuple {
+pub(crate) struct Tuple {
     bytes: Vec<u8>,
     limit: usize,
 }
 
 impl Tuple {
-    fn start(count: usize, limit: usize) -> Result<Self, Error> {
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    pub(crate) fn start(count: usize, limit: usize) -> Result<Self, Error> {
         let mut out = Self {
             bytes: Vec::new(),
             limit,
@@ -243,7 +247,7 @@ impl Tuple {
         Ok(out)
     }
 
-    fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() > self.limit - self.bytes.len() {
             return Err(Error::Limit);
         }
@@ -254,16 +258,19 @@ impl Tuple {
         Ok(())
     }
 
-    fn count(&mut self, n: usize) -> Result<(), Error> {
+    pub(crate) fn count(&mut self, n: usize) -> Result<(), Error> {
         self.put(&(n as u64).to_le_bytes())
     }
 
-    fn field(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn field(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.count(bytes.len())?;
         self.put(bytes)
     }
 
-    fn nested(&mut self, write: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+    pub(crate) fn nested(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let pos = self.bytes.len();
         self.count(0)?;
         write(self)?;
@@ -342,7 +349,7 @@ impl Number {
             Ok(())
         })?;
         out.field(words)?;
-        Ok(out.bytes)
+        Ok(out.finish())
     }
 }
 
@@ -390,17 +397,17 @@ impl FieldSchema {
             }
             Ok(())
         })?;
-        Ok(out.bytes)
+        Ok(out.finish())
     }
 }
 
-fn count(bytes: &mut &[u8]) -> Result<usize, Error> {
+pub(crate) fn count(bytes: &mut &[u8]) -> Result<usize, Error> {
     let (head, tail) = bytes.split_first_chunk::<8>().ok_or(Error::Layout)?;
     *bytes = tail;
     usize::try_from(u64::from_le_bytes(*head)).map_err(|_| Error::Limit)
 }
 
-fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+pub(crate) fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     let len = count(bytes)?;
     bytes.split_off(..len).ok_or(Error::Layout)
 }
