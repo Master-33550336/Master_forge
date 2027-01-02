@@ -182,6 +182,8 @@ pub struct Output {
     replies: Vec<u8>,
     chunks: Vec<(String, u64, u64)>,
     pending: Vec<u8>,
+    reply: mf_wire::ReplyBuffer,
+    discard: usize,
     directory: Option<PathBuf>,
     files: BTreeMap<String, Stage>,
     refusal: Option<(String, &'static str)>,
@@ -216,11 +218,13 @@ impl Output {
 
     /// Read only to the next length or frame boundary.
     pub(super) fn remaining(&self) -> usize {
-        if self.pending.len() < 4 {
+        if self.discard > 0 {
+            self.discard
+        } else if self.pending.len() < 4 {
             4 - self.pending.len()
         } else {
             let len = u32::from_le_bytes(self.pending[..4].try_into().unwrap()) as usize;
-            len - (self.pending.len() - 4)
+            len - self.reply.consumed()
         }
     }
     /// Accept arbitrary socket splits, including splits inside the length.
@@ -231,22 +235,36 @@ impl Output {
                 self.fence();
             }
             let n = self.remaining().min(data.len());
-            self.pending.extend_from_slice(&data[..n]);
-            data = &data[n..];
+            let (part, rest) = data.split_at(n);
+            data = rest;
+            if self.discard > 0 {
+                self.discard -= n;
+                continue;
+            }
+            if self.pending.len() < 4 {
+                self.pending.extend_from_slice(part);
+                if self.pending.len() == 4 {
+                    let len = self.remaining();
+                    if len == 0 || codec.check_length(len).is_err() {
+                        self.fence();
+                        return;
+                    }
+                }
+                continue;
+            }
+            let left = self.remaining() - n;
+            if self.reply.push(part).is_err() {
+                self.fence();
+                self.discard = left;
+                continue;
+            }
             #[cfg(test)]
             {
-                self.peak_frame = self.peak_frame.max(self.pending.len());
+                self.peak_frame = self.peak_frame.max(4 + self.reply.consumed());
             }
-            if self.pending.len() == 4 {
-                let len = self.remaining();
-                if len == 0 || codec.check_length(len).is_err() {
-                    self.fence();
-                    return;
-                }
-            } else if self.remaining() == 0 {
-                let frame = codec.decode(&self.pending[4..]);
-                self.pending = Vec::new();
-                match frame {
+            if left == 0 {
+                self.pending.clear();
+                match std::mem::take(&mut self.reply).finish(&codec) {
                     Ok(frame) => self.record(frame, &codec),
                     Err(_) => self.fence(),
                 }
@@ -369,13 +387,21 @@ impl Output {
         if !self.complete || !self.pending.is_empty() {
             self.fence();
         }
+        self.pending.clear();
+        self.discard = 0;
         self.directory = None;
     }
     pub fn fence(&mut self) {
         self.complete = false;
         self.fenced = true;
         self.files.clear();
-        self.pending = Vec::new();
+        // Release the part at once. Drain its tail without reading it as a
+        // length. A split length alone still belongs to the current frame.
+        if self.pending.len() == 4 {
+            self.discard = self.remaining();
+            self.pending.clear();
+            self.reply = mf_wire::ReplyBuffer::default();
+        }
     }
     pub fn accepted(&self, attempt: u64) -> bool {
         self.check(attempt, None)
@@ -458,7 +484,7 @@ mod tests {
     use super::*;
     use mf_wire::record::{Chunk, Final};
 
-    fn send(out: &mut Output, body: Message) -> usize {
+    fn packet(body: Message) -> Vec<u8> {
         let mut frame = vec![];
         codec()
             .send(
@@ -469,6 +495,10 @@ mod tests {
                 },
             )
             .unwrap();
+        frame
+    }
+    fn send(out: &mut Output, body: Message) -> usize {
+        let frame = packet(body);
         for part in frame.chunks(37) {
             out.append(part);
         }
@@ -587,6 +617,59 @@ mod tests {
     fn staged_missing() {
         refusal("missing");
     }
+    #[test]
+    fn staged_stop_keeps_the_next_reply() {
+        let part = packet(chunk(2, 1, &vec![7; 65536]));
+        let stopped = packet(Message::Final(Final {
+            attempt: Some(1),
+            sequence: Some(3),
+            outcome: Some(Outcome::Stopped as i32),
+            reason: Some("stopped".into()),
+            outputs: vec![],
+        }));
+        for cut in [part.len() - 1, 1, 2, 3, 4, 4096, 32768, 65536, part.len()] {
+            let mut out = Output::default();
+            send(&mut out, chunk(1, 0, b"x"));
+            out.append(&part[..cut]);
+            assert_eq!(out.files.len(), 1);
+            out.fence();
+            assert!(out.files.is_empty());
+            assert!(out.pending.len() < 4);
+            for piece in part[cut..].chunks(4).chain(stopped.chunks(4)) {
+                out.append(piece);
+            }
+            assert_eq!(out.raw(), stopped, "cut at {cut}");
+            assert!(out.files.is_empty());
+            assert!(!out.accepted(1));
+        }
+    }
+
+    #[test]
+    fn staged_oversize_refused_at_length() {
+        // Frame.chunk, then Chunk.data first, with no payload yet.
+        for (size, length) in [
+            (mf_wire::MAX_PART_BYTES + 1, &[0x81, 0x80, 0x40][..]),
+            (8 * mf_wire::MAX_PART_BYTES, &[0x80, 0x80, 0x80, 4]),
+        ] {
+            let mut out = Output::default();
+            send(&mut out, chunk(1, 0, b"x"));
+            let mut body_length = length.to_vec();
+            body_length[0] += 1 + length.len() as u8;
+            let len = size + 3 + 2 * length.len();
+            out.append(&(len as u32).to_le_bytes());
+            out.append(&[0xaa, 1]);
+            out.append(&body_length);
+            out.append(&[42]);
+            for byte in length {
+                assert!(!out.fenced);
+                out.append(&[*byte]);
+            }
+            assert!(out.fenced);
+            assert!(out.files.is_empty());
+            assert!(out.pending.is_empty());
+        }
+    }
+
     #[test]
     fn staged_many_chunks() {
         let mut out = Output::default();
