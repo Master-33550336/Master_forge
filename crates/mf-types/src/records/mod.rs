@@ -1,7 +1,23 @@
 //! Typed contract data. Encoding checks local structure only. Resolve references,
 //! check authority and re-evaluate policy separately before use.
 //! Regenerate declarations with `python3 crates/mf-types/generate_records.py --write`.
+mod adoption;
+pub use adoption::{AdoptionError, DirectoryObservation};
+#[cfg(test)]
+mod adoption_vectors;
 mod codec;
+mod recipe;
+pub use recipe::RecipeError;
+#[cfg(test)]
+mod recipe_tests;
+#[cfg(test)]
+mod recipe_vectors;
+mod shards;
+pub use shards::{ComponentPopulation, EncodedComponent, ShardError};
+#[cfg(test)]
+mod shard_vectors;
+#[cfg(test)]
+mod shards_tests;
 use crate::Reason;
 use codec::{Fields, Value, Writer, descend, encode, tag};
 pub use codec::{NonEmpty, Set};
@@ -57,6 +73,41 @@ macro_rules! structure {
 }
 
 macro_rules! local_check {
+    (Purpose,$v:expr) => {
+        $v.check().map_err(|e| match e {
+            RecipeError::UnknownPurposeText => Reason::UnknownPurposeText,
+            RecipeError::UnknownPurposeId => Reason::UnknownPurposeId,
+            RecipeError::PurposeMismatch => Reason::PurposeMismatch,
+            _ => Reason::Malformed,
+        })?
+    };
+    (Normalization,$v:expr) => {
+        $v.check().map_err(|_| Reason::UnknownNormalization)?
+    };
+    (OrderedSchema,$v:expr) => {
+        if matches!(&$v.kind, SchemaKind::Fields(names) if names.0.is_empty()) {
+            return Err(Reason::EmptyFields);
+        }
+    };
+    (SuppliedOrder,$v:expr) => {
+        $v.check_unique().map_err(|_| Reason::Duplicate)?
+    };
+    (DedupStats,$v:expr) => {
+        if $v.unique.checked_add($v.repeats) != Some($v.accepted) {
+            return Err(Reason::Malformed);
+        }
+    };
+    (Fraction,$v:expr) => {
+        if $v.denominator == 0 || $v.numerator > $v.denominator {
+            return Err(Reason::Malformed);
+        }
+    };
+    (ValidationReport,$v:expr) => {
+        $v.check_fields()?
+    };
+    (QuarantineRow,$v:expr) => {
+        $v.check_fields()?
+    };
     (Validation,$v:expr) => {
         $v.check_fields()?
     };
@@ -96,7 +147,7 @@ macro_rules! alternatives {
                 let (tag,bytes)=tag(bytes)?;
                 let mut fields=Fields::new(bytes)?;
                 let value=match tag {
-                    $($n=>Self::$case $((fields.field::<$ty>(_child)?))?,)+
+                    $($n=>Self::$case $((alternatives!(@read $name, $case, $ty, fields, _child)))?,)+
                     _=>return Err(Reason::UnknownEnum),
                 };
                 fields.end()?;
@@ -114,7 +165,31 @@ macro_rules! alternatives {
         }
     };
     (@payload $w:ident,$d:ident,$v:ident) => {{ $w.count(1)?; $w.field($v,$d) }};
+    // Let OrderedSchema report an empty list by name. Other list and
+    // framing errors retain their original codec reasons.
+    (@read SchemaKind, Fields, $ty:ty, $fields:ident, $d:ident) => {
+        <$ty>::read_required($fields.take()?, $d, Reason::EmptyFields)?
+    };
+    (@read $name:ident, $case:ident, $ty:ty, $fields:ident, $d:ident) => {
+        $fields.field::<$ty>($d)?
+    };
     (@payload $w:ident,$d:ident) => { $w.count(0) };
+}
+
+// Standalone versioned records share names with existing nested tuples.
+macro_rules! wire_name {
+    (PreviewRecord) => {
+        "Preview@1"
+    };
+    (ConsentRecord) => {
+        "Consent@1"
+    };
+    (QuarantineShard) => {
+        "Quarantine@1"
+    };
+    ($name:ident) => {
+        concat!(stringify!($name), "@1")
+    };
 }
 
 macro_rules! messages {
@@ -145,7 +220,7 @@ macro_rules! messages {
             fn from(v:$name)->Self{Self::$name(Box::new(v))}
         }
         impl $name {
-            pub const NAME:&'static str=concat!(stringify!($name),"@1");
+            pub const NAME:&'static str=wire_name!($name);
             pub const SCHEMA:[u8;32]=$schema;
             pub fn decode(bytes:&[u8],limit:usize,depth:usize)->Result<Self,Reason>{
                 if bytes.len()>limit {return Err(Reason::Size);}
@@ -167,28 +242,38 @@ pub use generated::*;
 
 impl Validation {
     fn check_fields(&self) -> Result<(), Reason> {
-        let v = self;
-        let total = v
-            .accepted
-            .checked_add(v.rejected)
-            .and_then(|n| n.checked_add(v.quarantined));
-        if total != Some(v.framed)
-            || v.quarantined > 0 && v.quarantine.is_none()
-            || v.tolerance.denominator == 0
-            || v.tolerance.numerator > v.tolerance.denominator
-        {
+        if self.quarantined > 0 && self.quarantine.is_none() {
+            return Err(Reason::Malformed);
+        }
+        self.reasons
+            .check_counts(self.framed, self.accepted, self.rejected, self.quarantined)
+    }
+}
+
+impl Set<ReasonCount> {
+    fn check_counts(
+        &self,
+        framed: u64,
+        accepted: u64,
+        rejected: u64,
+        quarantined: u64,
+    ) -> Result<(), Reason> {
+        let total = accepted
+            .checked_add(rejected)
+            .and_then(|n| n.checked_add(quarantined));
+        if total != Some(framed) {
             return Err(Reason::Malformed);
         }
         let mut sums = [0u64; 2];
         let mut seen = std::collections::BTreeSet::new();
-        for reason in &v.reasons.0 {
+        for reason in &self.0 {
             let i = usize::from(matches!(reason.disposition, Disposition::Quarantined));
             if !seen.insert((i, &reason.reason)) {
                 return Err(Reason::Duplicate);
             }
             sums[i] = sums[i].checked_add(reason.count).ok_or(Reason::Malformed)?;
         }
-        if sums != [v.rejected, v.quarantined] {
+        if sums != [rejected, quarantined] {
             return Err(Reason::Malformed);
         }
         Ok(())
@@ -244,3 +329,6 @@ impl Program {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod adoption_tests;

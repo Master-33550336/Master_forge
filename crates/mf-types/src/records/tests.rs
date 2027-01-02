@@ -122,3 +122,58 @@ fn policy_identity_binds_raw_bytes_and_domain() {
     assert_ne!(id, policy_id("\0\u{c8}".as_bytes()));
     assert_ne!(id, identity("w1 program/1", POLICY_SCHEMA, &raw));
 }
+
+#[test]
+fn recipe_family_negotiates_only_version_one() {
+    let schema = Record::schema("ManifestSpec@1").expect("missing manifest spec");
+    for name in [
+        "Purpose",
+        "ManifestSpec",
+        "Framing",
+        "OrderedSchema",
+        "Normalization",
+        "ValidationReport",
+        "Quarantine",
+        "DedupParams",
+        "DedupStats",
+        "DuplicateKeys",
+        "SuppliedOrder",
+    ] {
+        assert_eq!(Record::schema(&format!("{name}@1")), Some(schema), "{name}");
+        assert_eq!(Record::schema(&format!("{name}@2")), None);
+    }
+    assert_ne!(schema, DataManifest::SCHEMA);
+}
+
+#[test]
+fn recipe_schema_pins_its_readme() {
+    let readme = include_bytes!("../../../../schemas/contracts/recipe/README.md");
+    let mut hash = blake3::Hasher::new_derive_key("w1 contracts/1 schema");
+    hash.update(&1u64.to_le_bytes());
+    hash.update(&(readme.len() as u64).to_le_bytes());
+    hash.update(readme);
+    let pin = format!("# README digest = {}", hash.finalize().to_hex());
+    assert!(
+        include_str!("../../../../schemas/contracts/recipe.toml")
+            .lines()
+            .any(|s| s == pin)
+    );
+}
+
+#[test]
+fn shard_profile_is_negotiated_and_pins_its_rules() {
+    let schema = Record::schema("ParquetProfile@1").expect("missing shard profile");
+    assert_ne!(schema, DataManifest::SCHEMA);
+    assert_eq!(Record::schema("ParquetProfile@2"), None);
+    let rules = include_bytes!("../../../../schemas/contracts/shards/README.md");
+    let mut hash = blake3::Hasher::new_derive_key("w1 contracts/1 schema");
+    hash.update(&1u64.to_le_bytes());
+    hash.update(&(rules.len() as u64).to_le_bytes());
+    hash.update(rules);
+    let pin = format!("# README digest = {}", hash.finalize().to_hex());
+    assert!(
+        include_str!("../../../../schemas/contracts/shards.toml")
+            .lines()
+            .any(|s| s == pin)
+    );
+}

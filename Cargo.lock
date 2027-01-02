@@ -204,6 +204,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-decision-j2"
+version = "0.1.0"
+dependencies = [
+ "forge-decision",
+ "hex",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "forge-decision-j3"
+version = "0.1.0"
+dependencies = [
+ "forge-decision-j2",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -325,6 +342,8 @@ name = "mf-check"
 version = "0.1.0"
 dependencies = [
  "forge-decision",
+ "forge-decision-j2",
+ "forge-decision-j3",
  "mf-types",
 ]
 

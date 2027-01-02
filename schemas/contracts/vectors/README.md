@@ -36,6 +36,31 @@ expected failure. Readers need no particular diagnostic wording.
 The reader checks framing, coverage, scalars and local Decode rules.
 Opaque fields use synthetic data. Decode alone establishes no authority.
 
+## adoption-admission.jsonl
+
+Run the named `check` on `inputs`. Compare `disposition` and the fields in
+`expected`. Fields ending in `_hex` are bytes in plain hex. IDs start with
+`0x`. Hash the length-prefixed tag `mf-object/1 blob` and length-prefixed
+record bytes with plain BLAKE3. Lengths are u64 little endian, with no
+tuple count. PreviewRecord and ConsentRecord have wire names Preview@1
+and Consent@1. The Preview and Consent tuples keep their original bytes.
+
+* `directory` supplies synthetic observations from the daemon. Assume a
+  verified peer and session unless stated otherwise. For a retained
+  handle compare the fresh ID with `retained_id`. Neither the handle
+  kind nor the observations come from a client record.
+* `binding` starts with the same live, approved scope as `unchanged`.
+  Decode `live_directory_hex` as DirectoryGrant and `identity_hex` as
+  DirectoryIdentity. Check the standalone preview and consent, approval
+  ID and Binding in the order in the adoption schema. The manifest is
+  the one in `exact_file`. Only `changed` differs from the baseline.
+  The two expected IDs are recomputed from the supplied records.
+* `create` uses a new preview and explicit approval of the supplied
+  consent. Check the create flag before writing anything.
+* `manifest` supplies the entire file. The accepted export equals the
+  input byte for byte. On refusal offer read-only recovery. Never adopt,
+  export a prefix or rewrite the file.
+
 ## delivery-admission.jsonl
 
 For each `case`, decode both `baseline_hex` and `mutated_hex` as `record`.
@@ -56,6 +81,35 @@ and the single change. It does not run a dispatcher or recipient.
   settlement behind it. In `retry_new_draw` the replacement keys point
   to the state after another draw. Keep unresolved work pending.
 
+## rust-template.jsonl
+
+Run `python3 -I -B tools/contract-vectors/rust_template.py` to check this
+file separately. Add `--write` to regenerate it. The check recomputes the
+grammar digest and support pin, checks the summaries and counts coverage.
+These are parse expectations only. They confer no authority to run code.
+
+Each `name` identifies one case. Use the UTF-8 bytes of `source` as lib.rs
+with the exact grammar version, schema digest, package fields and pinned
+support.rs. Apply only the overrides in `package`. Additional files are
+empty. For `support_patch`, replace byte `before` at zero-based `offset`
+with `after`. The resulting SHA-256 must equal `sha256`. Keep the original
+pin for the comparison.
+
+`disposition` is `accepted` or a name from the reject table. Only accepted
+rows have a non-null `summary`. Parameter types in `params` start at v0.
+`types` and `values` are the two result tuples. Each `body` row gives the
+production followed by its operands in source order. A call is
+`[callee, arguments, required_try]`. The last value says whether the call
+ends in `?`. A loop gives its slot, start and bound. `else` switches arms
+and `end` closes a block, loop or branch.
+
+* `W_mul32` covers form 0. Form 1 expands a multiply and add with a carry.
+  Form 2 squares matching flat elements of a vector. Form 3 checks for a
+  nonempty vector and emits once with a one-element view at offset zero
+  and its input length converted to i32.
+* For the standalone read and write cases use a one-element slice and
+  index zero. In `foreign_call`, getpid names a foreign C function.
+
 ## policy-id.jsonl
 
 `definition_hex` holds raw bytes captured from `Policy::definition()`.
@@ -63,3 +117,68 @@ The two checker examples in `tests/revisions.rs` are p@1 with flag f
 and p@200 with continuous x and token outputs t and z. Use the raw bytes
 with `schema_digest` to reproduce `policy_id` under `w1 policy/1`.
 The generator checks both published digest lists before writing vectors.
+
+## recipe-admission.jsonl
+
+Run only the named `check` on `inputs`. Compare its `disposition` and the
+details in `expected`. Fields ending in `_hex` are exact bytes in plain hex.
+Use the record names in the tables for decoding. In particular the table
+name QuarantineShard carries the version string Quarantine@1.
+
+* `pair` tests framing, transform and ordered schema together. A null
+  transform means none. Empty Fields, a duplicate occurrence and invalid
+  Purpose pairs already fail decoding in negative.jsonl.
+* `sources` checks uniqueness by revision and split. `order` checks coverage
+  against the one source and framed count given. Positions may be reordered.
+* `manifest` compares only the seven shared inputs. The tolerance comparison
+  distinguishes 0/1 from 0/2. Other references are opaque for this check.
+* `tolerance` assumes all other publication conditions hold. Compare
+  `left` (quarantined times denominator) with `right` (numerator times
+  framed) as exact unsigned 128-bit integers. Preserve the JSON integers.
+* `metadata` uses a fields/1 record with line and note. Color is external.
+  Compare the plain BLAKE3 duplicate key and the manifest blob ID before
+  and after each edit. Check that the manifest names the DuplicateKeys
+  bytes. Blob IDs hash the length-prefixed tag `mf-object/1 blob` and
+  length-prefixed bytes, with u64 little-endian lengths and no tuple count.
+* `decoded` checks an already decoded numeric/1 row against OrderedSchema.
+  Each `f64_bits` word is written most significant digit first. The source
+  examples store the words in little-endian order. Two exact halfway
+  decimals round in opposite directions. Negative zero keeps its sign.
+* `source` uses synthetic data rows. A refused header stops the whole source.
+  Otherwise compare completeness, each row's disposition and half-open
+  byte span, normalized bytes when decoded, skipped ordinals, SuppliedOrder,
+  DuplicateKeys, ValidationReport and any Quarantine shard. `content` is
+  the blob ID of all source bytes, including any header. Complete describes
+  framing only. A CSV row short of its header is quarantined. Eleven cells
+  under eleven names decode and are rejected against shape [12].
+
+## shard-admission.jsonl
+
+Run the named `check` on `inputs`. Compare `disposition` and `expected`.
+Hex byte strings use plain hex. Blob IDs here include the `0x` prefix.
+The manifest IDs are opaque fixtures. These checks do not admit manifests.
+
+* `population` encodes the given entries in order, including an empty
+  list for encoding only. `whole_records` instead checks a population
+  against the supplied order and dispositions for one manifest.
+* `table` checks a bare index list against the population size and weight.
+  Its ID describes the exact input bytes even for a refusal. Compare
+  numeric indices, preserving all 64 bits.
+* `component` gives all three bare preimages and their blob IDs. Compare
+  the two variants with component_base. One changes only a start in an
+  unselected entry, the other only the second eligible index.
+* `decode` rejects malformed bare objects of the given contract type.
+* `parquet` uses accepted text rows in source order. Cut the normalized
+  bytes at the supplied span lengths per shard. Each group pairs its
+  `fragment_hex` array with its spans in order. An empty string is a
+  present empty value. `validate_spans` checks a proposed result against
+  the accepted records. Neither check compares Parquet file bytes.
+* `groups` describes one text row in one shard. Repeat the given fragment
+  `repeat` times, append the last fragment once, then the raw delimiter.
+  Each fragment is one span. For each group compare its count and first
+  and last spans. Interior spans keep the first span's occurrence, raw
+  range and length, advancing both offsets by that length on each row.
+* `tokens` packs the given token rows in little-endian order. Assign
+  zero-based ordinals in the same revision and split as the text rows.
+  `token_count` checks only the payload byte count against the encoded
+  shard's elements and word width, including multiplication overflow.
