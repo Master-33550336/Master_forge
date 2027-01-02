@@ -192,3 +192,37 @@ fn signed_zero_roots() {
     });
     assert_ne!(roots[0], roots[1]);
 }
+
+#[test]
+fn profile_cross_reads_reject_even_with_fresh_object_ids() {
+    use mf_air::se3::{self, Codec, External, Pin, Program};
+    let (b, lock) = graph();
+    let lock = locked(&lock);
+    let old = b.encode_segment(2).unwrap();
+    let old_id = ObjectType::AIR_SEGMENT.id_of(&old);
+    let old_root = b.ordered(2).unwrap();
+
+    // The typed tensor addition comes solely from the definition table.
+    let name = "core.tensor/add@1";
+    assert!(se3::primitive(name).is_none());
+    let addition = se3::meaning(name).unwrap();
+    let pin = Pin::new(se3::PROFILE, Some(*se3::schema()), Codec::Se3).unwrap();
+    let program = Program::from_inventory(&b, 2, &[External::Input(0)]).unwrap();
+    let current = program.encode(&[pin], &se3::Approvals::default()).unwrap();
+    let opened = se3::read_program(&current, &[pin]).unwrap();
+    assert_eq!(opened.encode(), current);
+    assert_eq!(
+        opened.preimage(se3::Tag::Meaning, *addition.digest()),
+        Some(addition.bytes())
+    );
+    assert_ne!(opened.root(), old_root.as_bytes());
+
+    let wrong = ObjectType::AIR_SEGMENT.id_of(&current);
+    assert!(current.len() <= LIMIT.bytes);
+    assert!(decode(&current, wrong, &lock, LIMIT).is_err());
+    assert!(se3::inspect(&old).is_err());
+    assert!(se3::read_program(&old, &[pin]).is_err());
+    assert_eq!(decode(&old, old_id, &lock, LIMIT).unwrap(), b);
+    assert_eq!(b.encode_segment(2).unwrap(), old);
+    assert_eq!(b.ordered(2).unwrap(), old_root);
+}

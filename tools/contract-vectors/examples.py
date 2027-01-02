@@ -4,7 +4,8 @@ from hashlib import sha256
 from itertools import cycle
 import struct
 
-from schema import FAMILY, FIELDS, KINDS, LITERALS, cases, digest, frame
+from policy import DEFINITIONS
+from schema import FAMILY, FIELDS, KINDS, LITERALS, version, cases, digest, frame
 
 
 def encode(t, value, path='', replace=None):
@@ -29,7 +30,7 @@ def encode(t, value, path='', replace=None):
         label, target = cases(t)[tag]
         return struct.pack('<I', tag) + frame(part(target, v, label) for v in args)
     if kind in ('tuple', 'record'):
-        header = [(t + '@1').encode()] if kind == 'record' else []
+        header = [version(t)] if kind == 'record' else []
         return frame(header + [part(k, value[n], n) for n, k in FIELDS[t]])
     if t in ('digest', 'handle', 'uuid', 'bytes'):
         return bytes.fromhex(value.removeprefix('0x'))
@@ -58,9 +59,49 @@ def scalar(t, path):
     }[t]
 
 
+def comparison_requests(hashes):
+    programs = samples('Program', hashes, 'Program')
+
+    def ref(i):
+        program = programs[i]
+        return dict(schedule_id=program['schedule_id'],
+                    program_id='0x' + identity('Program', program, hashes))
+
+    population = [
+        dict(key='aa', value=['Number', -0.0]),
+        dict(key='b', value=['Bounds', [1.25, -2.5]]),
+        dict(key='c', value=['Categories', ['z', 'a']]),
+        dict(key='d', value=['Bounds', []]),
+        dict(key='é', value=['Categories', []]),
+    ]
+    workload = dict(id='w', op='mul', t=2, d=3, c=4, dtype='f64', device='cpu',
+                    implementation='scalar', population=population)
+    run = dict(subject='candidate', attempt=1, epoch=2, input='input', reference='reference',
+               carry='carry', provenance='origin', evaluator='judge')
+    first = dict(case=255, repeat=255, workload=workload, run=run)
+    base = dict(candidate=ref(0), reference=ref(1), policy='0x' + DEFINITIONS[0],
+                generator_version=1, seed=0x0102030405060708, cases=[first])
+    # Cross a byte boundary in both numeric components, then reset repeat.
+    last = dict(case=256, repeat=0, workload=dict(workload, id='other', population=[]), run=run)
+    return [base, dict(base, candidate=ref(-1)), dict(base, reference=ref(2)),
+            dict(base, policy='0x' + DEFINITIONS[1]), dict(base, generator_version=2),
+            dict(base, seed=base['seed'] + 1),
+            dict(base, cases=[first, dict(first, repeat=256), last])]
+
+
 def samples(t, hashes, path):
+    if FAMILY.get(t) == 'recipe.toml':
+        special = recipe_samples(t, path)
+        if special is not None:
+            return special
+    if t == 'ComparisonRequest':
+        return comparison_requests(hashes)
     if t == 'Arithmetic':
         path = t
+    if t == 'DirectoryIdentity':
+        # Only the platform tag differs, including for high-bit file IDs.
+        return [dict(platform=[platform], device=0xf1234567, file=0xfedcba9889abcdef)
+                for platform in ('Unix', 'Windows')]
     if t == 'Codec':
         return [{'name': r + '@1', 'schema': '0x' + hashes[FAMILY[r]].hex()}
                 for r in ('WorkerEffect', 'WorkerContinuation')]
@@ -105,6 +146,13 @@ def samples(t, hashes, path):
     rows = []
     for _ in range(length):
         obj = {name: next(stream) for name, stream in streams.items()}
+        if t == 'ManifestSpec':
+            obj['tolerance'] = dict(numerator=0, denominator=1)
+            for source in obj['sources']:
+                if source['purposes']:
+                    source['purposes'] = ['evaluation', 'training']
+            for transform in obj['transforms']:
+                transform['version'] = 'csv→numeric/1'
         if t == 'Validation':
             dirty = bool(obj['reasons'])
             obj.update(framed=10 if dirty else 7, accepted=7, rejected=int(dirty),
@@ -118,3 +166,31 @@ def samples(t, hashes, path):
             copy[key]['target' if key == 'placement' else 'entry'] = '0x' + 'ab' * 32
             rows.append(copy)
     return rows
+
+
+def recipe_samples(t, path):
+    if t == 'Purpose':
+        return [dict(text='training', id=1), dict(text='evaluation', id=2)]
+    if t == 'Normalization':
+        return [dict(transform='identity')]
+    if t == 'NumericLayout':
+        return [dict(dtype='f64', shape=shape) for shape in ([2, 3], [])]
+    if t == 'DedupStats':
+        return [dict(accepted=7, unique=5, repeats=2)]
+    if t == 'ValidationReport':
+        schema = scalar('digest', path)[0]
+        reasons = [dict(disposition=[d], reason=r, count=1)
+                   for d, names in [('Rejected', 'schema_reference field_count dtype shape'),
+                                    ('Quarantined', 'invalid_utf8 field_count invalid_layout invalid_decimal non_finite')]
+                   for r in names.split()]
+        return [dict(ordered_schema=schema, framed=10, accepted=1, rejected=4, quarantined=5,
+                     reasons=sorted(reasons, key=lambda v: encode('ReasonCount', v)), input_complete=True),
+                dict(ordered_schema=schema, framed=1, accepted=1, rejected=0, quarantined=0,
+                     reasons=[], input_complete=False)]
+    if t == 'QuarantineShard':
+        rows = []
+        for n, raw in enumerate((b'\xff\n', b'\xc0\n')):
+            occurrence = dict(revision=scalar('digest', path)[0], split='train', ordinal=n)
+            rows.append(dict(occurrence=occurrence, raw_start=n * 2, raw_end=n * 2 + 2,
+                             raw='0x' + raw.hex(), reason='invalid_utf8', disposition=['Quarantined']))
+        return [dict(rows=rows), dict(rows=[])]
