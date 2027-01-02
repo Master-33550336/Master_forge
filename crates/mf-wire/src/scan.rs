@@ -97,6 +97,162 @@ fn byte_length(name: &str, field: &str, n: usize) -> Result<(), Reason> {
         _ => Err(Reason::Digest),
     }
 }
+/// Check the lengths in a worker reply as each field header arrives. Skip
+/// unknown fields in Frame and Chunk without buffering their contents.
+/// The finished record still goes through the full schema and codec checks.
+#[derive(Default)]
+pub struct ReplyBuffer {
+    bytes: Vec<u8>,
+    header: Vec<u8>,
+    consumed: usize,
+    value_left: usize,
+    skip: bool,
+    seen: Vec<(&'static str, i32)>,
+    // End in the input, and the range of the length word in bytes.
+    chunk: Option<(usize, std::ops::Range<usize>)>,
+}
+
+impl ReplyBuffer {
+    pub fn consumed(&self) -> usize {
+        self.consumed
+    }
+
+    pub fn push(&mut self, mut input: &[u8]) -> Result<(), Reason> {
+        if input.len() > super::MAX_BYTES - self.consumed {
+            return Err(Reason::Size);
+        }
+        while !input.is_empty() {
+            if self.value_left != 0 {
+                let n = self.value_left.min(input.len());
+                if !self.skip {
+                    // Grow with actual reads, never past the end of the field.
+                    if self.bytes.len() + n > self.bytes.capacity() {
+                        let grow = self.bytes.len().max(n).min(self.value_left);
+                        self.bytes.reserve_exact(grow);
+                    }
+                    self.bytes.extend_from_slice(&input[..n]);
+                }
+                self.consumed += n;
+                self.value_left -= n;
+                input = &input[n..];
+            } else {
+                self.header.push(input[0]);
+                self.consumed += 1;
+                input = &input[1..];
+                self.read_header()?;
+            }
+            if let Some((end, length)) = &self.chunk
+                && self.consumed == *end
+            {
+                if self.value_left != 0 || !self.header.is_empty() {
+                    return Err(Reason::Malformed);
+                }
+                // Skipping an extension inside Chunk shortens its envelope.
+                let size = self.bytes.len() - length.end;
+                let mut encoded = Vec::new();
+                prost::encoding::encode_varint(size as u64, &mut encoded);
+                if self.bytes[length.clone()] != encoded {
+                    self.bytes.splice(length.clone(), encoded);
+                }
+                self.chunk = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_header(&mut self) -> Result<(), Reason> {
+        use prost::encoding::{WireType, decode_key};
+        let mut input = self.header.as_slice();
+        let Ok((tag, wire)) = decode_key(&mut input) else {
+            return incomplete(&self.header);
+        };
+        let key_len = self.header.len() - input.len();
+        let size = match wire {
+            WireType::Varint | WireType::LengthDelimited => {
+                let Ok(n) = var(&mut input) else {
+                    return incomplete(&self.header[key_len..]);
+                };
+                if wire == WireType::Varint {
+                    0
+                } else {
+                    usize::try_from(n).map_err(|_| Reason::Size)?
+                }
+            }
+            WireType::SixtyFourBit => 8,
+            WireType::ThirtyTwoBit => 4,
+            _ => return Err(Reason::Malformed),
+        };
+        let end = self.consumed.checked_add(size).ok_or(Reason::Size)?;
+        if end > self.chunk.as_ref().map_or(super::MAX_BYTES, |c| c.0) {
+            return Err(Reason::Size);
+        }
+        let name = if self.chunk.is_some() {
+            "Chunk"
+        } else {
+            "Frame"
+        };
+        let field = SCHEMA
+            .messages
+            .iter()
+            .find(|d| d.name() == name)
+            .and_then(|d| d.field.iter().find(|f| f.number() == tag as i32));
+        self.skip = field.is_none();
+        self.value_left = size;
+        if let Some(field) = field {
+            // Frame and Chunk have no repeated fields. Count oneof members
+            // together so a second part cannot occupy another full buffer.
+            let slot = (name, field.oneof_index.unwrap_or(-field.number()));
+            if self.seen.contains(&slot) {
+                return Err(Reason::Duplicate);
+            }
+            self.seen.push(slot);
+            let expected = match field.r#type() {
+                Type::Uint32 | Type::Uint64 => WireType::Varint,
+                _ => WireType::LengthDelimited,
+            };
+            if expected != wire {
+                return Err(Reason::Malformed);
+            }
+            let start = self.bytes.len() + key_len;
+            self.bytes.reserve_exact(self.header.len());
+            self.bytes.extend_from_slice(&self.header);
+            if wire == WireType::LengthDelimited {
+                match (name, field.name()) {
+                    ("Frame", "request_id") if size != size_of::<u128>() => {
+                        return Err(Reason::Malformed);
+                    }
+                    ("Frame", "chunk") => {
+                        self.chunk = Some((end, start..self.bytes.len()));
+                        self.value_left = 0;
+                    }
+                    ("Chunk", "data") => byte_length(name, field.name(), size)?,
+                    ("Chunk", "name") if size > MAX_TEXT => return Err(Reason::Size),
+                    _ => {}
+                }
+            }
+        }
+        self.header.clear();
+        Ok(())
+    }
+
+    pub fn finish(self, codec: &super::Codec) -> Result<super::Frame, Reason> {
+        codec.check_length(self.consumed)?;
+        if self.value_left != 0 || !self.header.is_empty() || self.chunk.is_some() {
+            return Err(Reason::Malformed);
+        }
+        codec.decode_owned(self.bytes)
+    }
+}
+
+// A protobuf word ends within ten bytes. Only a split word can need more input.
+fn incomplete(word: &[u8]) -> Result<(), Reason> {
+    if word.len() < 10 && word.iter().all(|b| b & 128 != 0) {
+        Ok(())
+    } else {
+        Err(Reason::Malformed)
+    }
+}
+
 fn inspect(
     schema: &[DescriptorProto],
     name: &str,
@@ -223,6 +379,45 @@ pub fn check(input: &[u8], depth: usize) -> Result<(), Reason> {
 mod tests {
     use super::*;
     use crate::MAX_DEPTH;
+    #[test]
+    fn reply_checks_lengths_before_buffering() {
+        // Chunk with two data fields, a long name, or an unfinished word.
+        for (input, why) in [
+            (&[0xaa, 1, 6, 42, 1, 0, 42, 1][..], Reason::Duplicate),
+            (&[0xaa, 1, 0x84, 32, 26, 0x81, 32], Reason::Size),
+            (&[0xaa, 1, 1, 0x80], Reason::Malformed),
+            (&[18, 0x80, 0x80, 0x80, 4], Reason::Malformed),
+        ] {
+            assert_eq!(ReplyBuffer::default().push(input), Err(why));
+        }
+    }
+
+    #[test]
+    fn reply_skips_extensions_and_accepts_reordered_fields() {
+        use crate::{Codec, JOBS, MAX_BYTES};
+        let codec = Codec::new(MAX_BYTES, MAX_DEPTH, &[JOBS]).unwrap();
+        let mut bytes = vec![8, 1, 18, 16];
+        bytes.extend([0; 16]);
+        // Unknown fixed-width fields and a large extension inside Chunk.
+        bytes.extend([0xa5, 6, 0, 0, 0, 0, 0xaa, 1]);
+        let mut chunk = vec![42, 1, 7, 0xa2, 6, 0x80, 0x80, 0x40];
+        chunk.resize(chunk.len() + MAX_PART_BYTES, 0);
+        chunk.extend([32, 0, 26, 1, b'x', 16, 1, 8, 1]);
+        prost::encoding::encode_varint(chunk.len() as u64, &mut bytes);
+        bytes.extend(chunk);
+        bytes.extend([0xa1, 6]);
+        bytes.extend([0; 8]);
+        let expected = codec.decode(&bytes).unwrap();
+        assert_eq!(codec.decode_owned(bytes.clone()).unwrap(), expected);
+        let mut reply = ReplyBuffer::default();
+        for piece in bytes.chunks(3) {
+            reply.push(piece).unwrap();
+        }
+        assert_eq!(reply.consumed(), bytes.len());
+        assert!(reply.bytes.capacity() < MAX_TEXT);
+        assert_eq!(reply.finish(&codec).unwrap(), expected);
+    }
+
     #[test]
     fn schema_is_acyclic_and_every_list_has_a_budget() {
         fn height(name: &str, remaining: usize) -> usize {

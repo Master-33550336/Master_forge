@@ -276,3 +276,80 @@ impl SegmentStore for Segments {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn staged_restricted_read() {
+    use crate::store::RevisionType;
+    let (mut b, c, mut permit, root) = decision_broker("restricted-read");
+    let bytes = b"private worker result";
+    let len = bytes.len() as u64;
+    let id = b
+        .stage_intent(c, bytes, RevisionType::Report, "fixture")
+        .unwrap();
+    let review = b
+        .review(
+            c,
+            &Proposal {
+                id: 1,
+                policy: 1,
+                evidence_epoch: 1,
+                deadline: 50,
+                cells: [(1, (Cell::default(), bytes.to_vec()))].into(),
+                evidence: vec![1],
+            },
+        )
+        .unwrap();
+    b.decide(c, RequestId::from_raw(1), &review, Action::Accept)
+        .unwrap();
+    assert_eq!(b.read(c, id, 0..len).unwrap(), bytes);
+    // JOIN: the installer sets the classification in its own transaction.
+    let entry = Entry::new(Operation::Effect, Some(c), id.as_bytes());
+    b.write(c, Right::WriteNew, &entry, |db| {
+        assert_eq!(
+            db.execute(
+                "UPDATE artifact SET classification='restricted' WHERE digest=?",
+                [id.as_bytes()]
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(b.read(c, id, 0..len), Err(Error::NotFound));
+    assert_eq!(b.read(c, id, 1..len), Err(Error::NotFound));
+    assert_eq!(b.list(c).unwrap().entries, vec![id]);
+    let page = b
+        .view(
+            c,
+            PageRequest {
+                cursor: ViewCursor {
+                    project: 2,
+                    incarnation: 1,
+                    after_seq: 1,
+                },
+                viewport: 0,
+                page: 0,
+                max_items: 2,
+                max_bytes: 4096,
+            },
+        )
+        .unwrap();
+    assert!(matches!(page,View::Page(p) if p.objects == vec![*id.as_bytes()]));
+    let child = Call { grant: 2, ..c };
+    permit.parent = Some(c.grant);
+    permit.objects = Some([(id, 0..len)].into());
+    b.grant(child, permit.clone()).unwrap();
+    let wrong = Call { grant: 3, ..c };
+    permit.objects = Some([(mf_types::ObjectType::BLOB.id_of(b"other"), 0..len)].into());
+    b.grant(wrong, permit).unwrap();
+    assert_eq!(b.read(wrong, id, 0..len), Err(Error::NotFound));
+    assert_eq!(b.read(child, id, 0..len).unwrap(), bytes);
+    let mut other = child;
+    other.actor.audience += 1;
+    assert_eq!(b.read(other, id, 0..len), Err(Error::NotFound));
+    b.revoke(child.grant).unwrap();
+    assert_eq!(b.read(child, id, 0..len), Err(Error::NotFound));
+    drop(b);
+    std::fs::remove_dir_all(root).unwrap();
+}
