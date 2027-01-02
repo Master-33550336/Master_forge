@@ -137,10 +137,13 @@ fn every_frozen_field_is_bound_again_at_use() {
 }
 
 mod publication {
-    use super::super::{ManifestSpec, PublicationError, check_publishable, check_spec};
+    use super::super::{
+        ManifestSpec, MaterialiseEvidence, PublicationError, check_publishable, check_spec,
+    };
     use mf_types::records::{
-        Completeness, DataManifest, Dedup, Disposition, Fraction, NonEmpty, Quarantine,
-        ReasonCount, Set, Transform, Validation,
+        Completeness, DataManifest, Dedup, Disposition, Fraction, NonEmpty, Occurrence,
+        OrderedSchema, ParquetProfile, Quarantine, ReasonCount, RecordSpan, Representation,
+        SchemaKind, Set, Shard, ShardPlan, Transform, Validation,
     };
 
     fn report() -> Validation {
@@ -245,6 +248,68 @@ mod publication {
         .unwrap()
     }
 
+    fn schema_bytes() -> Vec<u8> {
+        OrderedSchema {
+            kind: SchemaKind::Text,
+        }
+        .encode(4096, 32)
+        .unwrap()
+    }
+
+    fn occurrence(ordinal: u64) -> Occurrence {
+        Occurrence {
+            revision: [1; 32],
+            split: "train".into(),
+            ordinal,
+        }
+    }
+
+    fn measured(eligible: u64, report: Vec<u8>) -> MaterialiseEvidence<'static> {
+        // The fixture's own measurements must survive mutations to the candidate.
+        static ROWS: std::sync::OnceLock<[Occurrence; 3]> = std::sync::OnceLock::new();
+        let rows = ROWS.get_or_init(|| [occurrence(0), occurrence(1), occurrence(2)]);
+        MaterialiseEvidence {
+            eligible,
+            report,
+            ordered_schema: schema_bytes(),
+            accepted: rows
+                .iter()
+                .map(|occurrence| {
+                    let start = occurrence.ordinal * 2;
+                    mf_types::records::AcceptedRow {
+                        occurrence,
+                        raw_start: start,
+                        raw_end: start + 2,
+                        elements: 1,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn candidate_needs_a_resolved_matching_schema_and_full_row_inventory() {
+        use super::super::read_candidate;
+        let (spec, m) = example();
+        let raw = m.encode(4096, 32).unwrap();
+        for change in [
+            (|e: &mut MaterialiseEvidence<'_>| e.ordered_schema[0] ^= 1)
+                as fn(&mut MaterialiseEvidence<'_>),
+            |e| {
+                e.accepted.pop();
+            },
+            |e| e.accepted.swap(0, 1),
+            |e| e.accepted[0].elements += 1,
+        ] {
+            let mut observed = measured(3, evidence(&m));
+            change(&mut observed);
+            assert_eq!(
+                read_candidate(&spec, &raw, |_| Ok(observed), 4096, 32),
+                Err(PublicationError::Evidence)
+            );
+        }
+    }
+
     fn example() -> (ManifestSpec, DataManifest) {
         let spec = ManifestSpec {
             sources: NonEmpty(vec![super::source()]),
@@ -255,7 +320,12 @@ mod publication {
                 tokenizer_or_encoder: Some([23; 32]),
             }],
             framing: [24; 32],
-            ordered_schema: [25; 32],
+            ordered_schema: *mf_types::ObjectType::BLOB.id_of(&schema_bytes()).as_bytes(),
+            shard_plan: ShardPlan {
+                representation: Representation::Parquet,
+                max_elements: 8,
+                parquet_profile: Some(ParquetProfile::id_v1().unwrap()),
+            },
             normalization: [26; 32],
             supplied_order: [27; 32],
             tolerance: report().tolerance,
@@ -263,7 +333,22 @@ mod publication {
         let mut manifest = DataManifest {
             sources: spec.sources.clone(),
             transforms: spec.transforms.clone(),
-            shards: vec![],
+            shard_plan: spec.shard_plan.clone(),
+            shards: vec![Shard {
+                content: [18; 32],
+                representation: Representation::Parquet,
+                elements: 3,
+                spans: (0..3)
+                    .map(|n| RecordSpan {
+                        occurrence: occurrence(n),
+                        raw_start: 2 * n,
+                        raw_end: 2 * n + 2,
+                        record_offset: 0,
+                        shard_offset: n,
+                        length: 1,
+                    })
+                    .collect(),
+            }],
             licence_set: Set(vec![[3; 32]]),
             dedup: Dedup {
                 parameters: [31; 32],
@@ -299,6 +384,7 @@ mod publication {
             |m| m.ordered_schema[0] ^= 1,
             |m| m.normalization[0] ^= 1,
             |m| m.supplied_order[0] ^= 1,
+            |m| m.shard_plan.max_elements += 1,
             |m| {
                 m.validation.tolerance = Fraction {
                     numerator: 2,
@@ -342,19 +428,38 @@ mod publication {
         use super::super::read_candidate;
         let (spec, manifest) = example();
         let bytes = manifest.encode(4096, 32).unwrap();
-        let read =
-            |data: &[u8]| read_candidate(&spec, data, |m| Ok((1, evidence(m))), bytes.len(), 32);
+        let read = |data: &[u8]| {
+            read_candidate(
+                &spec,
+                data,
+                |m| Ok(measured(1, evidence(m))),
+                bytes.len(),
+                32,
+            )
+        };
         assert_eq!(read(&bytes), Ok(manifest.clone()));
         assert_eq!(
             read(&bytes[..bytes.len() - 1]),
             Err(PublicationError::Malformed)
         );
         assert_eq!(
-            read_candidate(&spec, &bytes, |m| Ok((1, evidence(m))), bytes.len() - 1, 32),
+            read_candidate(
+                &spec,
+                &bytes,
+                |m| Ok(measured(1, evidence(m))),
+                bytes.len() - 1,
+                32
+            ),
             Err(PublicationError::Malformed)
         );
         assert_eq!(
-            read_candidate(&spec, &bytes, |m| Ok((1, evidence(m))), bytes.len(), 1),
+            read_candidate(
+                &spec,
+                &bytes,
+                |m| Ok(measured(1, evidence(m))),
+                bytes.len(),
+                1
+            ),
             Err(PublicationError::Malformed)
         );
 
@@ -385,6 +490,32 @@ mod publication {
     }
 
     #[test]
+    fn plausible_spans_must_match_the_independent_accepted_rows() {
+        use super::super::read_candidate;
+        let (spec, m) = example();
+        for change in [
+            (|s: &mut [RecordSpan]| s[0].raw_end -= 1) as fn(&mut [RecordSpan]),
+            |s| {
+                s[0].occurrence = occurrence(1);
+                s[1].occurrence = occurrence(0);
+            },
+            |s| {
+                s[0].length = 2;
+                s[1].shard_offset = 2;
+                s[1].length = 0;
+            },
+        ] {
+            let mut changed = m.clone();
+            change(&mut changed.shards[0].spans);
+            let bytes = changed.encode(4096, 32).unwrap();
+            assert_eq!(
+                read_candidate(&spec, &bytes, |_| Ok(measured(3, evidence(&m))), 4096, 32),
+                Err(PublicationError::Evidence)
+            );
+        }
+    }
+
+    #[test]
     fn candidate_requires_the_exact_report_object() {
         use super::super::read_candidate;
         let (spec, mut m) = example();
@@ -392,7 +523,7 @@ mod publication {
         m.validation.report[0] ^= 1;
         let bytes = m.encode(4096, 32).unwrap();
         assert_eq!(
-            read_candidate(&spec, &bytes, |_| Ok((3, report)), 4096, 32),
+            read_candidate(&spec, &bytes, |_| Ok(measured(3, report)), 4096, 32),
             Err(PublicationError::Evidence)
         );
     }
@@ -402,8 +533,15 @@ mod publication {
         use super::super::read_candidate;
         let (spec, m) = example();
         let bytes = m.encode(4096, 32).unwrap();
-        let read =
-            |eligible| read_candidate(&spec, &bytes, |_| Ok((eligible, evidence(&m))), 4096, 32);
+        let read = |eligible| {
+            read_candidate(
+                &spec,
+                &bytes,
+                |_| Ok(measured(eligible, evidence(&m))),
+                4096,
+                32,
+            )
+        };
         assert_eq!(read(3), Ok(m.clone()));
         for eligible in [0, 4] {
             assert_eq!(read(eligible), Err(PublicationError::Eligibility));
@@ -418,7 +556,7 @@ mod publication {
         m.validation.tolerance.denominator = 7;
         let bytes = m.encode(4096, 32).unwrap();
         assert_eq!(
-            read_candidate(&spec, &bytes, |_| Ok((3, evidence(&m))), 4096, 32),
+            read_candidate(&spec, &bytes, |_| Ok(measured(3, evidence(&m))), 4096, 32),
             Err(PublicationError::Tolerance)
         );
     }
@@ -445,7 +583,7 @@ mod publication {
                     read_candidate(
                         &spec,
                         &m.encode(4096, 32).unwrap(),
-                        |_| Ok((1, report.clone())),
+                        |_| Ok(measured(1, report.clone())),
                         4096,
                         32
                     ),
@@ -506,9 +644,9 @@ mod publication {
             fn verify_evidence(
                 &mut self,
                 manifest: &DataManifest,
-            ) -> broker::Result<(u64, Vec<u8>)> {
+            ) -> broker::Result<MaterialiseEvidence<'_>> {
                 self.step("evidence")?;
-                Ok((1, evidence(manifest)))
+                Ok(measured(1, evidence(manifest)))
             }
             fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId> {
                 self.step("publish")?;

@@ -4,7 +4,8 @@ mod publication;
 mod source;
 
 pub use publication::{
-    ManifestSpec, MaterialiseCommand, PublicationError, materialise, read_candidate,
+    ManifestSpec, MaterialiseCommand, MaterialiseEvidence, PublicationError, materialise,
+    read_candidate,
 };
 pub use source::{Access, RegisteredSource, SourceError, register_source};
 

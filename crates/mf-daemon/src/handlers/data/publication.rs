@@ -2,7 +2,10 @@
 //! accepts only metadata and hashes, never the source or quarantine bytes.
 use super::{Access, SourceError, register_source};
 use mf_platform::broker;
-use mf_types::records::{Completeness, DataManifest, DataSource, Validation, ValidationReport};
+use mf_types::records::{
+    AcceptedRow, Completeness, DataManifest, DataSource, OrderedSchema, Validation,
+    ValidationReport,
+};
 use mf_types::{ObjectId, ObjectType};
 use std::fmt;
 
@@ -30,7 +33,7 @@ impl fmt::Display for PublicationError {
             Self::Source(reason) => return reason.fmt(f),
             Self::WrongObject => "Published object differs from the checked manifest. Reconcile the job receipt.",
             Self::Malformed => "Invalid manifest. Check its format, counts and input limits.",
-            Self::Evidence => "Validation report differs from the manifest. Recheck the captured evidence.",
+            Self::Evidence => "Manifest differs from its evidence. Recheck the schema, rows and validation report.",
             Self::Spec => "Manifest differs from the approved inputs. Rebuild from the approved specification.",
             Self::Version => "A transform has no version. Record the version used to prepare the data.",
             Self::Licence => "The manifest omits source rights. Supply all inherited licences.",
@@ -53,6 +56,7 @@ pub(super) fn check_spec(
         || spec.normalization != manifest.normalization
         || spec.supplied_order != manifest.supplied_order
         || spec.tolerance != manifest.validation.tolerance
+        || spec.shard_plan != manifest.shard_plan
     {
         return Err(PublicationError::Spec);
     }
@@ -85,12 +89,21 @@ pub(super) fn check_publishable(v: &Validation, eligible: u64) -> Result<(), Pub
     Ok(())
 }
 
+/// Trusted measurements in supplied order, independent of the proposed spans.
+/// The worker retains the raw payloads.
+pub struct MaterialiseEvidence<'a> {
+    pub eligible: u64,
+    pub report: Vec<u8>,
+    pub ordered_schema: Vec<u8>,
+    pub accepted: Vec<AcceptedRow<'a>>,
+}
+
 /// Decode under the call's limits. This neither publishes the candidate nor
 /// authorizes a read. The caller must resolve its evidence and current rights.
-pub fn read_candidate(
+pub fn read_candidate<'a>(
     spec: &ManifestSpec,
     bytes: &[u8],
-    verify: impl FnOnce(&DataManifest) -> broker::Result<(u64, Vec<u8>)>,
+    verify: impl FnOnce(&DataManifest) -> broker::Result<MaterialiseEvidence<'a>>,
     limit: usize,
     depth: usize,
 ) -> Result<DataManifest, PublicationError> {
@@ -101,10 +114,22 @@ pub fn read_candidate(
     if v.completeness != Completeness::Complete {
         return Err(PublicationError::Incomplete);
     }
-    let (eligible, bytes) = verify(&manifest).map_err(PublicationError::Broker)?;
-    if ObjectType::BLOB.id_of(&bytes).as_bytes() != &v.report {
+    let MaterialiseEvidence {
+        eligible,
+        report: bytes,
+        ordered_schema,
+        accepted,
+    } = verify(&manifest).map_err(PublicationError::Broker)?;
+    if ObjectType::BLOB.id_of(&bytes).as_bytes() != &v.report
+        || ObjectType::BLOB.id_of(&ordered_schema).as_bytes() != &spec.ordered_schema
+    {
         return Err(PublicationError::Evidence);
     }
+    let schema = OrderedSchema::decode(&ordered_schema, limit, depth)
+        .map_err(|_| PublicationError::Evidence)?;
+    manifest
+        .check_shards(spec, &schema.kind, accepted)
+        .map_err(|_| PublicationError::Evidence)?;
     let report =
         ValidationReport::decode(&bytes, limit, depth).map_err(|_| PublicationError::Evidence)?;
     if report.ordered_schema != manifest.ordered_schema
@@ -128,8 +153,11 @@ pub trait MaterialiseCommand {
     fn observe(&mut self, source: &DataSource) -> broker::Result<(DataSource, Access<'_>)>;
     /// Run the fenced job and return only the captured manifest bytes.
     fn prepare(&mut self, spec: &ManifestSpec) -> broker::Result<Vec<u8>>;
-    /// Resolve the referenced evidence and return the eligible count and captured report bytes.
-    fn verify_evidence(&mut self, manifest: &DataManifest) -> broker::Result<(u64, Vec<u8>)>;
+    /// Resolve captured evidence and verify the shard contents against the accepted rows.
+    fn verify_evidence(
+        &mut self,
+        manifest: &DataManifest,
+    ) -> broker::Result<MaterialiseEvidence<'_>>;
     /// Publish these exact bytes under the current attempt and request.
     fn publish(&mut self, bytes: &[u8]) -> broker::Result<ObjectId>;
 }
@@ -157,7 +185,14 @@ pub fn materialise(
 ) -> Result<ObjectId, PublicationError> {
     check_sources(spec, command)?;
     let bytes = command.prepare(spec).map_err(PublicationError::Broker)?;
-    read_candidate(spec, &bytes, |m| command.verify_evidence(m), limit, depth)?;
+    let borrowed = &mut *command;
+    read_candidate(
+        spec,
+        &bytes,
+        move |m| borrowed.verify_evidence(m),
+        limit,
+        depth,
+    )?;
     check_sources(spec, command)?;
     let expected = ObjectType::BLOB.id_of(&bytes);
     let published = command.publish(&bytes).map_err(PublicationError::Broker)?;

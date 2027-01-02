@@ -56,6 +56,11 @@ fn job(v: &Value) -> (ManifestSpec, BTreeMap<String, Vec<u8>>) {
     };
     files.insert("source.0".into(), data);
     let spec = ManifestSpec {
+        shard_plan: ShardPlan {
+            representation: Representation::Parquet,
+            max_elements: 1024,
+            parquet_profile: Some(ParquetProfile::id_v1().unwrap()),
+        },
         sources: NonEmpty(vec![source]),
         transforms: i["transform"]
             .as_str()
@@ -528,4 +533,17 @@ fn quarantine_charges_the_row_vector_even_for_tiny_payloads() {
     files.insert("source.0".into(), source);
     let error = run(&spec, &files).unwrap_err();
     assert!(error.contains("limit"), "{error}");
+}
+
+#[test]
+fn token_storage_requires_the_declared_numeric_schema() {
+    let v = cases().find(|v| v["case"] == "crlf").unwrap();
+    let (mut spec, files) = job(&v);
+    spec.shard_plan = ShardPlan {
+        representation: Representation::U16,
+        max_elements: 1,
+        parquet_profile: None,
+    };
+    let error = run(&spec, &files).unwrap_err();
+    assert_eq!(error, mf_types::Reason::RecordNeedsParquet.to_string());
 }

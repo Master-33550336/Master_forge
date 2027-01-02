@@ -101,6 +101,9 @@ impl DataWorker {
             self.depth,
         )
         .map_err(|_| "Invalid ordered schema or memory limit. Check the type and field list.")?;
+        spec.shard_plan
+            .check_schema(&schema.kind)
+            .map_err(|reason| reason.to_string())?;
         let size = match &schema.kind {
             SchemaKind::Fields(names) => strings(&names.0),
             SchemaKind::Numeric(layout) => layout_bytes(layout),

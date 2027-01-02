@@ -305,7 +305,7 @@ pub enum Number {
 }
 
 impl Number {
-    fn layout(self, shape: &[u64]) -> Result<(&'static str, u64), Error> {
+    pub(crate) fn layout(self, shape: &[u64]) -> Result<(&'static str, u64), Error> {
         let (name, width) = match self {
             Self::F32 => ("f32", 4u64),
             Self::F64 => ("f64", 8),

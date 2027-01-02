@@ -1,8 +1,11 @@
 //! The manifest identifies the entire file, including the footer. The writer's
 //! schema, grouping, batch boundaries and page limits are part of that identity.
+use crate::records::Number;
 use mf_types::{
-    ObjectType,
-    records::{Occurrence, ParquetProfile, Representation, Shard},
+    ObjectType, Reason,
+    records::{
+        Occurrence, ParquetProfile, RecordSpan, Representation, SchemaKind, Shard, ShardPlan,
+    },
 };
 use parquet::{
     basic::{Compression, Encoding},
@@ -18,13 +21,13 @@ use std::{
     io::{self, Write},
 };
 
-// JOIN: check each cut and the profile against the agreed shard plan.
 const GROUP: usize = 65_536;
 const PAGE: usize = 1_048_576;
 const BATCH: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShardError {
+    Contract(Reason),
     Limit,
     Write,
     Span,
@@ -32,6 +35,7 @@ pub enum ShardError {
 impl fmt::Display for ShardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Contract(reason) => return reason.fmt(f),
             Self::Limit => {
                 "Shard exceeds the byte budget or page format. Check the quota and fragment sizes."
             }
@@ -150,7 +154,109 @@ mod span_tests;
 pub struct Accepted<'a> {
     pub occurrence: Occurrence,
     pub raw: std::ops::Range<u64>,
+    /// Normalized record bytes for Parquet or raw little-endian token words.
     pub payload: &'a [u8],
+}
+
+/// Cut only in supplied order. The sink stages complete files and must discard
+/// the attempt on any error. Bound both file and span storage per shard.
+pub fn write_shards(
+    plan: &ShardPlan,
+    schema: &SchemaKind,
+    accepted: &[Accepted<'_>],
+    limit: usize,
+    mut emit: impl FnMut(Shard, Vec<u8>) -> Result<(), ShardError>,
+) -> Result<(), ShardError> {
+    plan.check_schema(schema).map_err(ShardError::Contract)?;
+    let (width, expected) = match (&plan.representation, schema) {
+        (Representation::Parquet, _) => (1, None),
+        (representation, SchemaKind::Numeric(layout)) => {
+            let (width, number) = if *representation == Representation::U16 {
+                (2, Number::U16)
+            } else {
+                (4, Number::U32)
+            };
+            let (_, bytes) = number
+                .layout(&layout.shape)
+                .map_err(|_| ShardError::Contract(Reason::TokenCountMismatch))?;
+            (width, Some(bytes))
+        }
+        _ => return Err(ShardError::Contract(Reason::RecordNeedsParquet)),
+    };
+    let mut flush = |spans: &mut Vec<RecordSpan>, fragments: &mut Vec<&[u8]>, elements: u64| {
+        let file = if plan.representation == Representation::Parquet {
+            write_parquet(fragments, limit)?
+        } else {
+            let mut file = Vec::new();
+            file.try_reserve_exact(elements as usize * width)
+                .map_err(|_| ShardError::Limit)?;
+            for fragment in fragments.iter() {
+                file.extend_from_slice(fragment);
+            }
+            file
+        };
+        fragments.clear();
+        emit(
+            Shard {
+                representation: plan.representation.clone(),
+                elements,
+                content: *ObjectType::BLOB.id_of(&file).as_bytes(),
+                spans: std::mem::take(spans),
+            },
+            file,
+        )
+    };
+    let mut spans = Vec::new();
+    let mut fragments = Vec::new();
+    let mut remaining = limit;
+    let mut used = 0;
+    for row in accepted {
+        if row.raw.end < row.raw.start {
+            return Err(ShardError::Contract(Reason::WrongRawRange));
+        }
+        if expected.is_some_and(|bytes| bytes != row.payload.len() as u64) {
+            return Err(ShardError::Contract(Reason::TokenCountMismatch));
+        }
+        let elements = (row.payload.len() / width) as u64;
+        let mut offset = 0;
+        // Even an empty row contributes one present span.
+        loop {
+            let length = (plan.max_elements - used).min(elements - offset);
+            if used + length > (limit / width) as u64 {
+                return Err(ShardError::Limit);
+            }
+            remaining = remaining
+                .checked_sub(size_of::<RecordSpan>() + size_of::<&[u8]>())
+                .and_then(|n| n.checked_sub(row.occurrence.split.len()))
+                .ok_or(ShardError::Limit)?;
+            spans.try_reserve(1).map_err(|_| ShardError::Limit)?;
+            fragments.try_reserve(1).map_err(|_| ShardError::Limit)?;
+            spans.push(RecordSpan {
+                occurrence: row.occurrence.clone(),
+                raw_start: row.raw.start,
+                raw_end: row.raw.end,
+                record_offset: offset,
+                shard_offset: used,
+                length,
+            });
+            fragments
+                .push(&row.payload[offset as usize * width..(offset + length) as usize * width]);
+            used += length;
+            offset += length;
+            if used == plan.max_elements {
+                flush(&mut spans, &mut fragments, used)?;
+                used = 0;
+                remaining = limit;
+            }
+            if offset == elements {
+                break;
+            }
+        }
+    }
+    if !spans.is_empty() {
+        flush(&mut spans, &mut fragments, used)?;
+    }
+    Ok(())
 }
 
 /// Check coverage independently of shard cut policy. Recreate the expected

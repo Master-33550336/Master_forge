@@ -5,8 +5,8 @@ use mf_data::records::{Decoder, FieldSchema, duplicate_key, scan};
 use mf_types::{
     ObjectId, ObjectType,
     records::{
-        Completeness, DataManifest, DataSource, Dedup, Fraction, NonEmpty, Set, Transform,
-        Validation,
+        Completeness, DataManifest, DataSource, Dedup, Fraction, NonEmpty, Occurrence,
+        ParquetProfile, RecordSpan, Representation, Set, Shard, ShardPlan, Transform, Validation,
     },
 };
 
@@ -41,7 +41,30 @@ fn subject(metadata: &[(&str, &[u8])], column: &str) -> ([u8; 32], DataManifest)
             settings: [5; 32],
             tokenizer_or_encoder: Some([6; 32]),
         }],
-        shards: vec![],
+        shard_plan: ShardPlan {
+            representation: Representation::Parquet,
+            max_elements: 1024,
+            parquet_profile: Some(ParquetProfile::id_v1().unwrap()),
+        },
+        shards: vec![Shard {
+            content: *ObjectType::BLOB
+                .id_of(&mf_data::shards::write_parquet(&[&bytes], 4096).unwrap())
+                .as_bytes(),
+            representation: Representation::Parquet,
+            elements: bytes.len() as u64,
+            spans: vec![RecordSpan {
+                occurrence: Occurrence {
+                    revision: [1; 32],
+                    split: "train".into(),
+                    ordinal: 0,
+                },
+                raw_start: 0,
+                raw_end: bytes.len() as u64,
+                record_offset: 0,
+                shard_offset: 0,
+                length: bytes.len() as u64,
+            }],
+        }],
         licence_set: Set(vec![[2; 32]]),
         dedup: Dedup {
             parameters: [7; 32],
@@ -111,6 +134,7 @@ fn rights_decoder_validation_and_order_are_in_manifest_identity() {
         |m| m.normalization[0] ^= 1,
         |m| m.framing[0] ^= 1,
         |m| m.supplied_order[0] ^= 1,
+        |m| m.shard_plan.max_elements += 1,
     ];
     for change in changes {
         let mut changed = original.clone();
