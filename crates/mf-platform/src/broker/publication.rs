@@ -98,37 +98,39 @@ impl Broker {
         request: RequestId,
         data: &[u8],
     ) -> Result<ObjectId> {
-        self.ready()?;
-        let db = &self.store.db;
-        for right in [Right::Execute, Right::Read, Right::WriteNew, Right::Promote] {
-            check(db, c, right)?;
-        }
         let id = mf_types::ObjectType::BLOB.id_of(data);
         let req = request.raw().to_le_bytes();
         // Stage only the bytes of a new request. A repeat needs no room, and the
         // transaction below decides and records its answer.
-        let new = owner(db, c, k).and_then(|()| receipt(db, req, run, k, id));
+        let new = self.preflight(|db| {
+            for right in [Right::Execute, Right::Read, Right::WriteNew, Right::Promote] {
+                check(db, c, right)?;
+            }
+            Ok(matches!(
+                owner(db, c, k).and_then(|()| receipt(db, req, run, k, id)),
+                Ok(false)
+            ))
+        })?;
         let epoch = k.generation.to_be_bytes();
         let entry = Entry::new(Operation::Publish, Some(c), &req)
             .with(run.to_le_bytes())
             .with(key_bytes(k))
             .with(id.as_bytes());
-        let staged = match new {
-            Ok(false) => {
-                let row = entry.row(&Answered::of("Done", &id));
-                let parts = std::iter::once(data);
-                let staged = self.store.stage_all(parts, |growth| {
-                    growth.rows("issued", 1)?;
-                    growth.rows("publication", 1)?;
-                    // A saved ledger is written again as a whole.
-                    for table in ["ledger_node", "ledger_op", "ledger_post", "ledger_amount"] {
-                        growth.refilled(table)?;
-                    }
-                    growth.long_row("chain", row)
-                });
-                staged?.map_err(Error::CatalogFull)?.pop()
-            }
-            _ => None,
+        let staged = if new {
+            let row = entry.row(&Answered::of("Done", &id));
+            let parts = std::iter::once(data);
+            let staged = self.store.stage_all(parts, |growth| {
+                growth.rows("issued", 1)?;
+                growth.rows("publication", 1)?;
+                // A saved ledger is written again as a whole.
+                for table in ["ledger_node", "ledger_op", "ledger_post", "ledger_amount"] {
+                    growth.refilled(table)?;
+                }
+                growth.long_row("chain", row)
+            });
+            staged?.map_err(Error::CatalogFull)?.pop()
+        } else {
+            None
         };
         let result = self.write(c, Right::Promote, &entry, |db| {
             owner(db, c, k)?;

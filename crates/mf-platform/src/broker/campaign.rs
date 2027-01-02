@@ -29,7 +29,7 @@ impl Broker {
         }
         self.write(c, Right::Promote, &entry, |db| {
             check(db, c, Right::Read)?;
-            if let Some(pin) = repeated::<Pin>(db, c, &entry, "Done")? {
+            if let Some(pin) = self.repeated::<Pin>(db, c, &entry, "Done")? {
                 return if lookup(db, id)?.valid() {
                     Ok(pin)
                 } else {
@@ -75,7 +75,7 @@ impl Broker {
             Entry::new(Operation::StartWork, Some(c), &work.to_le_bytes()).with(id.to_le_bytes());
         self.write(c, Right::Execute, &entry, |db| {
             check(db, c, Right::Read)?;
-            if let Some(pin) = repeated(db, c, &entry, "Done")? {
+            if let Some(pin) = self.repeated(db, c, &entry, "Done")? {
                 return Ok(pin);
             }
             let pin = lookup(db, id)?;
