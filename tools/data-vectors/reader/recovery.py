@@ -14,7 +14,7 @@ def exercise(spec, out, stats):
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         journal = directory / 'committed'
-        shards.write_files(spec['manifest'], directory)
+        shards.write_files(spec, directory)
         events = ['delivery'] * len(out['positions'])
         events += ['cut' for c in out['cursors'] if 'cut' in c]
         events += ['install'] * (len(spec['chain'])-1)
@@ -51,7 +51,7 @@ def exercise(spec, out, stats):
 
 
 def open_files(spec, directory):
-    records = shards.map_files(spec['manifest'], spec['lengths'], r.require, directory)
+    records = shards.map_files(spec, r.require, directory)
     units, _ = shards.population(spec, records)
     tables, blocks = r.resolve(spec, spec['program'], units)
     return units, tables, blocks

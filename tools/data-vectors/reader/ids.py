@@ -1,59 +1,30 @@
 """Blob IDs and counted tuples for the four order records."""
-import ctypes
 import json
-import os
 from pathlib import Path
-import subprocess
-import tempfile
-import tomllib
+import sys
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.append(str(ROOT / 'tools/contract-vectors'))
+from schema import blob_id as blob, fingerprints, frame
+from recipe import wire
 
-
-def load():
-    home = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo'))
-    packages = tomllib.loads((ROOT / 'Cargo.lock').read_text())['package']
-    version, = [p['version'] for p in packages if p['name'] == 'blake3']
-    src = next((home / 'registry/src').glob(f'*/blake3-{version}/c'))
-    with tempfile.TemporaryDirectory() as tmp:
-        lib = Path(tmp) / 'hash.so'
-        shim = Path(tmp) / 'hash.c'
-        shim.write_text("""
-#include "blake3.h"
-void sum32(const void *b, size_t n, unsigned char *out) {
-    blake3_hasher state;
-    blake3_hasher_init(&state);
-    blake3_hasher_update(&state, b, n);
-    blake3_hasher_finalize(&state, out, 32);
-}
-""")
-        subprocess.run(['cc', '-shared', '-fPIC', '-I.', '-DBLAKE3_NO_SSE2',
-                        '-DBLAKE3_NO_SSE41', '-DBLAKE3_NO_AVX2', '-DBLAKE3_NO_AVX512',
-                        '-DBLAKE3_USE_NEON=0', 'blake3.c', 'blake3_dispatch.c',
-                        'blake3_portable.c', str(shim), '-o', str(lib)], cwd=src, check=True)
-        fn = ctypes.CDLL(str(lib)).sum32
-        fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
-        fn.restype = None
-        return fn
-
-
-hash32 = load()
+FAMILIES = {k: v.hex() for k, v in fingerprints().items()
+            if k in ('data.toml', 'recipe.toml', 'shards.toml')}
 raw = bytes.fromhex
+
+
+def store(spec, data):
+    key = blob(data)
+    spec['blobs'][key] = data.hex()
+    return '0x' + key
+
+
+def contract(spec, kind, value):
+    return store(spec, wire(kind, value))
 
 
 def word(x):
     return x.to_bytes(8, 'little')
-
-
-def frame(b):
-    return word(len(b)) + b
-
-
-def blob(b):
-    data = frame(b'mf-object/1 blob') + frame(b)
-    out = ctypes.create_string_buffer(32)
-    hash32(data, len(data), out)
-    return out.raw.hex()
 
 
 def fixture(value):
@@ -62,7 +33,7 @@ def fixture(value):
 
 
 def fields(*parts):
-    return word(len(parts)) + b''.join(map(frame, parts))
+    return frame(parts)
 
 
 def array(items, encode=word):

@@ -7,6 +7,7 @@ from functools import lru_cache
 
 import ids
 import shards
+import manifests
 
 MAX = (1 << 64) - 1
 
@@ -56,19 +57,24 @@ def permutation(seed, number, lap, size, collision):
     return sorted(range(size), key=key)
 
 
+def check_indices(table, size):
+    require(all(0 <= i < size for i in table), 'IndexOutsidePopulation')
+    require(all(a < b for a, b in zip(table, table[1:])), 'IndexOutOfOrder')
+
+
 def resolve(spec, p, units):
     """Resolve identity before reducing weights or ordering ties."""
+    spec['population_id'] = manifests.population_id(spec, units)
     components, tables, blocks = [], [], []
     chain = spec['chain']
     for index, seg in enumerate(chain):
         numbers = []
         for name in seg['names']:
             table = spec['tables'][name]
-            require(all(0 <= x < len(units) for x in table), 'eligible_index')
+            check_indices(table, len(units))
             if table not in tables:
                 tables.append(table)
-                components.append(dict(identity=ids.fixture([p['manifests'], p['window'], table]),
-                                       index_table=ids.blob(ids.array(table)), units=len(table)))
+                components.append(manifests.component(spec, table))
             number = tables.index(table)
             if number in numbers:
                 seg['repeated_entries'] = [numbers.index(number), len(numbers)]
@@ -241,15 +247,12 @@ def verify_batch(planned, fetched, receipt, reference):
 
 def run(spec):
     fault = spec.get('fault')
-    manifest = shards.make(spec)
-    spec['manifest'] = manifest
-    if fault == 'span_gap':
-        manifest['shards'][1]['spans'][0]['record_offset'] += 1
-    if fault == 'span_length':
-        manifest['shards'][0]['spans'][0]['length'] += 1
-    units, excluded = shards.population(spec, shards.read(manifest, spec['lengths'], require))
+    manifests.make(spec)
+    if fault in ('span_gap', 'span_length'):
+        manifests.damage_span(spec, fault)
+    units, excluded = shards.population(spec, shards.read(spec, require))
     limit = spec.get('max_units', 1000)
-    p = dict(manifests=[ids.fixture(manifest)], window=spec['window'], reset='per_unit',
+    p = dict(manifests=sorted(spec['manifest_ids']), window=spec['window'], reset='per_unit',
              permutation=spec['permutation'], max_weight=2**62-1, max_units=limit,
              max_sort_bytes=40*limit, planned_updates=spec['planned_updates'])
     spec['program'] = p

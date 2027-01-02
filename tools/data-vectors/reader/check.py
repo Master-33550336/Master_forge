@@ -136,7 +136,7 @@ def check_special(spec, out):
 
 
 def reopen(spec, out, stats):
-    records = shards.read(spec['manifest'], spec['lengths'], r.require)
+    records = shards.read(spec, r.require)
     units, _ = shards.population(spec, records)
     tables, blocks = r.resolve(spec, spec['program'], units)
     rows, previous = out['positions'], 'zero'
@@ -163,14 +163,137 @@ def reopen(spec, out, stats):
             assert out['reshard']['ranks'] == [x['rank'] for x in changed]
 
 
+def check_manifests(spec):
+    """Rebuild population from the supplied order and independently computed starts."""
+    from audit import read
+    from recipe import blob, wire
+    from schema import blake3
+    import ids
+
+    def resolve(ref):
+        key = ref.removeprefix('0x')
+        assert key in spec['blobs'], f'Unresolved blob {key}'
+        raw = bytes.fromhex(spec['blobs'][key])
+        assert blob(raw)[2:] == key
+        return raw
+
+    def decode(kind, ref):
+        return read(kind, resolve(ref), set(), kind)
+
+    def linked(kind, value):
+        raw = wire(kind, value)
+        key = blob(raw)
+        assert resolve(key) == raw
+        return key
+
+    if 'program' in spec:
+        assert spec['program']['manifests'] == sorted(spec['manifest_ids'])
+    for key in spec['blobs']:
+        resolve(key)
+    order = []
+    for ref, doc, request in zip(spec['manifest_ids'], spec['manifests'],
+                                 spec['manifest_specs'], strict=True):
+        if ref == spec['manifest_ids'][0] and spec['case'] in ('span_gap', 'span_length'):
+            try:
+                decode('DataManifest', ref)
+            except ValueError as exc:
+                assert str(exc) == {'span_gap': 'RecordOffsetMismatch',
+                                    'span_length': 'WrongShardCut'}[spec['case']]
+                continue
+            raise AssertionError('Malformed manifest decoded')
+        assert linked('DataManifest', doc) == '0x' + ref
+        layout = doc['shard_plan']
+        proposed = decode('ManifestSpec', request)
+        for key, val in proposed.items():
+            assert val == (doc['validation'] if key == 'tolerance' else doc)[key]
+        schema = decode('OrderedSchema', doc['ordered_schema'])
+        assert schema == decode('Framing', doc['framing'])
+        assert decode('Normalization', doc['normalization']) == dict(transform='identity')
+        dtype = 'u16' if spec['width'] == 2 else 'u32'
+        assert layout == dict(representation=[dtype.upper()], max_elements=spec['shard_limit'],
+                              parquet_profile=None)
+        n, = schema['kind'][1]['shape']
+        assert schema['kind'] == ['Numeric', dict(dtype=dtype, shape=[n])]
+        source, = doc['sources']
+        assert source['licence'] in doc['licence_set']
+        for field in ('revision', 'licence', 'locality'):
+            resolve(source[field])
+        content = resolve(source['content'])
+        assert b''.join(resolve(shard['content']) for shard in doc['shards']) == content
+        occ = decode('SuppliedOrder', doc['supplied_order'])['occurrences']
+        assert len(occ) == doc['validation']['accepted'] and len(content) == n*spec['width']*len(occ)
+        keys = []
+        for i, row in enumerate(occ):
+            assert row == dict(revision=source['revision'], split=source['split'], ordinal=i)
+            if 'population_id' in spec:
+                assert spec['lengths'][len(order)] == n
+            order.append((ref, row))
+            size = n*spec['width']
+            data = content[i*size:(i+1)*size]
+            normalized = ids.fields(b'numeric/1', dtype.encode(), ids.array([n]), data)
+            keys.append('0x' + blake3(normalized).hex())
+        dedup = doc['dedup']
+        assert decode('DuplicateKeys', dedup['normalized_keys'])['keys'] == keys
+        assert decode('DedupParams', dedup['parameters']) == dict(
+            normalization=doc['normalization'], ordered_schema=doc['ordered_schema'])
+        assert decode('DedupStats', dedup['statistics']) == dict(
+            accepted=len(keys), unique=len(set(keys)), repeats=len(keys)-len(set(keys)))
+        report = decode('ValidationReport', doc['validation']['report'])
+        assert report['input_complete'] and report['ordered_schema'] == doc['ordered_schema']
+        for key in ('accepted', 'rejected', 'quarantined', 'framed', 'reasons'):
+            assert report[key] == doc['validation'][key]
+    if 'population_id' not in spec:
+        assert spec['case'] in ('span_gap', 'span_length')
+        return
+    assert len(order) == len(spec['lengths'])
+    units, _ = independent_units(spec)
+    entries = [dict(manifest='0x'+order[u['record']][0], occurrence=order[u['record']][1],
+                    start=u['start']) for u in units]
+    population = linked('*PopulationEntry', entries)
+    assert population[2:] == spec['population_id']
+    assert resolve(population) == ids.fields(*(
+        ids.fields(bytes.fromhex(e['manifest'][2:]), wire('Occurrence', e['occurrence']),
+                   ids.word(e['start'])) for e in entries))
+    for seg in spec['chain']:
+        if 'components' not in seg:
+            assert spec['case'] in ('duplicate', 'duplicate_zero')
+            continue
+        for name, component in zip(seg['names'], seg['components'], strict=True):
+            table = spec['tables'][name]
+            table_id = linked('*u64', table)
+            identity = linked('ComponentIds', dict(population=population, index_table=table_id))
+            assert resolve(table_id) == ids.array(table)
+            assert resolve(identity) == ids.fields(bytes.fromhex(population[2:]), bytes.fromhex(table_id[2:]))
+            assert component == dict(identity=identity[2:], index_table=table_id[2:], units=len(table))
+
+
+def check_indices():
+    for table, reason in [([0, 3], 'IndexOutsidePopulation'), ([1, 1], 'IndexOutOfOrder'),
+                          ([2, 0], 'IndexOutOfOrder')]:
+        original = table.copy()
+        try:
+            r.check_indices(table, 3)
+        except r.Refused as exc:
+            assert str(exc) == reason and table == original
+        else:
+            raise AssertionError(table)
+    r.check_indices([0, 1, 255, 256], 257)
+
+
 def main():
     check_tickets()
+    import ids
+    pinned = (ids.ROOT / 'schemas/contracts/digests.txt').read_text().splitlines()
+    for name, digest in ids.FAMILIES.items():
+        assert [digest, name] in [line.split() for line in pinned]
     stats = Counter()
     with generate.OUT.open() as file:
         for vector, line in zip(generate.vectors(), file, strict=True):
             assert generate.line(vector) == line, vector['case']
             spec, out = vector['inputs'], vector['expected']
             stats['cases'] += 1
+            check_manifests(spec)
+            stats['manifests'] += len(spec['manifests'])
             if 'refused' in out:
                 stats['refusals'] += 1
                 if spec['case'] == 'skipped':
@@ -182,6 +305,7 @@ def main():
             if spec.get("recovery"):
                 recovery.exercise(spec, out, stats)
             stats['positions'] += len(out['positions'])
+    check_indices()
     print(dict(stats))
 
 

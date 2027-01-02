@@ -12,12 +12,26 @@ name order. The component numbers are global. Each name selects a table
 of indices into the same population. A null window means whole records.
 The collision case replaces all shuffle digests with equal bytes.
 
-The input manifest contains the shard fields and the actual little-endian
-test data in hex. Span offsets and lengths use elements. Raw ranges use
-bytes. The four order records use counted tuples. External inputs such as
-the manifest excerpt and test cuts are opaque fixture objects hashed by
-`ids.fixture`. A test cut holds the stored cursor ID and update number.
-These examples define no production cut or manifest encoding.
+## Replaying the inputs
+
+`inputs.manifests` contains complete DataManifest records in frozen order.
+`manifest_ids` and `manifest_specs` give the corresponding blob IDs in that
+order. The program's manifest set is sorted separately. Raw Numeric has
+a fixed shape, so each change in record length starts a new manifest.
+The global record index continues across manifests. The occurrence ordinal
+starts at zero within each source.
+
+`inputs.blobs` maps unprefixed hex IDs to exact hex bytes for the manifests,
+recipes, evidence, sources, shards, population, tables and component tuples.
+Remove the `0x` prefix from typed contract references for lookup.
+`inputs.families` records the schema digests. Use `population_id`
+for the bare population list. Each component's `identity` names the bare
+pair of population ID and table ID. Shard offsets and lengths use tokens.
+Raw ranges use bytes. The two bad span cases retain the malformed manifest
+bytes. Test cuts still use opaque fixture bytes containing the stored
+cursor ID and update number.
+
+## Expected results
 
 For admitted plans, `expected.positions` covers the full plan from zero.
 Each position gives its rank, component, pass and slot before delivery,

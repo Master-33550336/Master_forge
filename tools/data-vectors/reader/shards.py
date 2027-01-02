@@ -6,67 +6,42 @@ import tempfile
 import ids
 
 
-def make(spec):
-    width, limit = spec['width'], spec['shard_limit']
-    records, pieces = [], []
-    for ordinal, length in enumerate(spec['lengths']):
-        record = b''.join((100*ordinal + j + 1).to_bytes(width, 'little') for j in range(length))
-        records.append(record)
-    source = b''.join(records)
-    revision = ids.blob(source)
-    start = 0
-    for ordinal, data in enumerate(records):
-        offset = 0
-        while offset < len(data)//width:
-            if not pieces or pieces[-1]['elements'] == limit:
-                pieces.append(dict(elements=0, spans=[]))
-            shard = pieces[-1]
-            take = min(limit - shard['elements'], len(data)//width - offset)
-            shard['spans'].append(dict(occurrence=[revision, 'train', ordinal], raw_start=start,
-                                       raw_end=start+len(data), record_offset=offset,
-                                       shard_offset=shard['elements'], length=take))
-            shard['elements'] += take
-            offset += take
-        start += len(data)
-    representation = 'U16' if width == 2 else 'U32'
-    for i, shard in enumerate(pieces):
-        data = source[i*limit*width:(i+1)*limit*width]
-        shard.update(content=ids.blob(data), data=data.hex(), representation=representation)
-    return dict(shard_plan=dict(max_elements=limit, representation=representation, parquet_profile=None),
-                revision=revision, shards=pieces)
-
-
-def read(manifest, lengths, require):
+def read(spec, require):
     with tempfile.TemporaryDirectory() as tmp:
-        write_files(manifest, Path(tmp))
-        return map_files(manifest, lengths, require, Path(tmp))
+        write_files(spec, Path(tmp))
+        return map_files(spec, require, Path(tmp))
 
 
-def write_files(manifest, directory):
-    for i, shard in enumerate(manifest['shards']):
-        (directory / str(i)).write_bytes(bytes.fromhex(shard['data']))
+def write_files(spec, directory):
+    for doc in spec['manifests']:
+        for shard in doc['shards']:
+            key = shard['content'][2:]
+            (directory / key).write_bytes(bytes.fromhex(spec['blobs'][key]))
 
 
-def map_files(manifest, lengths, require, directory):
-    width = 2 if manifest['shard_plan']['representation'] == 'U16' else 4
-    records = [bytearray() for _ in lengths]
-    for i, shard in enumerate(manifest['shards']):
-        path = directory / str(i)
-        with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            require(len(data) == shard['elements']*width, 'span_length')
-            require(ids.blob(data[:]) == shard['content'], 'shard_digest')
-            pos = 0
-            for span in shard['spans']:
-                row = records[span['occurrence'][2]]
-                require(span['shard_offset'] == pos and span['record_offset']*width == len(row),
-                        'span_gap')
-                end = pos + span['length']
-                require(pos < end <= shard['elements'], 'span_length')
-                row.extend(data[pos*width:end*width])
-                pos = end
-            require(pos == shard['elements'], 'span_length')
-    require([len(row)//width for row in records] == lengths, 'span_length')
-    require(ids.blob(b''.join(records)) == manifest['revision'], 'shard_digest')
+def map_files(spec, require, directory):
+    records = []
+    for doc in spec['manifests']:
+        width = 2 if doc['shard_plan']['representation'] == ['U16'] else 4
+        rows = [bytearray() for _ in range(doc['validation']['accepted'])]
+        for shard in doc['shards']:
+            key = shard['content'][2:]
+            with (directory / key).open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                require(len(data) == shard['elements']*width, 'span_length')
+                require(ids.blob(data[:]) == key, 'shard_digest')
+                pos = 0
+                for span in shard['spans']:
+                    row = rows[span['occurrence']['ordinal']]
+                    require(span['shard_offset'] == pos and span['record_offset']*width == len(row),
+                            'span_gap')
+                    end = pos + span['length']
+                    require(pos < end <= shard['elements'], 'span_length')
+                    row.extend(data[pos*width:end*width])
+                    pos = end
+                require(pos == shard['elements'], 'span_length')
+        require(ids.blob(b''.join(rows)) == doc['sources'][0]['content'][2:], 'shard_digest')
+        records.extend(rows)
+    require([len(row)//spec['width'] for row in records] == spec['lengths'], 'span_length')
     return records
 
 
