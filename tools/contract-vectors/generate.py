@@ -87,7 +87,7 @@ def main():
     require(len({r['case'] for r in cases}) == len(cases) == 72, 'recipe cases')
     require(sum(r['check'] == 'pair' for r in cases) == 26, 'recipe pairing matrix')
     shard_cases = list(shards())
-    require(len({r['case'] for r in shard_cases}) == len(shard_cases) == 47, 'shard cases')
+    require(len({r['case'] for r in shard_cases}) == len(shard_cases) == 48, 'shard cases')
     directory = BASE / 'vectors'
     for name, rows in [('positive', positive), ('negative', negative),
                        ('shard-admission', shard_cases), ('recipe-admission', cases),

@@ -176,6 +176,14 @@ def small():
         require(not check_spans(records, candidate), name)
         yield case('span_' + name, 'validate_spans', dict(records=records, shards=candidate), 'Refused')
 
+    # Only the last group may be short. Keep every value and span intact.
+    group, = whole[0]['groups']
+    groups = [{key: values[:1] for key, values in group.items()},
+              {key: values[1:] for key, values in group.items()}]
+    require([len(g['spans']) for g in groups] == [1, 2], 'short non-final group')
+    candidate = [dict(whole[0], groups=groups)]
+    yield case('span_short_nonfinal_group', 'validate_spans', dict(records=records, shards=candidate), 'Refused')
+
 
 def boundaries():
     # One long record. The last fragment is a single byte in either case.
