@@ -1,6 +1,9 @@
 //! Supplied order records. A valid encoding identifies the record, without
 //! granting access or establishing links to the rest of a trajectory.
 mod codec;
+mod links;
+mod tickets;
+pub use links::OrderLinks;
 use mf_types::{ObjectId, ObjectType};
 use std::{collections::BTreeMap, fmt};
 
@@ -242,3 +245,6 @@ impl OrderRecord {
         Ok(ObjectType::BLOB.id_of(&self.encode(limit)?))
     }
 }
+
+#[cfg(test)]
+mod ticket_tests;

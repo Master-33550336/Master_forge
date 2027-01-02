@@ -222,3 +222,257 @@ fn scalar_probes() {
     }
     assert_eq!(count, 9);
 }
+
+// The original references come from the independent example. For a change
+// to a segment, also check a cursor that names the altered bytes. A check
+// of the ID alone would miss the bad counters and weights.
+fn linked(rows: &[Value], change: Option<&Value>) -> [OrderRecord; 5] {
+    [
+        "linked_program",
+        "linked_curriculum",
+        "linked_first",
+        "linked_segment",
+        "linked_cursor",
+    ]
+    .map(|name| {
+        let old = rows.iter().find(|row| row["case"] == name).unwrap();
+        let row = change
+            .filter(|r| name != "linked_first" && r["kind"] == old["kind"])
+            .unwrap_or(old);
+        let data = bytes(&row["encoded"]);
+        OrderRecord::decode(&data, data.len()).unwrap()
+    })
+}
+
+fn check_links(context: &Value, records: &[OrderRecord; 5]) -> Result<(), mf_data::order::Error> {
+    use mf_data::order::OrderLinks;
+    OrderLinks {
+        order: id(&context["order"]),
+        initial: &list(&context["segments"], id),
+        alternatives: &list(&context["alternatives"], id),
+        seed: num(&context["seed"]),
+        step_order: id(&context["step_order"]),
+        predecessor: Boundary::CommittedCut(id(&context["previous_cut"])),
+        current_cut: id(&context["current_cut"]),
+    }
+    .check(&records[0], &records[1], &records[2..4], &records[4], 4096)
+}
+
+fn relink(records: &mut [OrderRecord; 5]) {
+    let id = records[3].id(4096).unwrap();
+    let OrderRecord::Cursor(c) = &mut records[4] else {
+        panic!()
+    };
+    c.chain[1] = id;
+}
+
+#[test]
+fn a_decodable_record_can_still_break_the_supplied_order() {
+    let rows: Vec<_> = vectors().collect();
+    let base = &rows
+        .iter()
+        .find(|row| row["case"] == "linked_program")
+        .unwrap()["context"];
+    check_links(base, &linked(&rows, None)).unwrap();
+    let mut changed = 0;
+    let mut relinked = 0;
+    for row in rows.iter().filter(|r| r["disposition"] == "blocked") {
+        let name = &row["case"];
+        let context = row.get("context").unwrap_or(base);
+        let mut records = linked(&rows, Some(row));
+        assert!(check_links(context, &records).is_err(), "{name}");
+        changed += 1;
+        if row["kind"] == "Segment@1" {
+            relink(&mut records);
+            assert!(
+                check_links(context, &records).is_err(),
+                "{name} with matching cursor reference"
+            );
+            relinked += 1;
+        }
+    }
+    assert_eq!((changed, relinked), (18, 6));
+}
+
+#[test]
+fn correct_totals_do_not_excuse_wrong_component_counts() {
+    let rows: Vec<_> = vectors().collect();
+    let base = &rows
+        .iter()
+        .find(|row| row["case"] == "linked_program")
+        .unwrap()["context"];
+    let mut changed = linked(&rows, None);
+    let OrderRecord::Segment(s) = &mut changed[3] else {
+        panic!()
+    };
+    // Still 64 positions and the same two component numbers.
+    s.counters = vec![(0, 39), (1, 25)];
+    relink(&mut changed);
+    assert!(check_links(base, &changed).is_err());
+
+    let mut changed = linked(&rows, None);
+    let OrderRecord::Cursor(c) = &mut changed[4] else {
+        panic!()
+    };
+    // Still 96 positions, every slot is in range, but 55/33/8 instead of 56/32/8.
+    c.counters = vec![(0, 7, 6), (1, 6, 3), (2, 2, 2)];
+    assert!(check_links(base, &changed).is_err());
+}
+
+fn reappearing() -> (OrderRecord, Vec<OrderRecord>, OrderCursor) {
+    let [program, _, first, second, cursor] = linked(&vectors().collect::<Vec<_>>(), None);
+    let OrderRecord::Segment(mut a) = first else {
+        panic!()
+    };
+    let OrderRecord::Segment(mut b) = second else {
+        panic!()
+    };
+    let OrderRecord::Cursor(mut c) = cursor else {
+        panic!()
+    };
+    a.components[0].units = 3;
+    a.components[1].units = 0;
+    a.stages[0].batch = 1;
+    a.stages[0].weights = vec![1, 0];
+    let mut d = b.clone();
+    b.boundary = 5;
+    b.components = vec![b.components[1]];
+    b.components[0].units = 2;
+    b.counters = vec![(0, 5), (1, 0)];
+    b.stages = vec![Stage {
+        start: 5,
+        end: 32,
+        batch: 1,
+        weights: vec![1],
+    }];
+    d.components = vec![b.components[0], a.components[1], a.components[0]];
+    d.boundary = 8;
+    d.index = 2;
+    d.plan_revision = 3;
+    d.decision = Some(ObjectType::BLOB.id_of(b"third decision"));
+    d.predecessor_cut = Some(ObjectType::BLOB.id_of(b"eight"));
+    d.stages = vec![Stage {
+        start: 8,
+        end: 32,
+        batch: 1,
+        weights: vec![1, 0, 1],
+    }];
+    d.counters = vec![(0, 5), (1, 0), (2, 3)];
+    c.k = 11;
+    c.i = 11;
+    c.counters = vec![(0, 2, 1), (1, 0, 0), (2, 2, 0)];
+    c.boundary = Boundary::CommittedCut(d.predecessor_cut.unwrap());
+    (
+        program,
+        vec![a, b, d]
+            .into_iter()
+            .map(OrderRecord::Segment)
+            .collect(),
+        c,
+    )
+}
+
+fn verify_relinked(
+    p: &OrderRecord,
+    segments: &[OrderRecord],
+    c: &OrderCursor,
+) -> Result<(), mf_data::order::Error> {
+    use mf_data::order::OrderLinks;
+    let mut c = c.clone();
+    c.chain.clear();
+    let mut segments = segments.to_vec();
+    for segment in &mut segments {
+        let OrderRecord::Segment(s) = segment else {
+            panic!()
+        };
+        s.predecessor = c.chain.last().copied();
+        c.chain.push(segment.id(4096)?);
+    }
+    let initial = [c.chain[0]];
+    let rule = ObjectType::BLOB.id_of(b"allowed");
+    let curriculum = OrderRecord::Curriculum(Curriculum {
+        order: c.program,
+        segments: initial.to_vec(),
+        rules: vec![rule],
+    });
+    OrderLinks {
+        order: c.program,
+        initial: &initial,
+        alternatives: &[rule],
+        seed: c.seed,
+        step_order: c.program,
+        predecessor: c.boundary,
+        current_cut: ObjectType::BLOB.id_of(b"eleven"),
+    }
+    .check(p, &curriculum, &segments, &OrderRecord::Cursor(c), 4096)
+}
+
+#[test]
+fn removed_numbers_stay_reserved_when_components_return() {
+    let (p, segments, c) = reappearing();
+    verify_relinked(&p, &segments, &c).unwrap();
+    let mut changed = c.clone();
+    changed.counters[1].1 = 1;
+    assert!(verify_relinked(&p, &segments, &changed).is_err());
+    let mut changed = c.clone();
+    changed.counters[1].2 = 1;
+    assert!(verify_relinked(&p, &segments, &changed).is_err());
+    let mut changed = segments.clone();
+    let OrderRecord::Segment(s) = &mut changed[2] else {
+        panic!()
+    };
+    s.counters.remove(1);
+    assert!(verify_relinked(&p, &changed, &c).is_err());
+    let mut changed = segments.clone();
+    let OrderRecord::Segment(s) = &mut changed[2] else {
+        panic!()
+    };
+    s.components[2].index_table = ObjectType::BLOB.id_of(b"other table");
+    assert!(verify_relinked(&p, &changed, &c).is_err());
+    let mut changed = segments.clone();
+    let OrderRecord::Segment(s) = &segments[1] else {
+        panic!()
+    };
+    let OrderRecord::Segment(t) = &mut changed[2] else {
+        panic!()
+    };
+    t.decision = s.decision;
+    assert!(verify_relinked(&p, &changed, &c).is_err());
+}
+
+#[test]
+fn check_the_planned_suffix_even_at_the_zero_boundary() {
+    let (p, mut segments, mut c) = reappearing();
+    segments.truncate(1);
+    c.k = 0;
+    c.i = 0;
+    c.counters = vec![(0, 0, 0), (1, 0, 0)];
+    c.boundary = Boundary::Zero;
+    verify_relinked(&p, &segments, &c).unwrap();
+    let OrderRecord::Segment(s) = &mut segments[0] else {
+        panic!()
+    };
+    s.stages[0].batch = u64::MAX;
+    assert!(verify_relinked(&p, &segments, &c).is_err());
+    let OrderRecord::Segment(s) = &mut segments[0] else {
+        panic!()
+    };
+    s.stages[0].end = 1;
+    s.stages.push(Stage {
+        start: 1,
+        end: 32,
+        batch: 1,
+        weights: vec![1, 0],
+    });
+    assert!(verify_relinked(&p, &segments, &c).is_err());
+    let OrderRecord::Segment(s) = &mut segments[0] else {
+        panic!()
+    };
+    s.stages[0].batch = u64::MAX - 31;
+    verify_relinked(&p, &segments, &c).unwrap();
+    let OrderRecord::Segment(s) = &mut segments[0] else {
+        panic!()
+    };
+    s.components[0].units = 1001;
+    assert!(verify_relinked(&p, &segments, &c).is_err());
+}
