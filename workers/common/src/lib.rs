@@ -10,8 +10,8 @@ pub use mf_wire::record::Call;
 use mf_wire::{
     Codec, Frame, Message, StreamError,
     record::{
-        Assignment, CallKind, Capture, Charge, Chunk, ExecReport, Final, Heartbeat, NamedObject,
-        Outcome, Value, backend_fault,
+        CallKind, Capture, Charge, Chunk, ExecReport, Final, Heartbeat, NamedObject, Outcome,
+        Value, backend_fault,
     },
 };
 use std::{
@@ -38,13 +38,42 @@ pub struct Backend {
     pub device: String,
     pub version: String,
 }
+/// A verified assignment input with an optional remaining byte allowance.
+pub type BudgetRead<'a> = dyn Fn(&str, ObjectId, Option<usize>) -> io::Result<Vec<u8>> + 'a;
+
 /// Load returns the exact input names for the design. Run receives one
 /// repeat at a time. An operation error belongs to that capture.
 pub trait Worker {
     /// The object type of the design. The loop checks the bytes under it.
     const ARTIFACT: ObjectType;
+    /// Set the job's memory ceiling before the first artifact is read.
+    /// Workers may require a bound and tighten it for their own inputs.
+    fn bind_memory(&mut self, assigned: Option<u64>) -> Result<Option<u64>, String> {
+        Ok(assigned)
+    }
     fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String>;
     fn run(&mut self, call: &Call, repeat: u32) -> Result<Answer, String>;
+    /// The loop scopes this reader to one repeat. An input must match
+    /// both its assigned name and the object ID expected by the design.
+    /// Workers without additional inputs keep their usual run method.
+    fn run_with_inputs(
+        &mut self,
+        call: &Call,
+        repeat: u32,
+        _read: &dyn Fn(&str, ObjectId) -> io::Result<Vec<u8>>,
+    ) -> Result<Answer, String> {
+        self.run(call, repeat)
+    }
+    /// Workers retaining earlier inputs can lower the ceiling on each read.
+    /// The original reader still uses the whole assignment allowance.
+    fn run_with_budget(
+        &mut self,
+        call: &Call,
+        repeat: u32,
+        read: &BudgetRead<'_>,
+    ) -> Result<Answer, String> {
+        self.run_with_inputs(call, repeat, &|name, id| read(name, id, None))
+    }
     fn unload(&mut self);
     fn used(&self) -> Vec<Charge> {
         vec![]
@@ -118,20 +147,22 @@ fn middle_and_p95(mut times: Vec<Duration>) -> Option<(u64, u64)> {
     Some((low.checked_add(high)?, nanoseconds(times[rank - 1])?))
 }
 
-fn object(dir: &Path, a: &Assignment, kind: ObjectType, id: &[u8]) -> io::Result<Vec<u8>> {
+fn object(dir: &Path, input: &NamedObject, kind: ObjectType) -> io::Result<Vec<u8>> {
     let denied = io::ErrorKind::PermissionDenied;
-    let input = a.inputs.iter().find(|i| i.object() == id).ok_or(denied)?;
-    let id = ObjectId::from_bytes(id.try_into().map_err(|_| denied)?);
+    let id = ObjectId::from_bytes(input.object().try_into().map_err(|_| denied)?);
     let path = dir.join(id.to_hex());
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_file() || meta.len() != input.length() {
         return Err(denied.into());
     }
+    let size = usize::try_from(input.length()).map_err(|_| denied)?;
     let mut bytes = vec![];
-    File::open(path)?
-        .take(input.length())
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != input.length() || kind.id_of(&bytes) != id {
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    bytes.resize(size, 0);
+    File::open(path)?.read_exact(&mut bytes)?;
+    if kind.id_of(&bytes) != id {
         return Err(denied.into());
     }
     Ok(bytes)
@@ -151,6 +182,26 @@ pub fn serve<W: Worker>(
     }) = codec.receive(input)?
     else {
         return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+    };
+    let assigned = a
+        .limits
+        .iter()
+        .find(|c| c.meter() == mf_wire::record::Meter::MemoryBytes)
+        .map(Charge::amount);
+    let memory = worker
+        .bind_memory(assigned)
+        .map(|bound| assigned.map(|n| n.min(bound.unwrap_or(n))));
+    let read_blob = |name: &str, expected: ObjectId, remaining: Option<usize>| {
+        let denied = io::ErrorKind::PermissionDenied;
+        let limit = memory.as_ref().ok().copied().flatten().ok_or(denied)?;
+        let input = a.inputs.iter().find(|i| i.name() == name).ok_or(denied)?;
+        if input.object() != expected.as_bytes() || input.length() > limit {
+            return Err(denied.into());
+        }
+        if remaining.is_some_and(|n| input.length() > n as u64) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        object(dir, input, ObjectType::BLOB)
     };
     let mut seq = 1;
     let mut next = 1;
@@ -200,7 +251,17 @@ pub fn serve<W: Worker>(
                 if loaded.is_some() {
                     break refuse("AlreadyLoaded");
                 }
-                let Ok(bytes) = object(dir, &a, W::ARTIFACT, c.artifact()) else {
+                let Some(input) = a.inputs.iter().find(|i| i.object() == c.artifact()) else {
+                    break refuse("Input unavailable or changed");
+                };
+                match &memory {
+                    Err(why) => break refuse(why),
+                    Ok(Some(limit)) if input.length() > *limit => {
+                        break refuse("Artifact exceeds the memory limit. Check the assignment.");
+                    }
+                    _ => {}
+                }
+                let Ok(bytes) = object(dir, input, W::ARTIFACT) else {
                     break refuse("Input unavailable or changed");
                 };
                 let names = match worker.load(&bytes) {
@@ -246,7 +307,7 @@ pub fn serve<W: Worker>(
                     let mut capture = empty();
                     let mut blobs = vec![];
                     let start = Instant::now();
-                    let result = worker.run(&c, repeat);
+                    let result = worker.run_with_budget(&c, repeat, &read_blob);
                     let end = Instant::now();
                     wall = end - begin;
                     match result {

@@ -1,0 +1,64 @@
+{
+  "text": {
+    "files": [
+      "text.0",
+      "text.1"
+    ],
+    "revision": "428e456455f5332e0693378a45aaa0acdefc4d0c0005358135c9508619cb4f26",
+    "framed": 6,
+    "accepted": 4,
+    "rejected": 0,
+    "quarantined": 2,
+    "reason_counts": {
+      "invalid_utf8": 1,
+      "lone_cr": 1
+    },
+    "complete": true,
+    "tail": null
+  },
+  "numbers": {
+    "files": [
+      "numbers.0",
+      "numbers.1"
+    ],
+    "revision": "ebbc70d26035a24e549950f832b8a8bcd32e26e0b70e5f4644226469989f524e",
+    "framed": 1,
+    "accepted": 1,
+    "rejected": 0,
+    "quarantined": 0,
+    "reason_counts": {},
+    "complete": true,
+    "tail": null
+  },
+  "short.f32": {
+    "files": [
+      "short.f32"
+    ],
+    "revision": "ecfae0a75ffc7e09631524f5ce8b123512fdd9c02f596ec5a474cd5d2dde3218",
+    "framed": 0,
+    "accepted": 0,
+    "rejected": 0,
+    "quarantined": 0,
+    "reason_counts": {},
+    "complete": false,
+    "tail": [
+      0,
+      15
+    ]
+  },
+  "fields": {
+    "files": [
+      "fields"
+    ],
+    "revision": "d590fa915a05bb3cfb2e1704d5f6312f3284c850e47f27c34522211f556a8b1b",
+    "framed": 5,
+    "accepted": 4,
+    "rejected": 0,
+    "quarantined": 1,
+    "reason_counts": {
+      "field_count": 1
+    },
+    "complete": true,
+    "tail": null
+  }
+}

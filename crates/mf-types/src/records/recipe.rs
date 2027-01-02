@@ -1,7 +1,6 @@
 //! Checks on decoded recipe values. The caller still resolves each blob
 //! reference and rechecks effective rights before use.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecipeError {
@@ -140,11 +139,16 @@ impl FrameKind {
 
 impl SuppliedOrder {
     pub(super) fn check_unique(&self) -> Result<(), RecipeError> {
-        let mut seen = BTreeSet::new();
-        for row in &self.occurrences {
-            if !seen.insert((&row.revision, &row.split, row.ordinal)) {
-                return Err(RecipeError::DuplicateOccurrence);
-            }
+        // Sort only borrowed keys. The caller can budget exactly one
+        // key per occurrence and the original order stays intact.
+        let mut seen: Vec<_> = self
+            .occurrences
+            .iter()
+            .map(|row| (&row.revision, &row.split, row.ordinal))
+            .collect();
+        seen.sort_unstable();
+        if seen.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(RecipeError::DuplicateOccurrence);
         }
         Ok(())
     }
@@ -155,26 +159,26 @@ impl SuppliedOrder {
         &self,
         sources: impl IntoIterator<Item = (&'a DataSource, u64)>,
     ) -> Result<(), RecipeError> {
-        let mut counts = BTreeMap::new();
-        for (source, count) in sources {
-            if counts
-                .insert((&source.revision, &source.split), (count, 0u64))
-                .is_some()
-            {
-                return Err(RecipeError::DuplicateSource);
-            }
+        let mut counts: Vec<_> = sources
+            .into_iter()
+            .map(|(source, count)| ((&source.revision, &source.split), (count, 0u64)))
+            .collect();
+        counts.sort_unstable_by_key(|entry| entry.0);
+        if counts.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(RecipeError::DuplicateSource);
         }
         self.check_unique()?;
         for row in &self.occurrences {
-            let (framed, seen) = counts
-                .get_mut(&(&row.revision, &row.split))
-                .ok_or(RecipeError::UnknownSplit)?;
+            let index = counts
+                .binary_search_by_key(&(&row.revision, &row.split), |entry| entry.0)
+                .map_err(|_| RecipeError::UnknownSplit)?;
+            let (framed, seen) = &mut counts[index].1;
             if row.ordinal >= *framed {
                 return Err(RecipeError::Unframed);
             }
             *seen += 1;
         }
-        if counts.values().any(|(framed, seen)| framed != seen) {
+        if counts.iter().any(|(_, (framed, seen))| framed != seen) {
             return Err(RecipeError::Gap);
         }
         Ok(())

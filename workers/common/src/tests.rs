@@ -1,6 +1,6 @@
 use super::*;
 use mf_types::RequestId;
-use mf_wire::record::NamedObject;
+use mf_wire::record::{Assignment, NamedObject};
 struct Echo;
 impl Worker for Echo {
     const ARTIFACT: ObjectType = ObjectType::BLOB;
@@ -29,6 +29,15 @@ fn exercise(
     worker: &mut impl Worker,
     alter: impl Fn(&mut Call),
 ) -> Vec<Message> {
+    exercise_assignment(kinds, cut, worker, alter, |_, _| {})
+}
+fn exercise_assignment(
+    kinds: &[CallKind],
+    cut: bool,
+    worker: &mut impl Worker,
+    alter: impl Fn(&mut Call),
+    prepare: impl FnOnce(&mut Assignment, &Path),
+) -> Vec<Message> {
     let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
     let id = ObjectType::BLOB.id_of(b"abc");
     let dir = std::env::current_dir()
@@ -42,7 +51,7 @@ fn exercise(
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(id.to_hex()), b"abc").unwrap();
     let request = RequestId::from_raw(1);
-    let a = Assignment {
+    let mut a = Assignment {
         attempt: Some(41),
         epoch: Some(3),
         lease: Some(12),
@@ -56,6 +65,7 @@ fn exercise(
         deadline_ms: Some(u64::MAX),
         ..Default::default()
     };
+    prepare(&mut a, &dir);
     let mut bytes = vec![];
     codec
         .send(
@@ -593,4 +603,186 @@ fn median_and_nearest_rank() {
     }
     let long = Duration::from_secs(u64::MAX);
     assert_eq!(middle_and_p95(vec![long]), None);
+}
+
+#[test]
+fn only_verified_named_inputs_of_this_assignment_reach_the_worker() {
+    use mf_wire::record::Meter;
+
+    struct Reader {
+        name: &'static str,
+        expected: ObjectId,
+    }
+    impl Worker for Reader {
+        const ARTIFACT: ObjectType = ObjectType::BLOB;
+        fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn run(&mut self, _: &Call, _: u32) -> Result<Answer, String> {
+            panic!("the loop must supply the input reader")
+        }
+        fn run_with_inputs(
+            &mut self,
+            _: &Call,
+            _: u32,
+            read: &dyn Fn(&str, ObjectId) -> io::Result<Vec<u8>>,
+        ) -> Result<Answer, String> {
+            let bytes = read(self.name, self.expected).map_err(|_| "Input refused".to_owned())?;
+            assert_eq!(bytes, b"body");
+            Ok(Answer::default())
+        }
+        fn unload(&mut self) {}
+    }
+
+    let id = ObjectType::BLOB.id_of(b"body");
+    let other = ObjectType::BLOB.id_of(b"also");
+    for (case, limit, allowed) in [
+        ("exact", Some(4), true),
+        ("over", Some(3), false),
+        ("no limit", None, false),
+        ("wrong name", Some(4), false),
+        ("wrong id", Some(4), false),
+        ("outside", Some(4), false),
+        ("changed", Some(4), false),
+        ("wrong length", Some(4), false),
+        ("alias length", Some(4), false),
+    ] {
+        let mut reader = Reader {
+            name: if case == "wrong name" {
+                "undeclared"
+            } else {
+                "source"
+            },
+            expected: if case == "wrong id" { other } else { id },
+        };
+        let messages = exercise_assignment(
+            &[CallKind::Load, CallKind::Run],
+            false,
+            &mut reader,
+            |_| {},
+            |a, dir| {
+                // Both files exist, even when this assignment names neither.
+                fs::write(dir.join(other.to_hex()), b"also").unwrap();
+                fs::write(
+                    dir.join(id.to_hex()),
+                    if case == "changed" { b"edit" } else { b"body" },
+                )
+                .unwrap();
+                if let Some(amount) = limit {
+                    a.limits.push(Charge {
+                        meter: Some(Meter::MemoryBytes as i32),
+                        amount: Some(amount),
+                    });
+                }
+                if case == "alias length" {
+                    a.inputs.push(NamedObject {
+                        name: Some("other".into()),
+                        object: Some(id.as_bytes().to_vec()),
+                        length: Some(4),
+                    });
+                }
+                if case != "outside" {
+                    a.inputs.push(NamedObject {
+                        name: Some("source".into()),
+                        object: Some(id.as_bytes().to_vec()),
+                        length: Some(if matches!(case, "wrong length" | "alias length") {
+                            3
+                        } else {
+                            4
+                        }),
+                    });
+                }
+            },
+        );
+        let [
+            Message::Capture(first),
+            Message::Capture(second),
+            Message::Final(end),
+        ] = messages.as_slice()
+        else {
+            panic!("expected two attempts and a final record for {case}")
+        };
+        for capture in [first, second] {
+            assert_eq!(
+                capture.refusal.as_deref(),
+                (!allowed).then_some("Input refused"),
+                "{case}"
+            );
+        }
+        assert!(end.outputs.is_empty());
+    }
+}
+
+#[test]
+fn remaining_bytes_are_checked_before_opening_a_named_input() {
+    struct Limited;
+    impl Worker for Limited {
+        const ARTIFACT: ObjectType = ObjectType::BLOB;
+        fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn run(&mut self, _: &Call, _: u32) -> Result<Answer, String> {
+            panic!()
+        }
+        fn run_with_budget(
+            &mut self,
+            _: &Call,
+            _: u32,
+            read: &BudgetRead<'_>,
+        ) -> Result<Answer, String> {
+            let id = ObjectType::BLOB.id_of(b"body");
+            // No file exists. A filesystem lookup would give NotFound.
+            assert_eq!(
+                read("absent", id, Some(3)).unwrap_err().kind(),
+                io::ErrorKind::FileTooLarge
+            );
+            assert_eq!(
+                read("absent", id, Some(4)).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            let design = ObjectType::BLOB.id_of(b"abc");
+            assert_eq!(read("design", design, Some(3)).unwrap(), b"abc");
+            assert_eq!(
+                read("design", design, Some(2)).unwrap_err().kind(),
+                io::ErrorKind::FileTooLarge
+            );
+            Ok(Answer::default())
+        }
+        fn unload(&mut self) {}
+    }
+    let messages = exercise_assignment(
+        &[CallKind::Load, CallKind::Run],
+        false,
+        &mut Limited,
+        |_| {},
+        |a, _| {
+            a.limits.push(Charge {
+                meter: Some(mf_wire::record::Meter::MemoryBytes as i32),
+                amount: Some(8),
+            });
+            a.inputs.push(NamedObject {
+                name: Some("absent".into()),
+                object: Some(ObjectType::BLOB.id_of(b"body").as_bytes().to_vec()),
+                length: Some(4),
+            });
+        },
+    );
+    assert!(
+        matches!(messages.as_slice(), [Message::Capture(a),Message::Capture(b), Message::Final(f)] if a.refusal.is_none() && b.refusal.is_none() && f.outcome() == Outcome::Complete)
+    );
+}
+
+#[test]
+fn run_only_workers_keep_their_output_without_reading_named_inputs() {
+    let call = Call::default();
+    for repeat in [0, 1] {
+        let expected = Echo.run(&call, repeat).unwrap();
+        let actual = Echo
+            .run_with_budget(&call, repeat, &|_, _, _| panic!("unexpected read"))
+            .unwrap();
+        assert_eq!(actual.blobs, expected.blobs);
+        assert_eq!(actual.outputs, expected.outputs);
+        assert_eq!(actual.state, expected.state);
+        assert_eq!(actual.nonfinite, expected.nonfinite);
+    }
 }

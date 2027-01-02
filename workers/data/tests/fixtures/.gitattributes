@@ -1,0 +1,7 @@
+# Raw rows include malformed UTF-8, CRLF and a final empty tab field.
+text.0 binary
+text.1 binary
+fields binary
+numbers.0 binary
+numbers.1 binary
+short.f32 binary

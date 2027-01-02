@@ -7,6 +7,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3.workspace = true
+bytes.workspace = true
+parquet.workspace = true
+sha2 = "=0.10.9"
 mf-types.workspace = true
 mf-wire.workspace = true
 mf-worker = { path = "../common" }
+
+[dev-dependencies]
+serde_json.workspace = true
