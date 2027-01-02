@@ -44,9 +44,7 @@ impl<'a> Tickets<'a> {
         bound.div_ceil(2)
     }
 
-    /// Return the local owner and each local component's count before rank.
-    pub(super) fn at(&self, rank: u64) -> Result<(usize, Vec<u64>)> {
-        let cycles = u128::from(rank) / self.total;
+    fn find(&self, rank: u64) -> Result<(usize, u64)> {
         let target = u128::from(rank) % self.total;
         for (i, &weight) in self.weights.iter().enumerate() {
             let (mut low, mut high) = (0, weight);
@@ -58,21 +56,31 @@ impl<'a> Tickets<'a> {
                 match position.cmp(&target) {
                     std::cmp::Ordering::Less => low = mid + 1,
                     std::cmp::Ordering::Greater => high = mid,
-                    std::cmp::Ordering::Equal => {
-                        let counts = self
-                            .weights
-                            .iter()
-                            .enumerate()
-                            .map(|(k, &w)| {
-                                u64::try_from(cycles * u128::from(w) + self.before(i, mid, k))
-                                    .map_err(|_| Error::Limit)
-                            })
-                            .collect::<Result<_>>()?;
-                        return Ok((i, counts));
-                    }
+                    std::cmp::Ordering::Equal => return Ok((i, mid)),
                 }
             }
         }
         Err(Error::Invalid("ticket rank"))
+    }
+
+    pub(super) fn owner(&self, rank: u64) -> Result<usize> {
+        let (local, _) = self.find(rank)?;
+        Ok(self.numbers[local] as usize)
+    }
+
+    /// Return the local owner and each local component's count before rank.
+    pub(super) fn at(&self, rank: u64) -> Result<(usize, Vec<u64>)> {
+        let (i, mid) = self.find(rank)?;
+        let cycles = u128::from(rank) / self.total;
+        let counts = self
+            .weights
+            .iter()
+            .enumerate()
+            .map(|(k, &w)| {
+                u64::try_from(cycles * u128::from(w) + self.before(i, mid, k))
+                    .map_err(|_| Error::Limit)
+            })
+            .collect::<Result<_>>()?;
+        Ok((i, counts))
     }
 }

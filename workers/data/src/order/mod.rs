@@ -3,9 +3,11 @@
 mod codec;
 mod links;
 mod tickets;
-pub use links::OrderLinks;
+mod windows;
+pub use links::{Draw, OrderLinks, Replay, VerifiedOrder};
 use mf_types::{ObjectId, ObjectType};
 use std::{collections::BTreeMap, fmt};
+pub use windows::Starts;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -157,14 +159,7 @@ impl OrderProgram {
         )?;
         match &self.unit {
             Unit::Window(w) => {
-                require(
-                    w.length != 0 && w.stride != 0 && w.alignment != 0,
-                    "window length, stride and alignment",
-                )?;
-                require(
-                    ascending(&w.scored) && w.scored.last().is_some_and(|&s| s < w.length),
-                    "scored positions",
-                )?;
+                w.check()?;
             }
             Unit::WholeRecord => {}
             Unit::CarriedSequence(chunk) => require(*chunk != 0, "the carried chunk size")?,

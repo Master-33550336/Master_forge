@@ -17,6 +17,41 @@ pub struct OrderLinks<'a> {
     pub current_cut: ObjectId,
 }
 
+mod replay;
+pub use replay::{Draw, Replay};
+
+/// Verified order metadata. Cut authority, manifest contents and delivery
+/// receipts must still be checked separately by the trusted reader.
+pub struct VerifiedOrder<'a> {
+    program: &'a OrderProgram,
+    curriculum: &'a super::Curriculum,
+    segments: Vec<&'a Segment>,
+    cursor: &'a OrderCursor,
+    prefix: Prefix,
+}
+
+impl VerifiedOrder<'_> {
+    /// Counts in allocation order, including dropped and zero-weight components.
+    pub fn counts(&self) -> impl Iterator<Item = u64> {
+        self.prefix.assigned.iter().map(|&(_, count)| count)
+    }
+
+    pub fn mixture(&self, k: u64, limit: usize) -> Result<Vec<u8>> {
+        require(k <= self.cursor.k, "coverage of the compared updates")?;
+        super::codec::mixture(&self.segments, k, limit)
+    }
+
+    /// Common part of both locks. This alone establishes neither exact
+    /// delivery nor a comparison of run budgets.
+    pub fn same_mixture(&self, other: &Self, k: u64, limit: usize) -> Result<bool> {
+        let left = self.mixture(k, limit)?;
+        let right = other.mixture(k, limit)?;
+        Ok(self.curriculum == other.curriculum
+            && self.program.manifests == other.program.manifests
+            && left == right)
+    }
+}
+
 impl OrderLinks<'_> {
     /// Recompute all counters for a stored cursor, including components
     /// absent from the current segment. No prefetch state enters the prefix.
@@ -28,6 +63,18 @@ impl OrderLinks<'_> {
         cursor: &OrderRecord,
         limit: usize,
     ) -> Result<()> {
+        self.verify(program, curriculum, chain, cursor, limit)
+            .map(drop)
+    }
+
+    pub fn verify<'a>(
+        &self,
+        program: &'a OrderRecord,
+        curriculum: &'a OrderRecord,
+        chain: &'a [OrderRecord],
+        cursor: &'a OrderRecord,
+        limit: usize,
+    ) -> Result<VerifiedOrder<'a>> {
         let (OrderRecord::Program(p), OrderRecord::Curriculum(c), OrderRecord::Cursor(at)) =
             (program, curriculum, cursor)
         else {
@@ -62,6 +109,10 @@ impl OrderLinks<'_> {
             "the cut predecessor",
         )?;
         let mut decisions = BTreeSet::new();
+        let mut segments = Vec::new();
+        segments
+            .try_reserve_exact(chain.len())
+            .map_err(|_| Error::Limit)?;
         let mut prefix = Prefix::default();
         for (n, entry) in chain.iter().enumerate() {
             let OrderRecord::Segment(s) = entry else {
@@ -87,8 +138,16 @@ impl OrderLinks<'_> {
                 "effective segment boundaries",
             )?;
             prefix.apply(p, s, end)?;
+            segments.push(s);
         }
-        prefix.check_cursor(at)
+        prefix.check_cursor(at)?;
+        Ok(VerifiedOrder {
+            program: p,
+            curriculum: c,
+            segments,
+            cursor: at,
+            prefix,
+        })
     }
 }
 
@@ -97,6 +156,7 @@ struct Prefix {
     numbers: BTreeMap<ObjectId, usize>,
     assigned: Vec<(Component, u64)>,
     positions: u64,
+    local: Vec<u64>,
 }
 
 impl Prefix {
@@ -109,7 +169,8 @@ impl Prefix {
                 .map(|(i, (_, count))| (i as u64, *count))),
             "all counters at the branch boundary",
         )?;
-        let mut local = Vec::with_capacity(s.components.len());
+        self.local.clear();
+        let local = &mut self.local;
         for &component in &s.components {
             require(
                 component.units <= p.bounds.max_units,
@@ -151,7 +212,7 @@ impl Prefix {
                 continue;
             }
             let count = positions(stage.end.min(end))?;
-            let (_, before) = Tickets::new(&local, &stage.weights)?.at(count)?;
+            let (_, before) = Tickets::new(local, &stage.weights)?.at(count)?;
             self.positions = self.positions.checked_add(count).ok_or(Error::Limit)?;
             for (&n, delta) in local.iter().zip(before) {
                 let consumed = &mut self.assigned[n as usize].1;

@@ -274,11 +274,12 @@ impl Tuple {
             })
         })
     }
-    fn stages(&mut self, stages: &[Stage]) -> Written {
-        self.list(stages, |out, s| {
+    fn stages(&mut self, stages: &[Stage], end: u64) -> Written {
+        let n = stages.partition_point(|s| s.start < end);
+        self.list(&stages[..n], |out, s| {
             out.group(4, |out| {
                 out.word(s.start)?;
-                out.word(s.end)?;
+                out.word(s.end.min(end))?;
                 out.word(s.batch)?;
                 out.words(&s.weights)
             })
@@ -340,7 +341,7 @@ impl OrderRecord {
                 out.optional(s.predecessor_cut)?;
                 out.word(s.boundary)?;
                 out.components(&s.components)?;
-                out.stages(&s.stages)?;
+                out.stages(&s.stages, u64::MAX)?;
                 out.list(&s.counters, |out, &(number, n)| {
                     out.group(2, |out| {
                         out.word(number)?;
@@ -377,4 +378,19 @@ impl OrderRecord {
         }
         Ok(out.finish())
     }
+}
+
+/// Bare comparison list. A superseded plan contributes only its realized part.
+pub(super) fn mixture(segments: &[&Segment], k: u64, limit: usize) -> Result<Vec<u8>> {
+    let n = segments.partition_point(|s| s.boundary < k);
+    let mut out = Tuple::start(n, limit)?;
+    for (i, s) in segments[..n].iter().enumerate() {
+        let end = segments.get(i + 1).map_or(k, |next| k.min(next.boundary));
+        out.group(3, |out| {
+            out.word(s.boundary)?;
+            out.components(&s.components)?;
+            out.stages(&s.stages, end)
+        })?;
+    }
+    Ok(out.finish())
 }

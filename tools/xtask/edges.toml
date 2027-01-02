@@ -102,7 +102,7 @@ external = []
 text = "mf-types, mf-wire and only required safe mf-air or mf-check, plus private worker shims. No privileged library or controller dependency"
 members = ["mf-data"]
 allowed = ["mf-types", "mf-wire", "mf-worker"]
-external = ["blake3", "bytes", "parquet"]
+external = ["blake3", "bytes", "parquet", "sha2"]
 tests = ["serde_json"]
 
 [row.workers]
