@@ -114,6 +114,48 @@ fn check_changes(examples: &[Json], fields: &[&str]) {
     }
 }
 
+fn vector_bytes(rows: &str, id: &str) -> Vec<u8> {
+    let row = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .find(|row| row["id"] == id)
+        .unwrap_or_else(|| panic!("missing vector {id}"));
+    unhex(row["hex"].as_str().unwrap())
+}
+
+// Record::decode rejects unknown names before it calls the typed decoders.
+#[test]
+fn typed_pin_requests_reject_unknown_versions() {
+    use mf_types::records::{InvalidatePinRequest, MakePinRequest, ShowPinRequest};
+    let rows = include_str!("../../../schemas/contracts/vectors/negative.jsonl");
+    let make = vector_bytes(rows, "MakePinRequest.MakePinRequest.version");
+    let show = vector_bytes(rows, "ShowPinRequest.ShowPinRequest.version");
+    let invalidate = vector_bytes(rows, "InvalidatePinRequest.InvalidatePinRequest.version");
+    assert_eq!(
+        [
+            MakePinRequest::decode(&make, make.len(), DEPTH).err(),
+            ShowPinRequest::decode(&show, show.len(), DEPTH).err(),
+            InvalidatePinRequest::decode(&invalidate, invalidate.len(), DEPTH).err(),
+        ],
+        [Some(Reason::Version); 3]
+    );
+}
+
+#[test]
+fn typed_pin_requests_reject_swapped_actions() {
+    use mf_types::records::{InvalidatePinRequest, ShowPinRequest};
+    let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
+    let show = vector_bytes(rows, "ShowPinRequest.0");
+    let invalidate = vector_bytes(rows, "InvalidatePinRequest.0");
+    assert_eq!(
+        [
+            ShowPinRequest::decode(&invalidate, invalidate.len(), DEPTH).err(),
+            InvalidatePinRequest::decode(&show, show.len(), DEPTH).err(),
+        ],
+        [Some(Reason::Version); 2]
+    );
+}
+
 #[test]
 fn comparison_writer_rejects_invalid_metadata_and_order() {
     let rows = include_str!("../../../schemas/contracts/vectors/positive.jsonl");
