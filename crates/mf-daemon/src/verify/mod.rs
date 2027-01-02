@@ -6,4 +6,5 @@ pub mod obligations;
 pub mod policy;
 
 // Solver and proof routes.
+pub mod cache;
 pub mod smt;
