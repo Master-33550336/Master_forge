@@ -18,8 +18,12 @@ fn grouped_signed_codes_and_row_tails() {
         zeros: &[0, -1, 0, 0],
         scales: &[0.25, 0.125, 1., 2.],
     };
-    let p = weights.emit(100_000).unwrap();
-    assert_eq!(p, weights.emit(100_000).unwrap());
+    let direct = weights.emit(100_000).unwrap();
+    assert_eq!(direct, weights.emit(100_000).unwrap());
+    clean(&direct.package);
+    println!("{}", direct.package.source);
+    let p = weights.specialize(100_000).unwrap();
+    assert_eq!(p, weights.specialize(100_000).unwrap());
     clean(&p.package);
     let s = &p.package.source;
     assert!(s.contains("bits32(0xc1000000)")); // low nibble -8
@@ -58,6 +62,7 @@ fn grouped_signed_codes_and_row_tails() {
         },
     ] {
         assert!(bad.emit(100_000).is_err());
+        assert!(bad.specialize(100_000).is_err());
     }
 }
 
@@ -72,8 +77,12 @@ fn partial_sums_per_codeword_and_no_padded_read() {
         indices: &[0, 0, 0, 0, 1, 1],
         scales: Some(&[0.5]),
     };
-    let p = weights.emit(100_000).unwrap();
-    assert_eq!(p, weights.emit(100_000).unwrap());
+    let direct = weights.emit(100_000).unwrap();
+    assert_eq!(direct, weights.emit(100_000).unwrap());
+    clean(&direct.package);
+    println!("{}", direct.package.source);
+    let p = weights.specialize(100_000).unwrap();
+    assert_eq!(p, weights.specialize(100_000).unwrap());
     clean(&p.package);
     let s = &p.package.source;
     assert_eq!(s.matches("W::mul32").count(), 6 + 1);
@@ -118,5 +127,63 @@ fn partial_sums_per_codeword_and_no_padded_read() {
         },
     ] {
         assert!(bad.emit(100_000).is_err());
+        assert!(bad.specialize(100_000).is_err());
     }
+}
+
+#[test]
+fn r2_packed_input_is_decoded_by_the_kernel() {
+    let w = Int4 {
+        rows: 1,
+        cols: 2,
+        group: 2,
+        packed: &[0x78],
+        zeros: &[0],
+        scales: &[1.],
+    };
+    let p = w.emit(100_000).unwrap().package;
+    let s = &p.source;
+    assert!(s.contains("v1: &[i64]") && s.contains("support::read(v1,"));
+    assert!(
+        s.contains("support::quot(") && s.contains("support::rem(") && s.contains("W::exact32(")
+    );
+    assert_eq!(
+        p,
+        Int4 {
+            packed: &[0x12],
+            ..w
+        }
+        .emit(100_000)
+        .unwrap()
+        .package
+    );
+    clean(&p);
+}
+
+#[test]
+fn r2_indices_are_read_in_the_kernel() {
+    let w = Codebook {
+        rows: 1,
+        cols: 3,
+        width: 1,
+        entries: 2,
+        tables: &[&[0.25, 0.5]],
+        indices: &[0, 0, 1],
+        scales: None,
+    };
+    let p = w.emit(100_000).unwrap().package;
+    let s = &p.source;
+    assert!(s.contains("v1: &[i64]") && s.contains("support::read(v1,"));
+    assert!(s.contains("support::eq(") && s.contains("if v") && s.contains("support::read(v2,"));
+    assert_eq!(
+        p,
+        Codebook {
+            indices: &[1, 1, 0],
+            ..w
+        }
+        .emit(100_000)
+        .unwrap()
+        .package
+    );
+    clean(&p);
 }

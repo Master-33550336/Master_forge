@@ -69,8 +69,21 @@ impl Writer {
     }
 
     pub fn carry(&mut self, from: usize) -> Built<usize> {
+        self.mutable("W::F32", from)
+    }
+
+    pub fn begin_loop(&mut self, count: usize) -> Built<usize> {
+        let round = self.next;
+        self.next += 1;
+        self.push(&format!(
+            "for v{round} in 0x0000000000000000..v{count} {{\n"
+        ))?;
+        Ok(round)
+    }
+
+    pub fn mutable(&mut self, ty: &str, from: usize) -> Built<usize> {
         let v = self.next;
-        self.push(&format!("let mut v{v}: W::F32 = v{from};\n"))?;
+        self.push(&format!("let mut v{v}: {ty} = v{from};\n"))?;
         self.next += 1;
         Ok(v)
     }
@@ -139,11 +152,7 @@ pub fn rust(plan: &ScanPlan<'_>, limit: usize) -> Built<RustPackage> {
         let value = w.word(bits(plan.initial, i)?)?;
         lanes.push((w.index(i)?, w.carry(value)?));
     }
-    let round = w.next;
-    w.next += 1;
-    w.push(&format!(
-        "for v{round} in 0x0000000000000000..v{count} {{\n"
-    ))?;
+    let round = w.begin_loop(count)?;
     let frame = if plan.reverse && plan.rounds() > 0 {
         let last = w.index(plan.rounds() - 1)?;
         w.bind("i64", format!("support::sub(v{last}, v{round})?"))?
