@@ -696,3 +696,6 @@ pub(crate) fn scan_with_budget(
         completeness,
     })
 }
+
+mod duplicates;
+pub use duplicates::{DuplicateEvidence, exact_duplicates};
