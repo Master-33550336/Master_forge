@@ -137,6 +137,7 @@ fn every_frozen_field_is_bound_again_at_use() {
 }
 
 mod publication {
+    mod contamination;
     mod staging;
     use super::super::{
         ManifestSpec, MaterialiseEvidence, PublicationError, check_publishable, check_spec,
