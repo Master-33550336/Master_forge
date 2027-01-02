@@ -206,6 +206,7 @@ def limits(files):
     rule_checks = {
         'rule_items':[('encoded',R.count_limit),('definition',R.definition_limit),
                       ('row step 5',R.rule_limit),('row step 11',R.rule_limit)],
+        'proof_steps':[('definition',R.proof_limit)],
         'rule_operations':[('row step 11',R.rule_limit)],
         'rule_visits':[('row step 11',R.rule_limit)],
         'rule_live_bytes':[('row step 11',R.rule_limit)],

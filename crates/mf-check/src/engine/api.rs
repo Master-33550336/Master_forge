@@ -19,6 +19,7 @@ pub struct Run {
     pub reference: String,
     pub carry: String,
     pub provenance: String,
+    /// [`Revision::evaluator`] of the judge chosen for the whole group.
     pub evaluator: String,
 }
 
@@ -261,21 +262,21 @@ impl Policy {
             }
             match output {
                 Output::Discrete(d) => {
-                    if !matches!(d.check.as_str(), "tokens" | "argmax" | "topk") {
+                    if !matches!(d.check.as_str(), "tokens" | "argmax" | "topk" | BOOLEAN) {
                         return Err(refusal(
                             3,
-                            "This discrete check is unavailable. Choose tokens, argmax or topk.",
+                            "This discrete check is unavailable. Choose tokens, argmax, topk or bool@1.",
                         ));
                     }
                     if d.accepted_scopes.iter().any(|s| {
                         !matches!(
                             s.as_str(),
                             "exact" | "certified-uncertainty" | "empirical-uncertainty"
-                        )
+                        ) || (d.check == BOOLEAN && s != "exact")
                     }) {
                         return Err(refusal(
                             4,
-                            "Invalid discrete scope. Select only exact or declared uncertainty scopes.",
+                            "Invalid discrete scope. Select only exact or declared uncertainty scopes. A Boolean check has only exact.",
                         ));
                     }
                 }

@@ -379,6 +379,7 @@ fn conditional_products_and_bounds_are_scoped() {
     });
     let d = s.compose(&Length(0), &product, 10000).unwrap();
     assert_eq!(d.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert!(d.guard.is_some());
     assert_eq!(d.run(&[7, 3, 2]), Err(Stop::Fault(Fault::ShapeMismatch)));
     assert_eq!(d.run(&[6, 3, 2]), Ok(()));
     s.constraints.push(Constraint::Divisible(Length(1), 2));
@@ -398,6 +399,8 @@ fn conditional_products_and_bounds_are_scoped() {
     s.lengths[0] = s.lengths[2].clone();
     let decision = s.compose(&nested, &Literal(4), 10000).unwrap();
     assert_eq!(decision.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert!(decision.guard.is_some());
+    assert_eq!(decision.run(&[1, 2, 2]), Ok(()));
     assert_eq!(
         decision.run(&[2, 2, 2]),
         Err(Stop::Fault(Fault::ShapeMismatch))
@@ -405,6 +408,8 @@ fn conditional_products_and_bounds_are_scoped() {
     let large = open(1)
         .compose(&Length(0), &Literal(1_i64 << 32), 10000)
         .unwrap();
+    assert_eq!(large.outcome, Outcome::Unknown(Unknown::SolverUnknown));
+    assert!(large.guard.is_some());
     assert_eq!(large.run(&[0]), Err(Stop::Fault(Fault::ShapeMismatch)));
     assert_eq!(large.run(&[1_i64 << 32]), Ok(()));
 }
@@ -2971,4 +2976,41 @@ fn private_aliases_keep_equality_and_guard_order_in_every_child() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn two_prefix_calls_cannot_supply_one_fresh_result_length() {
+    let arg = tensor(DType::I32, &[]);
+    let vector = tensor(DType::I32, &[Length(0)]);
+    let child = Boundary {
+        parameters: vec![arg.clone()],
+        yields: vec![vector.clone()],
+        ..fresh_child(vec![])
+    };
+    let caller = child.scope.clone();
+    let mut rows = caller.rows().unwrap();
+    let args = [arg];
+    let results = [vector];
+    let call = || {
+        Control::Call
+            .check_row(&args, &results, std::slice::from_ref(&child), None, &caller)
+            .unwrap()
+    };
+    rows.admit(&args, &results, &[], &call()).unwrap();
+    let e = rows.admit(&args, &results, &[], &call()).unwrap_err();
+    assert_eq!(
+        (e.kind, e.reason),
+        ("ShapeMismatch", "multiple length sources")
+    );
+    assert_eq!(e.binder, Some(0));
+    assert_eq!(
+        e.sites,
+        (0..2)
+            .map(|row| Source::Fresh(Fresh::Row {
+                row,
+                result: 0,
+                path: vec![0]
+            }))
+            .collect::<Vec<_>>()
+    );
 }

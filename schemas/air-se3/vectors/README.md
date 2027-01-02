@@ -178,3 +178,44 @@ The generated set uses Python Random with the seed and count in the manifest. Sh
 constructor list in place at the start of each pass. The generator records the first 100 values
 in full. Hash the concatenation, in generation order, of language tuples of two byte fields
 containing the UTF-8 type name and the encoded value. This digest uses plain BLAKE3.
+
+## Definition proofs
+
+The `proof` family in scenarios uses sections 6.6.1 and 13.1. Each `id`
+names an independent input. Start at the check in `test`. An `accept`
+means only that this check continues. A row starts at the indicated
+`step`, bypassing earlier steps. In particular the three rows for
+`mf.test/limited@1` use the fixture in examples-v1.txt directly. Its
+full definition exhausts the trial proof limit. It is never registered.
+
+Use `base` to select a published definition or worked fixture. Apply only
+the named changes. For weight rows the operand and declared arrays are
+shapes in port order. Use the first admitted type of each variable.
+Settings follow signature order. The two `products` are mathematical
+values for comparison. Stop at the first that does not fit.
+
+Use `expr` at the named site, or the supplied expression fields together.
+Expression trees use the schema's tuple and sum notation. Each slot starts
+at zero. Inputs are required. A setting triple gives dtype, low and high,
+or a concrete u64 number or numbers list for an isolated read. Each
+Boolean or length name gives one setting in order. A fixed assignment,
+witness or replay follows that order, with 0 for false and 1 for true.
+For views, a single extent and step describe one digit. A number in a
+shape, extent or step stands for that literal. Where a rule case gives
+bounds, start with those intervals. An excluded assignment closes the
+case and supplies no witness. A run fault is separate from admission.
+
+For an ordered pair, resolve both IDs in the same family and submit both
+defects in order. For ordered lets, use each referenced expression with
+the settings of the pair. A `subject` refers to the input of another
+scenario. At an isolated meter, measure that subject once to its stated
+event, then start with the indicated number of events remaining.
+`start` is the number already charged. A local stop has no format answer.
+Tree sizes describe the full traversal without the cap. Stop at the cap
+during admission. Limit rows for `proof_steps` check the inclusive trial
+limit separately from the three expansion counters.
+
+Compare first error and place across readers and the writer, with a
+cold or verified cache, without a solver and with an external witness.
+A changed or corrupt cache entry must reproduce the cold result, event
+prefix, identity and bytes. No cache entry or witness is exchanged.

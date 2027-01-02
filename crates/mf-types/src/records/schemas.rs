@@ -5,6 +5,11 @@ pub(super) const POLICY_SCHEMA: [u8; 32] = [
     21, 210, 16, 74, 21, 122, 253, 192, 131, 182, 233,
 ];
 
+const ADOPTION_SCHEMA: [u8; 32] = [
+    140, 185, 16, 121, 121, 3, 105, 207, 182, 117, 13, 49, 118, 100, 97, 142, 199, 245, 116, 122,
+    5, 132, 125, 142, 255, 138, 238, 254, 51, 186, 199, 203,
+];
+
 const ARITHMETIC_SCHEMA: [u8; 32] = [
     100, 156, 22, 81, 86, 58, 85, 253, 14, 225, 87, 48, 221, 15, 51, 116, 32, 69, 96, 184, 70, 94,
     198, 49, 115, 198, 26, 213, 134, 195, 246, 122,
@@ -13,6 +18,11 @@ const ARITHMETIC_SCHEMA: [u8; 32] = [
 const CLAIMS_SCHEMA: [u8; 32] = [
     30, 50, 203, 104, 232, 192, 205, 33, 110, 67, 164, 229, 45, 250, 143, 113, 253, 120, 156, 133,
     26, 32, 3, 15, 23, 202, 99, 207, 48, 204, 32, 21,
+];
+
+const COMPARISON_SCHEMA: [u8; 32] = [
+    234, 224, 168, 33, 131, 53, 226, 61, 112, 230, 46, 16, 24, 13, 139, 169, 250, 24, 72, 153, 220,
+    31, 224, 150, 115, 19, 57, 79, 207, 230, 130, 102,
 ];
 
 const COMPILE_SCHEMA: [u8; 32] = [
@@ -70,6 +80,11 @@ const READS_SCHEMA: [u8; 32] = [
     7, 97, 91, 171, 103, 249, 76, 156, 104, 117, 164, 13,
 ];
 
+const RECIPE_SCHEMA: [u8; 32] = [
+    39, 137, 8, 27, 50, 44, 242, 95, 217, 203, 167, 208, 190, 38, 123, 183, 110, 99, 226, 237, 17,
+    187, 11, 98, 24, 140, 56, 90, 87, 223, 159, 107,
+];
+
 const REFERENCE_SCHEMA: [u8; 32] = [
     26, 10, 69, 7, 80, 93, 255, 29, 197, 33, 175, 68, 90, 172, 205, 183, 166, 159, 43, 174, 231,
     101, 197, 122, 150, 168, 70, 189, 183, 246, 221, 198,
@@ -97,6 +112,15 @@ fn schema_digests() {
     );
 
     super::tests::digest(
+        ADOPTION_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/adoption.toml"),
+            include_bytes!("../../../../schemas/contracts/project.toml"),
+        ],
+    );
+
+    super::tests::digest(
         ARITHMETIC_SCHEMA,
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
@@ -109,6 +133,15 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/claims.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        COMPARISON_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/comparison.toml"),
+            include_bytes!("../../../../schemas/contracts/program.toml"),
         ],
     );
 
@@ -206,6 +239,15 @@ fn schema_digests() {
         &[
             include_bytes!("../../../../schemas/contracts/README.md"),
             include_bytes!("../../../../schemas/contracts/reads.toml"),
+        ],
+    );
+
+    super::tests::digest(
+        RECIPE_SCHEMA,
+        &[
+            include_bytes!("../../../../schemas/contracts/README.md"),
+            include_bytes!("../../../../schemas/contracts/recipe.toml"),
+            include_bytes!("../../../../schemas/contracts/data.toml"),
         ],
     );
 
