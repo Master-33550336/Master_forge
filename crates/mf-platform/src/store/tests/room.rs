@@ -207,6 +207,9 @@ pub(super) fn broker(root: &Path, limit: u64) -> Broker {
     broker_for(root, limit, PROJECT)
 }
 pub(super) fn broker_for(root: &Path, limit: u64, project: ProjectId) -> Broker {
+    broker_with_config(root, limited(limit, CLOSING), project)
+}
+fn broker_with_config(root: &Path, config: Config, project: ProjectId) -> Broker {
     for name in ["control", "catalog", "project", "backup"] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
@@ -227,7 +230,7 @@ pub(super) fn broker_for(root: &Path, limit: u64, project: ProjectId) -> Broker 
         store_id: 1,
         generation: 1,
     };
-    open(&root.join("catalog"), scope, limited(limit, CLOSING), local).unwrap()
+    open(&root.join("catalog"), scope, config, local).unwrap()
 }
 pub(super) fn caller() -> Call {
     let actor = Actor {
@@ -533,4 +536,93 @@ fn a_seal_after_a_kill_leaves_no_bytes_in_a_full_catalog() {
     };
     assert!(why.contains("larger catalog limit"), "{why}");
     assert_eq!(staged(&catalog), files);
+}
+
+#[test]
+fn install_takes_back_unregistered_bytes_when_the_catalog_is_full() {
+    require_local_store!();
+    let root = Fixture::new();
+    granted(&root.0);
+    let catalog = root.0.join("catalog");
+    let files = staged(&catalog);
+    kill_at(&root.0, "install output", "after directory sync");
+    let (mut out, item) = install::staged_output("result", b"abc");
+    let mut b = broker(&root.0, size(&catalog).1 + CLOSING);
+    assert_eq!(
+        b.install_output(caller(), &mut out, &item, false, "fixture"),
+        Err(FULL)
+    );
+    assert_eq!(staged(&catalog), files);
+}
+
+fn repeat_install_with_one_page_left(restricted: bool, interrupted: bool) {
+    let root = Fixture::new();
+    granted(&root.0);
+    let (mut out, item) = install::staged_output("result", b"abc");
+    let id = blob().expected;
+    if interrupted {
+        kill_at(&root.0, "install output", "before position");
+    } else {
+        let mut b = broker(&root.0, 1 << 30);
+        assert_eq!(
+            b.install_output(caller(), &mut out, &item, false, "fixture"),
+            Ok(id)
+        );
+    }
+    let limit = size(&root.0.join("catalog")).1 + CLOSING + 4096;
+    let mut b = broker(&root.0, limit);
+    assert_eq!(
+        b.install_output(caller(), &mut out, &item, restricted, "fixture"),
+        Ok(id)
+    );
+    drop(b);
+    let mut b = broker(&root.0, 1 << 30);
+    let answer = b.read(caller(), id, 0..3);
+    if restricted {
+        assert_eq!(answer, Err(Error::NotFound));
+    } else {
+        assert_eq!(answer.unwrap(), b"abc");
+    }
+}
+
+#[test]
+fn install_again_with_one_page_left() {
+    require_local_store!();
+    repeat_install_with_one_page_left(false, false);
+}
+
+#[test]
+fn install_can_restrict_an_existing_output_with_one_page_left() {
+    require_local_store!();
+    repeat_install_with_one_page_left(true, false);
+}
+
+#[test]
+fn install_again_with_one_page_left_after_a_stop_after_commit() {
+    require_local_store!();
+    repeat_install_with_one_page_left(false, true);
+}
+
+#[test]
+fn install_checks_the_byte_limit_even_after_a_stop_before_the_record() {
+    require_local_store!();
+    for interrupted in [false, true] {
+        let root = Fixture::new();
+        granted(&root.0);
+        if interrupted {
+            kill_at(&root.0, "install output", "after directory sync");
+        }
+        let mut config = limited(1 << 30, CLOSING);
+        config.segment_limit = Bytes::new(2);
+        let mut b = broker_with_config(&root.0, config, PROJECT);
+        let (mut out, item) = install::staged_output("result", b"abc");
+        assert_eq!(
+            b.install_output(caller(), &mut out, &item, false, "fixture"),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            b.read(caller(), blob().expected, 0..3),
+            Err(Error::NotFound)
+        );
+    }
 }
